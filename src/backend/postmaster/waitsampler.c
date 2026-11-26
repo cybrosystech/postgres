@@ -55,6 +55,7 @@
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
@@ -255,6 +256,14 @@ WaitSamplerMain(Datum main_arg)
 		EmitErrorReport();
 		FlushErrorState();
 		AbortOutOfAnyTransaction();
+
+		/*
+		 * AbortOutOfAnyTransaction() releases LWLocks only if a transaction
+		 * was open.  An ERROR raised outside one -- e.g. in probe_waits()
+		 * while it holds ProcArrayLock -- would otherwise leave that lock held
+		 * while we carry on, blocking every process that needs it exclusively.
+		 */
+		LWLockReleaseAll();
 		MemoryContextSwitchTo(TopMemoryContext);
 
 		schema_ready = false;
@@ -626,6 +635,10 @@ probe_waits(void)
 	}
 
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	/* Lets tests raise an ERROR while ProcArrayLock is held. */
+	INJECTION_POINT("dbblue-wait-sampler-probe-locked", NULL);
+
 	for (i = 0; i < ProcGlobal->allProcCount; i++)
 	{
 		PGPROC	   *proc = &ProcGlobal->allProcs[i];
