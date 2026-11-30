@@ -685,9 +685,13 @@ dbblue_audit_retention_is_active(void)
  * every thirty seconds while a seven-year one is not swept more than
  * every five minutes.
  *
- * This still only runs in a backend that is writing audit rows.  A
- * database with no audited DML at all prunes nothing, because nothing
- * calls in here; that needs a background worker, which this is not.
+ * The sweep itself runs in a background worker that this only starts
+ * (DbblueAuditRequestPrune()), never in this backend's transaction: it used
+ * to DELETE up to DBBLUE_AUDIT_PRUNE_BATCH rows here, slowing the Odoo
+ * request that happened to run it, holding those row locks until the
+ * request committed so that other requests' cleanups waited on them, and
+ * risking deadlocks between two such deletes.  A database with no audited
+ * DML relies on the launcher's timed sweeps instead.
  * ---------------------------------------------------------------- */
 static TimestampTz audit_last_prune = 0;
 
@@ -697,9 +701,6 @@ dbblue_audit_maybe_prune(void)
    TimestampTz now;
    long        cadence_s;
    int64       retention_s;
-   AuditPriv   priv;
-   MemoryContext oldcxt;
-   ResourceOwner oldowner;
 
    if (!audit_retention_is_set())
        return;
@@ -721,48 +722,12 @@ dbblue_audit_maybe_prune(void)
        return;
 
    /*
-    * Stamp before attempting, so a sweep that keeps failing is retried on
-    * the cadence rather than on every single audited row.
+    * Stamp before asking, so the request is repeated on the cadence rather
+    * than on every single audited row.
     */
    audit_last_prune = now;
 
-   oldcxt = CurrentMemoryContext;
-   oldowner = CurrentResourceOwner;
-
-   BeginInternalSubTransaction(NULL);
-   audit_priv_enter(&priv);
-
-   PG_TRY();
-   {
-       if (SPI_connect() != SPI_OK_CONNECT)
-           elog(ERROR, "dbblue_audit: SPI_connect failed in prune");
-       (void) dbblue_audit_prune_batch();
-       SPI_finish();
-
-       audit_priv_leave(&priv);
-       ReleaseCurrentSubTransaction();
-       MemoryContextSwitchTo(oldcxt);
-       CurrentResourceOwner = oldowner;
-   }
-   PG_CATCH();
-   {
-       ErrorData  *edata;
-
-       audit_priv_leave(&priv);
-       MemoryContextSwitchTo(oldcxt);
-       edata = CopyErrorData();
-       FlushErrorState();
-       RollbackAndReleaseCurrentSubTransaction();
-       MemoryContextSwitchTo(oldcxt);
-       CurrentResourceOwner = oldowner;
-
-       ereport(WARNING,
-               (errmsg("dbblue_audit: retention sweep failed: %s",
-                       edata->message),
-                errdetail("Old audit rows were not removed; the change being audited is unaffected.")));
-       FreeErrorData(edata);
-   }
-   PG_END_TRY();
+   DbblueAuditRequestPrune();
 }
 
 /* ----------------------------------------------------------------

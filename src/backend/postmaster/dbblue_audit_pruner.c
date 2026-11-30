@@ -49,7 +49,9 @@
  * even with retention 0, the default -- a connection per database per
  * minute that deleted nothing, and that could hold up Odoo's Drop and
  * Duplicate.  A database whose retention is set only with ALTER DATABASE
- * is still pruned by the audited changes made in it.
+ * is still swept, by workers that sessions writing audit rows there start
+ * (DbblueAuditRequestPrune()); those sweeps, like the launcher's, run one
+ * at a time per database.
  *
  * Copyright (c) 2026, dbblue / Cybrosys Technologies
  *
@@ -75,7 +77,9 @@
 #include "postmaster/interrupt.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lock.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_audit.h"
 #include "utils/snapmgr.h"
@@ -88,6 +92,10 @@ int			dbblue_audit_prune_naptime = 60;
 
 /* How long to keep polling a worker the postmaster has not started. */
 #define AUDIT_PRUNE_STARTUP_TIMEOUT		60000	/* 1 minute in ms */
+
+/* Two-key advisory lock: one sweep of a database at a time. */
+#define AUDIT_PRUNE_LOCK_KEY1	0x6462626C		/* "dbbl" */
+#define AUDIT_PRUNE_LOCK_KEY2	2
 
 /* Poll granularity while waiting for a sweep worker to finish. */
 #define AUDIT_PRUNE_POLL_INTERVAL		1000	/* 1 second in ms */
@@ -354,6 +362,55 @@ audit_prune_one_database(const AuditPruneDatabase *db)
 	pfree(handle);
 }
 
+/*
+ * DbblueAuditRequestPrune
+ *		Start a sweep of the current database in the background, without
+ *		waiting for it.
+ *
+ * Called by a backend writing audit rows when its retention cleanup is due
+ * (dbblue_audit_maybe_prune()).  That cleanup used to be a DELETE of up to
+ * DBBLUE_AUDIT_PRUNE_BATCH rows inside the backend's own transaction --
+ * inside an Odoo request.  The request that happened to run it was slowed
+ * by the delete; its row locks were held until the request committed, so
+ * another request whose cleanup came due meanwhile waited on the same
+ * oldest rows (and, at REPEATABLE READ, then failed anyway), and two such
+ * deletes could deadlock.  The sweep worker deletes in short transactions
+ * of its own, one sweep per database at a time, so a request neither does
+ * the work nor waits for anyone's.
+ *
+ * The worker applies this database's own settings, so a retention set only
+ * with ALTER DATABASE, which the launcher cannot see, is still enforced.
+ * If no worker slot is free, nothing happens; the backend asks again at its
+ * next cleanup.
+ */
+void
+DbblueAuditRequestPrune(void)
+{
+	BackgroundWorker worker;
+	char	   *dbname;
+
+	if (!IsUnderPostmaster || !OidIsValid(MyDatabaseId))
+		return;
+
+	memset(&worker, 0, sizeof(worker));
+	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+		BGWORKER_BACKEND_DATABASE_CONNECTION;
+	worker.bgw_start_time = BgWorkerStart_ConsistentState;
+	worker.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(worker.bgw_library_name, MAXPGPATH, "postgres");
+	snprintf(worker.bgw_function_name, BGW_MAXLEN, "AuditPrunerMain");
+	dbname = get_database_name(MyDatabaseId);
+	snprintf(worker.bgw_name, BGW_MAXLEN,
+			 "dbblue audit pruner (%s)", dbname ? dbname : "?");
+	snprintf(worker.bgw_type, BGW_MAXLEN, "dbblue audit pruner");
+	worker.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
+	if (dbname != NULL)
+		strlcpy(worker.bgw_extra, dbname, BGW_EXTRALEN);
+	worker.bgw_notify_pid = 0;	/* nobody waits for it */
+
+	(void) RegisterDynamicBackgroundWorker(&worker, NULL);
+}
+
 /* What audit_log_table_state() found in this database. */
 typedef enum AuditLogTableState
 {
@@ -547,6 +604,26 @@ AuditPrunerMain(Datum main_arg)
 
 	if (ShutdownRequestPending)
 		proc_exit(0);
+
+	/*
+	 * One sweep of a database at a time.  Besides the launcher's, sweeps are
+	 * requested by backends writing audit rows (DbblueAuditRequestPrune()),
+	 * so two can start together; the second would only wait on the rows the
+	 * first is deleting.  The lock is held for the rest of this process and
+	 * released when it exits.
+	 */
+	{
+		LOCKTAG		tag;
+		LockAcquireResult res;
+
+		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, AUDIT_PRUNE_LOCK_KEY1,
+							 AUDIT_PRUNE_LOCK_KEY2, 2);
+		StartTransactionCommand();
+		res = LockAcquire(&tag, ExclusiveLock, true, true);
+		CommitTransactionCommand();
+		if (res == LOCKACQUIRE_NOT_AVAIL)
+			proc_exit(0);
+	}
 
 	switch (audit_log_table_state())
 	{

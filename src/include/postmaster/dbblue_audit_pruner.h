@@ -25,6 +25,9 @@ extern void DbblueAuditPruneLauncherMain(Datum main_arg);
 /* Per-database sweep worker, started dynamically by the launcher. */
 extern void AuditPrunerMain(Datum main_arg);
 
+/* Start a sweep of the current database without waiting (pg_audit.c). */
+extern void DbblueAuditRequestPrune(void);
+
 /*
  * Creates or upgrades one database's audit log in a transaction of its own,
  * started by the first audited write that finds it missing (pg_audit.c).
