@@ -215,6 +215,9 @@ static void audit_forget_plan(void);
 static void audit_exclude_refresh(void);
 static void audit_exclude_check_table(TupleDesc tupdesc, const char *schema_name, const char *table_name);
 static void dbblue_audit_maybe_prune(void);
+/* The most a jsonb value can hold; see audit_write_row(). */
+#define AUDIT_JSON_MAX  ((int) JENTRY_OFFLENMASK)
+
 static void audit_write_row(const char *table_name, const char *operation,
                             const char *old_json, const char *new_json,
                             HeapTuple actor_tuple, TupleDesc tupdesc);
@@ -2826,8 +2829,6 @@ audit_write_row(const char *table_name, const char *operation,
    const char *created_by = NULL;
    const char *changed_by = NULL;
    AuditPriv   priv;
-   MemoryContext oldcxt;
-   ResourceOwner oldowner;
 
    username  = GetUserNameFromId(GetUserId(), false);
    sess_user = GetUserNameFromId(GetSessionUserId(), false);
@@ -2876,59 +2877,53 @@ audit_write_row(const char *table_name, const char *operation,
    }
 
    /*
-    * The write runs in its own subtransaction so that a failure inside it --
-    * the log table dropped by another session, its tablespace full, a
-    * constraint violation -- is contained here instead of propagating out
-    * and aborting the user's own UPDATE or DELETE.  Without it the audit
-    * subsystem could take down legitimate application traffic.
-    *
-    * dbblue_audit_require_write chooses what "contained" means: by default
-    * the failure is reported as a WARNING and the change proceeds
-    * unaudited, which keeps the application available.  Turn it on where
-    * an unaudited change is worse than a failed one and the error is
-    * re-raised instead.
-    *
-    * Everything inside also runs as the bootstrap superuser.  The identity
-    * columns were read from the real user just above, so the row still
-    * records who actually made the change.
+    * A row too large for jsonb cannot be recorded.  Checked here, before
+    * anything is written, so that with dbblue_audit_require_write off it can
+    * be skipped with a WARNING without a subtransaction to roll back.  jsonb
+    * keeps keys and values without the quotes, colons, commas and escapes of
+    * the JSON text, so text within the limit always fits; a longer text is
+    * refused even where unescaping would just have brought it under.
     */
-   oldcxt = CurrentMemoryContext;
-   oldowner = CurrentResourceOwner;
-
-   /*
-    * Containment costs a subtransaction, and a subtransaction per audited
-    * row overflows this backend's subxid cache on any bulk write (the cache
-    * holds 64).  Once overflowed, every other backend has to consult
-    * pg_subtrans for visibility checks against this transaction -- a
-    * cluster-wide penalty far worse than the local cost of the audit
-    * itself.  So only pay for it in the mode that needs it.
-    */
-   if (dbblue_audit_require_write)
+   if ((old_json != NULL && strlen(old_json) > AUDIT_JSON_MAX) ||
+       (new_json != NULL && strlen(new_json) > AUDIT_JSON_MAX))
    {
-       /*
-        * Fail closed.  Nothing to contain: a failure here must reject the
-        * change, which is exactly what letting the error propagate does.
-        */
-       audit_priv_enter(&priv);
-       PG_TRY();
-       {
-           audit_do_insert(table_name, operation, old_json, new_json,
-                           username, sess_user, client_addr,
-                           have_create_uid, create_uid,
-                           have_write_uid, write_uid,
-                           created_by, changed_by);
-       }
-       PG_FINALLY();
-       {
-           audit_priv_leave(&priv);
-       }
-       PG_END_TRY();
+       if (dbblue_audit_require_write)
+           ereport(ERROR,
+                   (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                    errmsg("dbblue_audit: could not record the change to \"%s\"",
+                           table_name),
+                    errdetail("The row is larger than the %d bytes a jsonb value can hold.",
+                              AUDIT_JSON_MAX),
+                    errhint("List its largest columns in dbblue_audit_exclude_columns, or set dbblue_audit_require_write to off to let unaudited changes proceed.")));
+
+       ereport(WARNING,
+               (errmsg("dbblue_audit: could not record the change to \"%s\": the row is larger than the %d bytes a jsonb value can hold",
+                       table_name, AUDIT_JSON_MAX),
+                errdetail("The change itself was applied; this audit row is missing."),
+                errhint("List its largest columns in dbblue_audit_exclude_columns.")));
        return;
    }
 
-   BeginInternalSubTransaction(NULL);
+   /*
+    * Write the row as the bootstrap superuser.  The identity columns were
+    * read from the real user just above, so the row still records who
+    * actually made the change.
+    *
+    * There is no subtransaction around it, with dbblue_audit_require_write
+    * on or off.  Off used to open one per audited row, so that a failed
+    * write could be rolled back alone and the change let through.  But
+    * each took its own transaction ID -- a 100,000-row UPDATE used 100,001,
+    * hastening anti-wraparound vacuums of every table -- and past 64 of
+    * them this transaction's subtransaction cache overflowed, so every
+    * other session had to look them up in pg_subtrans for its visibility
+    * checks until it ended.  What off is for is now decided before the
+    * write: an unusable log (dbblue_audit_ensure_log_table()) and a row too
+    * large for jsonb (above) let the change through unaudited.  Anything
+    * else -- the disk full, a lock on the log that times out -- rejects the
+    * change in either mode, as it would most likely reject the change's own
+    * write anyway.
+    */
    audit_priv_enter(&priv);
-
    PG_TRY();
    {
        audit_do_insert(table_name, operation, old_json, new_json,
@@ -2936,53 +2931,10 @@ audit_write_row(const char *table_name, const char *operation,
                        have_create_uid, create_uid,
                        have_write_uid, write_uid,
                        created_by, changed_by);
-
-       audit_priv_leave(&priv);
-       ReleaseCurrentSubTransaction();
-       MemoryContextSwitchTo(oldcxt);
-       CurrentResourceOwner = oldowner;
    }
-   PG_CATCH();
+   PG_FINALLY();
    {
-       ErrorData  *edata;
-
        audit_priv_leave(&priv);
-       MemoryContextSwitchTo(oldcxt);
-       edata = CopyErrorData();
-       FlushErrorState();
-       RollbackAndReleaseCurrentSubTransaction();
-       MemoryContextSwitchTo(oldcxt);
-       CurrentResourceOwner = oldowner;
-
-       /*
-        * Whatever went wrong may have been a stale cached plan or a
-        * vanished log table, so re-check both on the next write instead of
-        * failing identically forever.
-        */
-       audit_forget_plan();
-       audit_table_checked = false;
-
-       if (dbblue_audit_require_write)
-       {
-           /*
-            * Fail closed: the change must not be allowed to happen without
-            * a record of it.  Re-raise with the original message as detail
-            * so the cause is not lost.
-            */
-           ereport(ERROR,
-                   (errcode(ERRCODE_INTERNAL_ERROR),
-                    errmsg("dbblue_audit: could not record the change to \"%s\"",
-                           table_name),
-                    errdetail("%s", edata->message),
-                    errhint("Set dbblue_audit_require_write to off to let unaudited changes proceed.")));
-       }
-
-       ereport(WARNING,
-               (errmsg("dbblue_audit: could not record the change to \"%s\": %s",
-                       table_name, edata->message),
-                errdetail("The change itself was applied; this audit row is missing."),
-                errhint("Set dbblue_audit_require_write to on to reject changes that cannot be audited.")));
-       FreeErrorData(edata);
    }
    PG_END_TRY();
 }

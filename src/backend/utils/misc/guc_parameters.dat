@@ -691,7 +691,7 @@
 
 { name => 'dbblue_audit_require_write', type => 'bool', context => 'PGC_SUSET', group => 'LOGGING_WHAT',
   short_desc => 'Rejects a change that cannot be written to the dedicated audit log.',
-  long_desc => 'Decides what happens when the audit row cannot be written -- the log table dropped, its tablespace full, a constraint or trigger rejecting it. On (the default) lets the error through, so the statement being audited fails and no audited table can be modified without a record of it; this costs nothing extra. Off reports the failure as a WARNING and lets the change proceed unaudited, keeping the application available at the price of a gap in the trail. Only the off path needs a subtransaction per audited row to contain the error, and that overflows the backend subxid cache on bulk writes, which slows visibility checks cluster-wide; on uses no subtransaction at all.',
+  long_desc => 'Decides what happens when a change cannot be audited because the audit log is unusable (for example owned by another role) or the row is too large for jsonb. On (the default) rejects the change, so no audited table can be modified without a record of it. Off lets the change proceed unaudited, with a WARNING, keeping the application available at the price of a gap in the trail. Any other failure to write the audit row, such as a full disk, rejects the change in both modes. Neither mode costs a subtransaction per audited row.',
   flags => 'GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE',
   variable => 'dbblue_audit_require_write',
   boot_val => 'true',
