@@ -113,6 +113,7 @@ static MemoryContext waitsampler_cxt = NULL;
 
 static bool schema_ready = false;
 static uint32 waitsampler_wait_event = 0;
+static bool waitsampler_wait_event_tried = false;
 
 static void ensure_schema(void);
 static void ws_verify_self_owned_schema(void);
@@ -122,6 +123,7 @@ static void flush_history(void);
 static void flush_profile(void);
 static void run_retention(void);
 static HTAB *make_profile_hash(void);
+static void ws_register_wait_event(void);
 
 /*
  * dbblue_check_wait_sampling_enabled
@@ -384,17 +386,23 @@ WaitSamplerMain(Datum main_arg)
 		{
 			/*
 			 * Disabled (or a standby).  If we had attached to the sampling
-			 * database, exit cleanly to release that connection: the postmaster
-			 * restarts us within bgw_restart_time into this same idle,
-			 * unconnected state, which is what lets DROP DATABASE on the
+			 * database, exit to release that connection: the postmaster
+			 * restarts us once bgw_restart_time has elapsed, into this same
+			 * idle, unconnected state, which is what lets DROP DATABASE on the
 			 * sampling database succeed once sampling is turned off.
+			 *
+			 * The exit status must be non-zero.  The postmaster treats status
+			 * 0 as "terminate and forget" and unregisters the worker for good,
+			 * so re-enabling sampling would then do nothing until the server
+			 * is restarted.  Status 1 is not treated as a crash, so it does
+			 * not trigger a cluster restart, but it does get us restarted.
 			 */
 			if (connected)
 			{
 				ereport(LOG,
 						(errmsg("dbblue wait sampler: sampling disabled, releasing connection to database \"%s\"",
 								dbblue_wait_sampling_database)));
-				proc_exit(0);
+				proc_exit(1);
 			}
 
 			/*
@@ -420,8 +428,12 @@ WaitSamplerMain(Datum main_arg)
 			sleep_ms = 5000;
 		}
 
-		if (waitsampler_wait_event == 0)
-			waitsampler_wait_event = WaitEventExtensionNew("DbblueWaitSamplerMain");
+		/* Best-effort and attempted once per process; see the function. */
+		if (!waitsampler_wait_event_tried)
+		{
+			waitsampler_wait_event_tried = true;
+			ws_register_wait_event();
+		}
 
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
@@ -429,6 +441,53 @@ WaitSamplerMain(Datum main_arg)
 						 waitsampler_wait_event);
 		ResetLatch(MyLatch);
 	}
+}
+
+/*
+ * Register the custom wait event that labels this worker's idle sleep.
+ *
+ * The label is cosmetic: nothing in sampling, flushing or retention depends
+ * on it, and WaitLatch() accepts 0 (reported as "not waiting").  So failure
+ * here, for instance because all custom wait event IDs are in use, must not
+ * disturb sampling.  The caller attempts this once per process; a failure
+ * leaves waitsampler_wait_event at 0 for the life of the worker, and is
+ * deliberately kept away from the sigsetjmp handler in WaitSamplerMain(),
+ * whose backoff does not cover the code path this runs on.
+ */
+static void
+ws_register_wait_event(void)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		/* Lets tests make the registration fail. */
+		INJECTION_POINT("dbblue-wait-sampler-register-wait-event", NULL);
+
+		waitsampler_wait_event = WaitEventExtensionNew("DbblueWaitSamplerMain");
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+
+		/*
+		 * WaitEventExtensionNew() can fail while holding WaitEventCustomLock,
+		 * and no transaction is open here to release it for us.
+		 */
+		LWLockReleaseAll();
+
+		waitsampler_wait_event = 0;
+
+		ereport(WARNING,
+				(errmsg("dbblue wait sampler: could not register custom wait event, continuing without it: %s",
+						edata->message)));
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
 }
 
 /*
