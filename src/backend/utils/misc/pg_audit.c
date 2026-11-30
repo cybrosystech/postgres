@@ -172,6 +172,38 @@ dbblue_audit_operation_is_tracked(int op)
 static bool audit_in_progress = false;
 
 /*
+ * Memory for one audited row: the row copies, the column values as text and
+ * the JSON built from them.  The capture entry points run in the executor's
+ * per-query context, which is only freed when the statement ends, so all of
+ * that used to pile up row after row -- about 6 kB per row of a 38-column
+ * table, 1.1 GB for a 200,000-row UPDATE, enough on a 2M-row UPDATE of
+ * account_move_line during an Odoo upgrade for the OOM killer to end the
+ * backend and, with it, every session on the server.  Each entry point now
+ * works in this context and empties it before returning, so memory stays
+ * flat however many rows a statement touches.  Anything that must outlive
+ * a row is allocated explicitly elsewhere (the saved plans, the caches in
+ * TopMemoryContext).
+ */
+static MemoryContext audit_row_cxt = NULL;
+
+static MemoryContext
+audit_row_begin(void)
+{
+   if (audit_row_cxt == NULL)
+       audit_row_cxt = AllocSetContextCreate(TopMemoryContext,
+                                             "dbblue audit row",
+                                             ALLOCSET_DEFAULT_SIZES);
+   return MemoryContextSwitchTo(audit_row_cxt);
+}
+
+static void
+audit_row_end(MemoryContext oldcxt)
+{
+   MemoryContextSwitchTo(oldcxt);
+   MemoryContextReset(audit_row_cxt);
+}
+
+/*
  * False once we know this backend cannot write audit rows (the log table
  * does not exist and this role may not create it).  The writer checks it
  * so a missing log table leaves the change unaudited rather than raising
@@ -2838,10 +2870,10 @@ audit_write_row(const char *table_name, const char *operation,
 * the executor fills before applying the update, in both the plain UPDATE and
 * the MERGE paths).  newslot holds the post-image.
 * ---------------------------------------------------------------- */
-void
-dbblue_audit_capture_update(ResultRelInfo *rri,
-                            TupleTableSlot *oldslot,
-                            TupleTableSlot *newslot)
+static void
+audit_capture_update_row(ResultRelInfo *rri,
+                         TupleTableSlot *oldslot,
+                         TupleTableSlot *newslot)
 {
    Relation    rel;
    const char *relname;
@@ -2880,6 +2912,28 @@ dbblue_audit_capture_update(ResultRelInfo *rri,
    PG_END_TRY();
 }
 
+void
+dbblue_audit_capture_update(ResultRelInfo *rri,
+                            TupleTableSlot *oldslot,
+                            TupleTableSlot *newslot)
+{
+   MemoryContext oldcxt;
+
+   if (!dbblue_audit_active(DBBLUE_AUDIT_UPDATE))
+       return;
+
+   oldcxt = audit_row_begin();
+   PG_TRY();
+   {
+       audit_capture_update_row(rri, oldslot, newslot);
+   }
+   PG_FINALLY();
+   {
+       audit_row_end(oldcxt);
+   }
+   PG_END_TRY();
+}
+
 
 /* ----------------------------------------------------------------
 * dbblue_audit_capture_delete
@@ -2893,10 +2947,10 @@ dbblue_audit_capture_update(ResultRelInfo *rri,
 * deleted by our own transaction), exactly as the AFTER ROW trigger machinery
 * does.  For view/wholerow cases oldtuple is supplied directly.
 * ---------------------------------------------------------------- */
-void
-dbblue_audit_capture_delete(ResultRelInfo *rri,
-                            ItemPointer tupleid,
-                            HeapTuple oldtuple)
+static void
+audit_capture_delete_row(ResultRelInfo *rri,
+                         ItemPointer tupleid,
+                         HeapTuple oldtuple)
 {
    Relation        rel;
    const char     *relname;
@@ -2950,6 +3004,28 @@ dbblue_audit_capture_delete(ResultRelInfo *rri,
    PG_END_TRY();
 }
 
+void
+dbblue_audit_capture_delete(ResultRelInfo *rri,
+                            ItemPointer tupleid,
+                            HeapTuple oldtuple)
+{
+   MemoryContext oldcxt;
+
+   if (!dbblue_audit_active(DBBLUE_AUDIT_DELETE))
+       return;
+
+   oldcxt = audit_row_begin();
+   PG_TRY();
+   {
+       audit_capture_delete_row(rri, tupleid, oldtuple);
+   }
+   PG_FINALLY();
+   {
+       audit_row_end(oldcxt);
+   }
+   PG_END_TRY();
+}
+
 /* ----------------------------------------------------------------
  * dbblue_audit_capture_insert
  *
@@ -2961,8 +3037,8 @@ dbblue_audit_capture_delete(ResultRelInfo *rri,
  * is what distinguishes an INSERT entry from an UPDATE one, which carries
  * both images.
  * ---------------------------------------------------------------- */
-void
-dbblue_audit_capture_insert(ResultRelInfo *rri, TupleTableSlot *newslot)
+static void
+audit_capture_insert_row(ResultRelInfo *rri, TupleTableSlot *newslot)
 {
    Relation    rel;
    const char *relname;
@@ -2995,6 +3071,26 @@ dbblue_audit_capture_insert(ResultRelInfo *rri, TupleTableSlot *newslot)
    PG_FINALLY();
    {
        audit_in_progress = false;
+   }
+   PG_END_TRY();
+}
+
+void
+dbblue_audit_capture_insert(ResultRelInfo *rri, TupleTableSlot *newslot)
+{
+   MemoryContext oldcxt;
+
+   if (!dbblue_audit_active(DBBLUE_AUDIT_INSERT))
+       return;
+
+   oldcxt = audit_row_begin();
+   PG_TRY();
+   {
+       audit_capture_insert_row(rri, newslot);
+   }
+   PG_FINALLY();
+   {
+       audit_row_end(oldcxt);
    }
    PG_END_TRY();
 }
@@ -3135,6 +3231,8 @@ dbblue_audit_crosspart_update_wanted(Relation rootrel, Relation srcrel)
 {
    const char *nspname;
    const char *relname;
+   volatile bool wanted = false;
+   MemoryContext oldcxt;
 
    if (!dbblue_audit_active(DBBLUE_AUDIT_UPDATE))
        return false;
@@ -3145,14 +3243,23 @@ dbblue_audit_crosspart_update_wanted(Relation rootrel, Relation srcrel)
     * listing the partitioned table; checking the source partition -- whose
     * is_tracked() also matches any listed ancestor -- covers a configuration
     * that lists the leaf partitions instead.  Either way the move is recorded
-    * against the root table below.
+    * against the root table below.  Runs once per moved row, so the lookups
+    * use the per-row context.
     */
-   if (dbblue_audit_table_is_tracked(rootrel, &nspname, &relname))
-       return true;
-   if (srcrel != NULL &&
-       dbblue_audit_table_is_tracked(srcrel, &nspname, &relname))
-       return true;
-   return false;
+   oldcxt = audit_row_begin();
+   PG_TRY();
+   {
+       wanted = dbblue_audit_table_is_tracked(rootrel, &nspname, &relname) ||
+           (srcrel != NULL &&
+            dbblue_audit_table_is_tracked(srcrel, &nspname, &relname));
+   }
+   PG_FINALLY();
+   {
+       audit_row_end(oldcxt);
+   }
+   PG_END_TRY();
+
+   return wanted;
 }
 
 /* ----------------------------------------------------------------
@@ -3172,10 +3279,10 @@ dbblue_audit_crosspart_update_wanted(Relation rootrel, Relation srcrel)
  * srcrel and dstrel are the partitions the row moved from and to (dstrel
  * NULL if unknown), whose exclude rules apply as well as the root's.
  * ---------------------------------------------------------------- */
-void
-dbblue_audit_capture_crosspart_update(ResultRelInfo *rootRelInfo,
-                                      Relation srcrel, Relation dstrel,
-                                      HeapTuple oldtup, HeapTuple newtup)
+static void
+audit_capture_crosspart_update_row(ResultRelInfo *rootRelInfo,
+                                   Relation srcrel, Relation dstrel,
+                                   HeapTuple oldtup, HeapTuple newtup)
 {
    Relation    rel;
    const char *relname;
@@ -3207,6 +3314,29 @@ dbblue_audit_capture_crosspart_update(ResultRelInfo *rootRelInfo,
    PG_FINALLY();
    {
        audit_in_progress = false;
+   }
+   PG_END_TRY();
+}
+
+void
+dbblue_audit_capture_crosspart_update(ResultRelInfo *rootRelInfo,
+                                      Relation srcrel, Relation dstrel,
+                                      HeapTuple oldtup, HeapTuple newtup)
+{
+   MemoryContext oldcxt;
+
+   if (!dbblue_audit_active(DBBLUE_AUDIT_UPDATE))
+       return;
+
+   oldcxt = audit_row_begin();
+   PG_TRY();
+   {
+       audit_capture_crosspart_update_row(rootRelInfo, srcrel, dstrel,
+                                          oldtup, newtup);
+   }
+   PG_FINALLY();
+   {
+       audit_row_end(oldcxt);
    }
    PG_END_TRY();
 }
