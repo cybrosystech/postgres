@@ -132,6 +132,7 @@ typedef struct PinEntry
     int64   table_size;     /* bytes, from pg_total_relation_size */
     int64   access_count;   /* seq_scan + idx_scan */
     int     list_pos;       /* position in dbblue_pinned_tables */
+    int32   relpages;       /* pg_class.relpages */
     float4  cache_ratio;    /* fraction currently in shared_buffers */
     uint8   tier;           /* SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2 */
 } PinEntry;
@@ -153,15 +154,15 @@ static void  PinnerRunCycleSafe(void);
 static void  DBBluePinnerEnsureExtensions(void);
 static int   ResolvePinEntries(PinEntry *entries, int max_entries);
 static void  SortEntriesByAccessCount(PinEntry *entries, int nentries);
-static float4 GetRelCacheRatio(Oid relid);
+static int32 GetRelPages(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
 static int64 GetRelAccessCount(Oid relid);
 static void  PrewarmRelationIntoBuffers(PinEntry *entry);
-static void  SoftPinRelationIndexes(PinEntry *entry);
+static void  RecordIndexPins(PinEntry *entry);
 static uint8 ParseTierSuffix(char *table_name);
 static void  PinnerHandleSignals(void);
 static void  PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier);
-static void  PinnerReleaseDropped(void);
+static void  PinnerApplyPins(void);
 
 static bool pinner_shutdown_requested = false;
 
@@ -178,6 +179,7 @@ typedef struct PinnedRel
 {
     Oid     spcOid;
     Oid     relfileOid;
+    uint8   tier;
 } PinnedRel;
 
 static PinnedRel *pinned_last = NULL;
@@ -377,14 +379,13 @@ DBBluePinnerMain(Datum main_arg)
 }
 
 /*
- * PinAndRemember — soft-pin one relation's resident buffers and record it, so
- * a later cycle can unpin it if it leaves the pinned set.
+ * PinAndRemember — record one relation file as part of this cycle's pinned
+ * set.  Nothing is stamped here: PinnerApplyPins() stamps the whole set (and
+ * clears the files that left it) in a single pass over the cache.
  */
 static void
 PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier)
 {
-    SoftPinRelationBuffers(spcOid, MyDatabaseId, relfileOid, tier);
-
     if (pinned_building_n >= pinned_building_cap)
     {
         int     newcap = Max(64, pinned_building_cap * 2);
@@ -399,18 +400,33 @@ PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier)
     }
     pinned_building[pinned_building_n].spcOid = spcOid;
     pinned_building[pinned_building_n].relfileOid = relfileOid;
+    pinned_building[pinned_building_n].tier = tier;
     pinned_building_n++;
 }
 
 /*
- * PinnerReleaseDropped — unpin every relation pinned last cycle that was not
- * pinned this cycle, then make this cycle's set the "last" set.
+ * PinnerApplyPins — stamp this cycle's pinned set and unpin every file that
+ * was pinned last cycle but is not pinned now, all in ONE pass over the
+ * cache (SoftPinWalk), then make this cycle's set the "last" set.
  */
 static void
-PinnerReleaseDropped(void)
+PinnerApplyPins(void)
 {
+    SoftPinTarget *targets;
+    int         ntargets = 0;
     PinnedRel  *tmp;
     int         tmp_cap;
+
+    targets = palloc((pinned_building_n + pinned_last_n + 1) *
+                     sizeof(SoftPinTarget));
+
+    for (int j = 0; j < pinned_building_n; j++)
+    {
+        targets[ntargets].spcOid = pinned_building[j].spcOid;
+        targets[ntargets].relNumber = pinned_building[j].relfileOid;
+        targets[ntargets].tier = pinned_building[j].tier;
+        ntargets++;
+    }
 
     for (int i = 0; i < pinned_last_n; i++)
     {
@@ -432,9 +448,15 @@ PinnerReleaseDropped(void)
                  "db_blue pinner: unpinning relfilenode %u (no longer in "
                  "dbblue_pinned_tables, below the access threshold, or over "
                  "budget)", old->relfileOid);
-            ClearSoftPinForRelation(old->spcOid, MyDatabaseId, old->relfileOid);
+            targets[ntargets].spcOid = old->spcOid;
+            targets[ntargets].relNumber = old->relfileOid;
+            targets[ntargets].tier = SOFT_PIN_TIER_NONE;
+            ntargets++;
         }
     }
+
+    SoftPinWalk(MyDatabaseId, targets, ntargets, true);
+    pfree(targets);
 
     /* this cycle's set becomes the previous set; reuse the old array */
     tmp = pinned_last;
@@ -500,6 +522,26 @@ PinnerRunCycle(void)
         goto cycle_end;
     }
 
+    /*
+     * ---- How much of each table is already cached: ONE pass over the
+     * cache for all tables (was one pg_buffercache query per table). ----
+     */
+    {
+        SoftPinTarget *ct = palloc(nentries * sizeof(SoftPinTarget));
+
+        for (i = 0; i < nentries; i++)
+        {
+            ct[i].spcOid = entries[i].relspcOid;
+            ct[i].relNumber = entries[i].relfileOid;
+            ct[i].tier = SOFT_PIN_TIER_NONE;
+        }
+        SoftPinWalk(MyDatabaseId, ct, nentries, false);
+        for (i = 0; i < nentries; i++)
+            entries[i].cache_ratio = (float4) ct[i].nbuffers /
+                                     (float4) Max(entries[i].relpages, 1);
+        pfree(ct);
+    }
+
     /* ---- Sort: tier 1 first, then the order given in the list ---- */
     SortEntriesByAccessCount(entries, nentries);
 
@@ -553,25 +595,18 @@ PinnerRunCycle(void)
                  e->table_name, e->cache_ratio * 100.0);
         }
 
-        /* Apply soft-pin flag to all cached heap buffers */
+        /* Add the heap to this cycle's pinned set (stamped in one pass) */
         PinAndRemember(e->relspcOid, e->relfileOid, e->tier);
 
-        /*
-         * Also pin each index's buffers. SoftPinRelationBuffers stamps
-         * by relfilenode, which is per-relation — index relfilenodes
-         * differ from the heap's, so without this call indexes remain
-         * evictable even when the heap is fully protected. Applies to
-         * both tiers: protecting the heap of a hot OLTP table without
-         * its indexes still costs idx_blks_read under pressure.
-         */
-        SoftPinRelationIndexes(e);
+        /* Also add each index (own relfilenode) to the pinned set. */
+        RecordIndexPins(e);
 
         used_bytes += e->table_size;
     }
 
 cycle_end:
-    /* unpin whatever was pinned last cycle but is not pinned now */
-    PinnerReleaseDropped();
+    /* stamp this cycle's pins and unpin what left the set: one cache pass */
+    PinnerApplyPins();
 
     SPI_finish();
     PopActiveSnapshot();
@@ -690,7 +725,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
         e->table_size   = GetRelTotalSize(relid);
         e->access_count = GetRelAccessCount(relid);
         e->list_pos     = nentries;
-        e->cache_ratio  = GetRelCacheRatio(relid);
+        e->relpages     = GetRelPages(relid);
 
         nentries++;
     }
@@ -769,33 +804,18 @@ GetRelAccessCount(Oid relid)
 }
 
 /*
- * GetRelCacheRatio — fraction of relation pages currently in
- * shared_buffers. Uses pg_buffercache.
- *
- * Returns a value between 0.0 (nothing cached) and 1.0 (fully cached).
- *
- * NOTE: Requires pg_buffercache extension. If not installed,
- * returns 0.0 to force a prewarm (safe default).
+ * GetRelPages — pg_class.relpages for the table (at least 1 is applied by the
+ * caller).  The fraction of the table already cached is computed from this
+ * and the single-pass cache count in PinnerRunCycle; it used to be a
+ * pg_buffercache query per table, which materialised every buffer each time.
  */
-static float4
-GetRelCacheRatio(Oid relid)
+static int32
+GetRelPages(Oid relid)
 {
     int         ret;
-    float4      ratio = 0.0f;
+    int32       pages = 0;
     static const char *query =
-        "SELECT "
-        "  COALESCE(b.cached_blocks, 0)::float4 / "
-        "  GREATEST(c.relpages, 1)::float4 "
-        "FROM pg_class c "
-        "LEFT JOIN ("
-        "    SELECT relfilenode, count(*) AS cached_blocks "
-        "    FROM pg_buffercache "
-        "    WHERE relfilenode = pg_relation_filenode($1) "
-        "      AND relforknumber = 0 "
-        "    GROUP BY relfilenode "
-        ") b ON b.relfilenode = pg_relation_filenode($1) "
-        "WHERE c.oid = $1";
-
+        "SELECT relpages FROM pg_class WHERE oid = $1";
     Datum       args[1];
     Oid         argtypes[1] = { OIDOID };
 
@@ -805,14 +825,14 @@ GetRelCacheRatio(Oid relid)
     if (ret == SPI_OK_SELECT && SPI_processed > 0)
     {
         bool    isnull;
-        ratio = DatumGetFloat4(
+        pages = DatumGetInt32(
                     SPI_getbinval(SPI_tuptable->vals[0],
                                   SPI_tuptable->tupdesc,
                                   1, &isnull));
-        if (isnull) ratio = 0.0f;
+        if (isnull) pages = 0;
     }
 
-    return ratio;
+    return pages;
 }
 
 /* =========================================================================
@@ -946,24 +966,21 @@ PrewarmRelationIntoBuffers(PinEntry *entry)
  */
 
 /*
- * SoftPinRelationIndexes — apply the relation's soft-pin tier to every
- * resident buffer of every index defined on the table.
+ * RecordIndexPins — add every index of the table to this cycle's pinned set,
+ * at the table's tier.  Each index has its own relfilenode, so without this
+ * the indexes of a pinned table would stay evictable; under cache pressure
+ * that turns into idx_blks_read on tables whose heaps are fully protected.
+ * Applies to both tiers.
  *
- * The heap-only call to SoftPinRelationBuffers leaves index pages
- * unprotected because each index has its own relfilenode. Under cache
- * pressure that turns into idx_blks_read on tables whose heaps are
- * fully soft-pinned — exactly the cost the pinner is supposed to
- * eliminate. Applies to both tiers.
- *
- * Soft pins only stamp resident buffers, so for Tier 2 (where indexes
- * are not prewarmed) this only protects index pages that have already
- * been faulted in by query traffic. The next pinner cycle will pick up
- * any newly-resident index pages.
+ * Nothing is stamped here; PinnerApplyPins() stamps the whole set in one pass.
+ * Soft pins only mark resident buffers, so for Tier 2 (indexes are not
+ * prewarmed) only index pages already faulted in by queries are protected;
+ * the next cycle picks up newly resident ones.
  *
  * Must be called inside a transaction with an active SPI snapshot.
  */
 static void
-SoftPinRelationIndexes(PinEntry *entry)
+RecordIndexPins(PinEntry *entry)
 {
     int         ret;
     uint64      i;

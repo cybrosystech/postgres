@@ -64,6 +64,7 @@
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
+#include "utils/hsearch.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
 #include "utils/rel.h"
@@ -9242,6 +9243,103 @@ ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid, Oid relfileOid)
 
 		UnlockBufHdr(buf);
 	}
+}
+
+/*
+ * SoftPinWalk — find, in ONE pass over shared_buffers, every resident buffer
+ * that belongs to any of the given relation files, and either count them or
+ * stamp them.
+ *
+ * This replaces one full walk per table and per index.  The cost is one pass
+ * over the buffer headers however many files are listed; each header is
+ * checked against a small hash of the wanted file numbers.
+ *
+ *   apply == false: count only.  targets[i].nbuffers receives the number of
+ *                   valid buffers in the main fork (nothing is modified).
+ *   apply == true : set soft_pin_tier = targets[i].tier on every valid buffer
+ *                   of the file (all forks), or clear it when tier is
+ *                   SOFT_PIN_TIER_NONE; nbuffers receives the number touched.
+ *
+ * The tag is read without the header lock to reject non-matching buffers
+ * cheaply, then re-checked under the lock before anything is changed.
+ */
+typedef struct SoftPinHashEntry
+{
+	RelFileNumber relNumber;	/* hash key */
+	int			target;			/* index into targets[] */
+} SoftPinHashEntry;
+
+void
+SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets, bool apply)
+{
+	HASHCTL		ctl;
+	HTAB	   *htab;
+
+	if (ntargets <= 0)
+		return;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(RelFileNumber);
+	ctl.entrysize = sizeof(SoftPinHashEntry);
+	ctl.hcxt = CurrentMemoryContext;
+	htab = hash_create("soft pin targets", ntargets, &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	for (int t = 0; t < ntargets; t++)
+	{
+		bool		found;
+		SoftPinHashEntry *he;
+
+		targets[t].nbuffers = 0;
+		he = hash_search(htab, &targets[t].relNumber, HASH_ENTER, &found);
+		if (!found)
+			he->target = t;
+	}
+
+	for (int i = 0; i < NBuffers; i++)
+	{
+		BufferDesc *buf = GetBufferDescriptor(i);
+		SoftPinHashEntry *he;
+		SoftPinTarget *tg;
+		uint64		buf_state;
+
+		if (buf->tag.dbOid != reldbOid)
+			continue;
+
+		he = hash_search(htab, &buf->tag.relNumber, HASH_FIND, NULL);
+		if (he == NULL)
+			continue;
+
+		tg = &targets[he->target];
+		if (buf->tag.spcOid != tg->spcOid &&
+			buf->tag.spcOid != DEFAULTTABLESPACE_OID)
+			continue;
+
+		if (!apply && buf->tag.forkNum != MAIN_FORKNUM)
+			continue;
+
+		buf_state = LockBufHdr(buf);
+
+		if (buf->tag.relNumber == tg->relNumber &&
+			buf->tag.dbOid == reldbOid)
+		{
+			if (apply && tg->tier == SOFT_PIN_TIER_NONE)
+			{
+				buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
+				tg->nbuffers++;
+			}
+			else if (buf_state & BM_VALID)
+			{
+				if (apply)
+					buf->soft_pin_tier = tg->tier;
+				tg->nbuffers++;
+			}
+		}
+
+		UnlockBufHdr(buf);
+	}
+
+	hash_destroy(htab);
 }
 
 /*

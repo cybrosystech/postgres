@@ -402,6 +402,22 @@ extern void ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid,
 									Oid relfileOid);
 extern void ClearAllSoftPins(void);
 
+/*
+ * One relation file for SoftPinWalk().  tier is the tier to stamp
+ * (SOFT_PIN_TIER_NONE clears it); nbuffers is filled in with the number of
+ * valid buffers found for the file (main fork only when just counting).
+ */
+typedef struct SoftPinTarget
+{
+	Oid			spcOid;
+	RelFileNumber relNumber;
+	uint8		tier;
+	int64		nbuffers;
+} SoftPinTarget;
+
+extern void SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets,
+						bool apply);
+
 /* Odoo pinner: pool-pressure helpers consulted by clock-sweep */
 extern void ComputePoolPressure(bool *under_pressure, bool *critical_pressure);
 extern bool BufferPoolUnderPressure(void);
