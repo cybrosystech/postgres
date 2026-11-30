@@ -41,6 +41,16 @@
  * actually swept is then up to the worker, which sees that database's own
  * dbblue_audit_enabled and dbblue_audit_retention once connected.
  *
+ * None of this runs unless retention is set server-wide (postgresql.conf
+ * or ALTER SYSTEM), the only value the launcher can see: a value set with
+ * ALTER DATABASE is applied only to sessions in that database, and the
+ * catalog that holds it cannot be read without connecting to one.  The
+ * launcher used to connect to every database every cycle to find out,
+ * even with retention 0, the default -- a connection per database per
+ * minute that deleted nothing, and that could hold up Odoo's Drop and
+ * Duplicate.  A database whose retention is set only with ALTER DATABASE
+ * is still pruned by the audited changes made in it.
+ *
  * Copyright (c) 2026, dbblue / Cybrosys Technologies
  *
  * IDENTIFICATION
@@ -694,8 +704,16 @@ DbblueAuditPruneLauncherMain(Datum main_arg)
 				 * dbblue_audit_database, or created since the last cycle, is
 				 * swept without a restart, and one dropped since simply
 				 * drops out of the list.
+				 *
+				 * But only while auditing is on and retention is set
+				 * server-wide: otherwise there is nothing to delete, and
+				 * visiting every database to confirm it is all this would
+				 * do.  See the header comment.
 				 */
-				databases = audit_prune_get_databases();
+				if (dbblue_audit_enabled && dbblue_audit_retention_is_active())
+					databases = audit_prune_get_databases();
+				else
+					databases = NIL;
 
 				foreach(lc, databases)
 				{
