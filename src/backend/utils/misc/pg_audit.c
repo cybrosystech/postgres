@@ -780,17 +780,48 @@ static bool audit_log_create_objects(void);
 typedef enum AuditLogState
 {
    AUDIT_LOG_READY,            /* usable as it is */
-   AUDIT_LOG_INCOMPLETE,       /* missing, or lacks its grants: create it */
+   AUDIT_LOG_INCOMPLETE,       /* missing, or made by an older dbblue */
    AUDIT_LOG_FOREIGN,          /* not the bootstrap superuser's: refuse it */
 } AuditLogState;
+
+static const char *const audit_log_odoo_columns[] = {
+   "odoo_create_uid", "odoo_write_uid", "odoo_created_by", "odoo_changed_by"
+};
+
+/* Does the log lack an Odoo column? (Added after the first release.) */
+static bool
+audit_log_lacks_columns(Oid relid)
+{
+   for (int i = 0; i < lengthof(audit_log_odoo_columns); i++)
+       if (get_attnum(relid, audit_log_odoo_columns[i]) == InvalidAttrNumber)
+           return true;
+   return false;
+}
+
+/* Does the log lack its logged_at index? */
+static bool
+audit_log_lacks_index(Oid nspoid)
+{
+   return !OidIsValid(get_relname_relid("dbblue_audit_log_logged_at_idx",
+                                        nspoid));
+}
 
 /*
  * audit_log_state
  *
  * Is dbblue.dbblue_audit_log there and usable: an ordinary table that the
- * bootstrap superuser owns, in a schema it owns, readable by PUBLIC (see
- * audit_log_create_objects() for why)?  Writing to it needs no other
- * check, since rows are written as the bootstrap superuser.
+ * bootstrap superuser owns, in a schema it owns, with the Odoo columns and
+ * the logged_at index?  Writing to it needs no other check, since rows are
+ * written as the bootstrap superuser.
+ *
+ * Who may read it is not checked.  That is granted once, when the log is
+ * created (audit_log_create_objects()), and is the administrator's to
+ * change after that.  It used to be checked, to upgrade logs made by
+ * pre-release builds, which granted nothing; but a REVOKE from PUBLIC
+ * looked the same, so it was silently re-granted at the next new
+ * connection, together with an ALTER TABLE whose lock stalled every
+ * audited write while any transaction that had written to the log was
+ * open.
  *
  * Read from the catalog caches rather than by SQL, because those see the
  * latest committed catalog state, and a query on pg_class would not: the
@@ -807,9 +838,6 @@ audit_log_state(void)
    HeapTuple   tup;
    Oid         owner;
    char        relkind;
-   bool        isnull;
-   Datum       acldatum;
-   bool        public_select = false;
 
    nspoid = get_namespace_oid("dbblue", true);
    if (!OidIsValid(nspoid))
@@ -832,17 +860,13 @@ audit_log_state(void)
        return AUDIT_LOG_INCOMPLETE;
    owner = ((Form_pg_class) GETSTRUCT(tup))->relowner;
    relkind = ((Form_pg_class) GETSTRUCT(tup))->relkind;
-   acldatum = SysCacheGetAttr(RELOID, tup, Anum_pg_class_relacl, &isnull);
-   if (!isnull)
-       public_select = (aclmask(DatumGetAclP(acldatum), ACL_ID_PUBLIC, owner,
-                                ACL_SELECT, ACLMASK_ANY) != 0);
    ReleaseSysCache(tup);
 
    if (relkind != RELKIND_RELATION || owner != BOOTSTRAP_SUPERUSERID)
        return AUDIT_LOG_FOREIGN;
 
-   /* A log made by an older dbblue: the setup adds the grant. */
-   if (!public_select)
+   /* A log made by an older dbblue: the setup adds what it lacks. */
+   if (audit_log_lacks_columns(relid) || audit_log_lacks_index(nspoid))
        return AUDIT_LOG_INCOMPLETE;
 
    return AUDIT_LOG_READY;
@@ -1250,6 +1274,14 @@ static bool
 audit_log_create_objects(void)
 {
    int spi_ret;
+   Oid         nspoid;
+   Oid         relid;
+   bool        existed;
+
+   /* Permissions are set only on a log created here; see below. */
+   nspoid = get_namespace_oid("dbblue", true);
+   existed = OidIsValid(nspoid) &&
+       OidIsValid(get_relname_relid("dbblue_audit_log", nspoid));
 
    /*
     * Create the dbblue schema if it doesn't exist, then create the audit log
@@ -1303,32 +1335,55 @@ audit_log_create_objects(void)
     */
    audit_verify_log_table_owner();
 
+   /* Make the schema and table visible to the lookups below. */
+   CommandCounterIncrement();
+   nspoid = get_namespace_oid("dbblue", false);
+   relid = get_relname_relid("dbblue_audit_log", nspoid);
+
    /*
     * A log table created by an older dbblue lacks the four columns above.
-    * ADD COLUMN IF NOT EXISTS is a no-op on a table that already has them.
+    * Only when it does: ALTER TABLE takes an ACCESS EXCLUSIVE lock even when
+    * every ADD COLUMN IF NOT EXISTS turns out to be a no-op, and so waits
+    * for, and then blocks, every transaction writing to the log.
     */
-   spi_ret = SPI_execute(
-       "ALTER TABLE dbblue.dbblue_audit_log"
-       "  ADD COLUMN IF NOT EXISTS odoo_create_uid INTEGER,"
-       "  ADD COLUMN IF NOT EXISTS odoo_write_uid  INTEGER,"
-       "  ADD COLUMN IF NOT EXISTS odoo_created_by TEXT,"
-       "  ADD COLUMN IF NOT EXISTS odoo_changed_by TEXT",
-       false, 0);
+   if (audit_log_lacks_columns(relid))
+   {
+       spi_ret = SPI_execute(
+           "ALTER TABLE dbblue.dbblue_audit_log"
+           "  ADD COLUMN IF NOT EXISTS odoo_create_uid INTEGER,"
+           "  ADD COLUMN IF NOT EXISTS odoo_write_uid  INTEGER,"
+           "  ADD COLUMN IF NOT EXISTS odoo_created_by TEXT,"
+           "  ADD COLUMN IF NOT EXISTS odoo_changed_by TEXT",
+           false, 0);
 
-   if (spi_ret < 0)
-       elog(WARNING, "dbblue_audit: failed to add Odoo user columns: %d", spi_ret);
+       if (spi_ret < 0)
+           elog(WARNING, "dbblue_audit: failed to add Odoo user columns: %d", spi_ret);
+   }
 
    /*
     * The retention sweep filters on logged_at, and reports usually do too;
     * without this index both degrade into a seq scan of the whole trail.
+    * Again only when missing: CREATE INDEX locks the table against writes
+    * before it checks whether the index exists.
     */
-   spi_ret = SPI_execute(
-       "CREATE INDEX IF NOT EXISTS dbblue_audit_log_logged_at_idx"
-       "  ON dbblue.dbblue_audit_log (logged_at)",
-       false, 0);
+   if (audit_log_lacks_index(nspoid))
+   {
+       spi_ret = SPI_execute(
+           "CREATE INDEX IF NOT EXISTS dbblue_audit_log_logged_at_idx"
+           "  ON dbblue.dbblue_audit_log (logged_at)",
+           false, 0);
 
-   if (spi_ret < 0)
-       elog(WARNING, "dbblue_audit: could not create logged_at index: %d", spi_ret);
+       if (spi_ret < 0)
+           elog(WARNING, "dbblue_audit: could not create logged_at index: %d", spi_ret);
+   }
+
+   /*
+    * Permissions are set when the log is created, and never again: after
+    * that, who may read the trail is the administrator's decision, and a
+    * REVOKE from PUBLIC must stay revoked.
+    */
+   if (existed)
+       return true;
 
    /*
     * Nobody but the owner gets any privilege on the audit trail.
@@ -1350,7 +1405,8 @@ audit_log_create_objects(void)
     * role's backup include the trail.  The trade-off is accepted: any role
     * that can connect can also read the trail, including old_data/new_data for
     * tables it cannot otherwise query -- redact sensitive columns with
-    * dbblue_audit_exclude_columns where that matters.
+    * dbblue_audit_exclude_columns where that matters, or REVOKE SELECT from
+    * PUBLIC and grant it to the roles whose backups need it.
     *
     * USAGE (not CREATE) on the schema and SELECT (not USAGE/UPDATE) on the
     * sequence are the read-only halves pg_dump needs to reference the schema
