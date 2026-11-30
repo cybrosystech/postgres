@@ -1580,6 +1580,32 @@ typedef struct AuditTableList
 
 static AuditTableList *audit_tables = NULL;
 
+/*
+ * Per-relation answers of dbblue_audit_table_is_tracked().
+ *
+ * Every changed row of every table asks whether its table is audited.  For
+ * an ordinary table that is a few name comparisons, but for a partition
+ * whose own name is not listed it meant reading its ancestors from the
+ * catalogs -- for every row, although the answer cannot change between
+ * rows.  A 500,000-row UPDATE of a partitioned table took 3.6 s instead of
+ * 1.1 s, even with only some other table audited.  Now each relation's
+ * answer is worked out once and kept until anything it depends on may have
+ * changed: dbblue_audit_tables itself, any relation (a rename, ATTACH or
+ * DETACH PARTITION, a drop), or a schema (a rename).  Those mark the cache
+ * stale, and the next lookup empties it; the callbacks only set the flag,
+ * since they can run in the middle of a lookup.
+ */
+typedef struct AuditTrackedEntry
+{
+   Oid         relid;          /* hash key */
+   bool        tracked;
+   char        schema[NAMEDATALEN];    /* if tracked: logged under */
+   char        name[NAMEDATALEN];      /*   schema.name */
+} AuditTrackedEntry;
+
+static HTAB *audit_tracked_cache = NULL;
+static bool audit_tracked_stale = false;
+
 /* GUC check hook for dbblue_audit_tables. */
 bool
 dbblue_check_audit_tables(char **newval, void **extra, GucSource source)
@@ -1675,6 +1701,72 @@ void
 dbblue_assign_audit_tables(const char *newval, void *extra)
 {
    audit_tables = (AuditTableList *) extra;
+   audit_tracked_stale = true;
+}
+
+static void
+audit_tracked_inval_rel(Datum arg, Oid relid)
+{
+   audit_tracked_stale = true;
+}
+
+static void
+audit_tracked_inval_nsp(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+{
+   audit_tracked_stale = true;
+}
+
+/* The cached answer for relid, or NULL if not worked out yet. */
+static AuditTrackedEntry *
+audit_tracked_lookup(Oid relid)
+{
+   if (audit_tracked_stale)
+   {
+       if (audit_tracked_cache != NULL)
+       {
+           hash_destroy(audit_tracked_cache);
+           audit_tracked_cache = NULL;
+       }
+       audit_tracked_stale = false;
+   }
+   if (audit_tracked_cache == NULL)
+       return NULL;
+   return (AuditTrackedEntry *) hash_search(audit_tracked_cache, &relid,
+                                            HASH_FIND, NULL);
+}
+
+static void
+audit_tracked_store(Oid relid, bool tracked, const char *schema,
+                    const char *name)
+{
+   static bool callbacks_registered = false;
+   AuditTrackedEntry *entry;
+
+   if (audit_tracked_cache == NULL)
+   {
+       HASHCTL     ctl;
+
+       if (!callbacks_registered)
+       {
+           CacheRegisterRelcacheCallback(audit_tracked_inval_rel, (Datum) 0);
+           CacheRegisterSyscacheCallback(NAMESPACEOID,
+                                         audit_tracked_inval_nsp, (Datum) 0);
+           callbacks_registered = true;
+       }
+
+       ctl.keysize = sizeof(Oid);
+       ctl.entrysize = sizeof(AuditTrackedEntry);
+       ctl.hcxt = TopMemoryContext;
+       audit_tracked_cache = hash_create("dbblue audit tracked tables", 64,
+                                         &ctl,
+                                         HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+   }
+
+   entry = (AuditTrackedEntry *) hash_search(audit_tracked_cache, &relid,
+                                             HASH_ENTER, NULL);
+   entry->tracked = tracked;
+   strlcpy(entry->schema, (tracked && schema) ? schema : "", NAMEDATALEN);
+   strlcpy(entry->name, (tracked && name) ? name : "", NAMEDATALEN);
 }
 
 /*
@@ -1719,6 +1811,7 @@ dbblue_audit_table_is_tracked(Relation rel, const char **schema_out,
    const char *matched_name = NULL;
    Oid         matched_nsp = InvalidOid;
    bool        tracked = false;
+   AuditTrackedEntry *cached;
 
    if (!dbblue_audit_enabled)
       return false;
@@ -1743,6 +1836,20 @@ dbblue_audit_table_is_tracked(Relation rel, const char **schema_out,
    if (rel->rd_rel->relkind == RELKIND_FOREIGN_TABLE ||
        rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
       return false;
+
+   /* Worked out already for an earlier row?  See audit_tracked_cache. */
+   cached = audit_tracked_lookup(RelationGetRelid(rel));
+   if (cached != NULL)
+   {
+      if (!cached->tracked)
+         return false;
+      /* Copies: a later invalidation may empty the cache under the caller. */
+      if (schema_out != NULL)
+         *schema_out = pstrdup(cached->schema);
+      if (name_out != NULL)
+         *name_out = pstrdup(cached->name);
+      return true;
+   }
 
    /*
     * An entry may be written either qualified ("public.orders") or bare
@@ -1801,14 +1908,15 @@ dbblue_audit_table_is_tracked(Relation rel, const char **schema_out,
       list_free(ancestors);
    }
 
+   if (tracked && schema_name == NULL)
+      schema_name = get_namespace_name(matched_nsp);
+   audit_tracked_store(RelationGetRelid(rel), tracked, schema_name,
+                       matched_name);
+
    if (tracked)
    {
       if (schema_out != NULL)
-      {
-         if (schema_name == NULL)
-            schema_name = get_namespace_name(matched_nsp);
          *schema_out = schema_name;
-      }
       if (name_out != NULL)
          *name_out = matched_name;
    }
