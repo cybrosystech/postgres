@@ -2841,14 +2841,21 @@ audit_write_row(const char *table_name, const char *operation,
 
    /*
     * Read Odoo's actor columns off the row itself.  Prefer the post-image:
-    * for an INSERT or UPDATE it carries the current write_uid, and for a
-    * DELETE there is no post-image so the pre-image is the last state the
-    * row was in.  A table without these columns simply yields nothing.
+    * for an INSERT or UPDATE it carries the current write_uid.  A table
+    * without these columns simply yields nothing.
+    *
+    * Not write_uid for a DELETE, though.  Odoo deletes with a plain DELETE
+    * and never writes write_uid first, so the deleted row's write_uid is the
+    * user who last edited it, not the one deleting it; recorded as
+    * odoo_changed_by, it named an innocent colleague as the deleter.  The
+    * database is not told who deletes, so that is left empty; the last
+    * editor remains visible in old_data.  create_uid is still recorded: it
+    * is true whatever the operation.
     */
    have_create_uid = audit_get_int_attr(actor_tuple, tupdesc, "create_uid",
                                         &create_uid);
-   have_write_uid = audit_get_int_attr(actor_tuple, tupdesc, "write_uid",
-                                       &write_uid);
+   have_write_uid = strcmp(operation, "DELETE") != 0 &&
+       audit_get_int_attr(actor_tuple, tupdesc, "write_uid", &write_uid);
 
    /*
     * Resolve the Odoo actor names here, BEFORE elevating -- so the lookup
