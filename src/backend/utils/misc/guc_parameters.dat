@@ -679,10 +679,11 @@
 },
 
 { name => 'dbblue_min_access_count', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
-  short_desc => 'Minimum table access count before the pinner warms a table.',
+  short_desc => 'Minimum table access count before the pinner warms a table (0 = no filter).',
+  long_desc => 'Counts come from pg_stat_user_tables and are zero after a restart or crash, so a non-zero value skips listed tables until they have been used.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'DBBluePinner_min_access_count',
-  boot_val => '100',
+  boot_val => '0',
   min => '0',
   max => 'INT_MAX',
 },

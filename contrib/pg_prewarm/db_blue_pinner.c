@@ -109,7 +109,9 @@
  * listed in pinned_tables. Prevents warming tables that are
  * configured but never actually accessed.
  *
- * Set to 0 to disable this filter (always warm listed tables).
+ * Defaults to 0: a table named in dbblue_pinned_tables is an explicit
+ * request, and access counts are zero after a restart or crash, so a
+ * non-zero default would pin nothing on a cold start.
  */
 
 /* =========================================================================
@@ -129,6 +131,7 @@ typedef struct PinEntry
     Oid     relspcOid;      /* pg_class.reltablespace */
     int64   table_size;     /* bytes, from pg_total_relation_size */
     int64   access_count;   /* seq_scan + idx_scan */
+    int     list_pos;       /* position in dbblue_pinned_tables */
     float4  cache_ratio;    /* fraction currently in shared_buffers */
     uint8   tier;           /* SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2 */
 } PinEntry;
@@ -152,7 +155,7 @@ static int   ResolvePinEntries(PinEntry *entries, int max_entries);
 static void  SortEntriesByAccessCount(PinEntry *entries, int nentries);
 static float4 GetRelCacheRatio(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
-static int64 GetRelAccessCount(const char *table_name);
+static int64 GetRelAccessCount(Oid relid);
 static void  PrewarmRelationIntoBuffers(PinEntry *entry);
 static void  SoftPinRelationIndexes(PinEntry *entry);
 static uint8 ParseTierSuffix(char *table_name);
@@ -286,9 +289,14 @@ PinnerRunCycleSafe(void)
         EmitErrorReport();
         FlushErrorState();
         AbortCurrentTransaction();
-        elog(LOG,
-             "db_blue pinner: cycle failed; worker continues, will retry next "
-             "interval");
+        if (DBBluePinner_check_interval > 0)
+            elog(LOG,
+                 "db_blue pinner: cycle failed; worker continues, will retry "
+                 "in %ds", DBBluePinner_check_interval);
+        else
+            elog(LOG,
+                 "db_blue pinner: cycle failed; dbblue_pin_check_interval is "
+                 "0, so there will be no retry until the next restart");
     }
     PG_END_TRY();
 }
@@ -492,7 +500,7 @@ PinnerRunCycle(void)
         goto cycle_end;
     }
 
-    /* ---- Sort: highest access count first ---- */
+    /* ---- Sort: tier 1 first, then the order given in the list ---- */
     SortEntriesByAccessCount(entries, nentries);
 
     /* ---- Process each table ---- */
@@ -680,7 +688,8 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
             e->relspcOid = MyDatabaseTableSpace;
         e->tier         = tier;
         e->table_size   = GetRelTotalSize(relid);
-        e->access_count = GetRelAccessCount(table_name);
+        e->access_count = GetRelAccessCount(relid);
+        e->list_pos     = nentries;
         e->cache_ratio  = GetRelCacheRatio(relid);
 
         nentries++;
@@ -727,22 +736,23 @@ GetRelTotalSize(Oid relid)
 
 /*
  * GetRelAccessCount — total access count from pg_stat_user_tables.
- * Returns seq_scan + idx_scan for the given table name.
+ * Returns seq_scan + idx_scan for the given table, matched by OID so two
+ * same-named tables in different schemas cannot be confused.
  * Returns 0 if table has no statistics yet (never accessed).
  */
 static int64
-GetRelAccessCount(const char *table_name)
+GetRelAccessCount(Oid relid)
 {
     int         ret;
     int64       count = 0;
     static const char *query =
         "SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0) "
         "FROM pg_stat_user_tables "
-        "WHERE relname = $1";
+        "WHERE relid = $1";
     Datum       args[1];
-    Oid         argtypes[1] = { TEXTOID };
+    Oid         argtypes[1] = { OIDOID };
 
-    args[0] = CStringGetTextDatum(table_name);
+    args[0] = ObjectIdGetDatum(relid);
 
     ret = SPI_execute_with_args(query, 1, argtypes, args, NULL, true, 1);
     if (ret == SPI_OK_SELECT && SPI_processed > 0)
@@ -820,9 +830,13 @@ CompareEntriesByAccessCount(const void *a, const void *b)
     if (ea->tier != eb->tier)
         return (ea->tier == SOFT_PIN_TIER_1) ? -1 : 1;
 
-    /* Within same tier: higher access count first */
-    if (eb->access_count > ea->access_count) return  1;
-    if (eb->access_count < ea->access_count) return -1;
+    /*
+     * Within the same tier: the order the user wrote in dbblue_pinned_tables.
+     * Access counts are zero after a restart or crash, so they cannot rank
+     * tables; list order is stable and predictable when the budget runs out.
+     */
+    if (ea->list_pos < eb->list_pos) return -1;
+    if (ea->list_pos > eb->list_pos) return  1;
     return 0;
 }
 
