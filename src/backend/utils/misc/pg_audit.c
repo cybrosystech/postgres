@@ -1,11 +1,14 @@
 #include "postgres.h"
 #include "access/htup_details.h"
+#include "access/parallel.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "catalog/partition.h"
 #include "commands/trigger.h"   /* SessionReplicationRole */
 #include "catalog/pg_authid.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "executor/execdesc.h"
@@ -19,8 +22,17 @@
 #include "nodes/miscnodes.h"
 #include "nodes/plannodes.h"
 #include "parser/scansup.h"
+#include "pgstat.h"
+#include "postmaster/bgworker.h"
+#include "postmaster/dbblue_audit_pruner.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
+#include "storage/lock.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/inval.h"
+#include "utils/wait_event.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/varlena.h"
@@ -422,7 +434,7 @@ dbblue_audit_xact_callback(XactEvent event, void *arg)
    if (event == XACT_EVENT_ABORT)
    {
        audit_table_checked = false;
-       audit_table_available = true;   /* re-probe rather than stay disabled */
+       audit_table_available = true;   /* re-probe rather than stay disabled */ 
 
        /*
         * The saved plan references the log table by OID.  If that table was
@@ -726,7 +738,226 @@ dbblue_audit_maybe_prune(void)
 * times — but the static flag above means we only ever call it
 * once per backend session.
 * ---------------------------------------------------------------- */
-static void dbblue_audit_ensure_log_table_guts(void);
+static void dbblue_audit_ensure_log_table_guts(bool create);
+static bool audit_log_create_objects(void);
+
+/* What audit_log_state() found. */
+typedef enum AuditLogState
+{
+   AUDIT_LOG_READY,            /* usable as it is */
+   AUDIT_LOG_INCOMPLETE,       /* missing, or lacks its grants: create it */
+   AUDIT_LOG_FOREIGN,          /* not the bootstrap superuser's: refuse it */
+} AuditLogState;
+
+/*
+ * audit_log_state
+ *
+ * Is dbblue.dbblue_audit_log there and usable: an ordinary table that the
+ * bootstrap superuser owns, in a schema it owns, readable by PUBLIC (see
+ * audit_log_create_objects() for why)?  Writing to it needs no other
+ * check, since rows are written as the bootstrap superuser.
+ *
+ * Read from the catalog caches rather than by SQL, because those see the
+ * latest committed catalog state, and a query on pg_class would not: the
+ * log may have just been created by the setup worker, after this
+ * transaction's snapshot was taken -- always so for an Odoo request, which
+ * runs at REPEATABLE READ.  The caller accepts invalidation messages first
+ * when that matters.
+ * ---------------------------------------------------------------- */
+static AuditLogState
+audit_log_state(void)
+{
+   Oid         nspoid;
+   Oid         relid;
+   HeapTuple   tup;
+   Oid         owner;
+   char        relkind;
+   bool        isnull;
+   Datum       acldatum;
+   bool        public_select = false;
+
+   nspoid = get_namespace_oid("dbblue", true);
+   if (!OidIsValid(nspoid))
+       return AUDIT_LOG_INCOMPLETE;
+
+   tup = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(nspoid));
+   if (!HeapTupleIsValid(tup))
+       return AUDIT_LOG_INCOMPLETE;
+   owner = ((Form_pg_namespace) GETSTRUCT(tup))->nspowner;
+   ReleaseSysCache(tup);
+   if (owner != BOOTSTRAP_SUPERUSERID)
+       return AUDIT_LOG_FOREIGN;
+
+   relid = get_relname_relid("dbblue_audit_log", nspoid);
+   if (!OidIsValid(relid))
+       return AUDIT_LOG_INCOMPLETE;
+
+   tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+   if (!HeapTupleIsValid(tup))
+       return AUDIT_LOG_INCOMPLETE;
+   owner = ((Form_pg_class) GETSTRUCT(tup))->relowner;
+   relkind = ((Form_pg_class) GETSTRUCT(tup))->relkind;
+   acldatum = SysCacheGetAttr(RELOID, tup, Anum_pg_class_relacl, &isnull);
+   if (!isnull)
+       public_select = (aclmask(DatumGetAclP(acldatum), ACL_ID_PUBLIC, owner,
+                                ACL_SELECT, ACLMASK_ANY) != 0);
+   ReleaseSysCache(tup);
+
+   if (relkind != RELKIND_RELATION || owner != BOOTSTRAP_SUPERUSERID)
+       return AUDIT_LOG_FOREIGN;
+
+   /* A log made by an older dbblue: the setup adds the grant. */
+   if (!public_select)
+       return AUDIT_LOG_INCOMPLETE;
+
+   return AUDIT_LOG_READY;
+}
+
+/* How long a waiting writer gives the setup worker to get going. */
+#define AUDIT_SETUP_STARTUP_TIMEOUT_MS  10000
+
+/*
+ * audit_log_setup_by_worker
+ *
+ * Create or upgrade the audit log in a short transaction of its own, run by
+ * a background worker in this database, and wait for it to finish.  Returns
+ * false if no worker could be started, in which case the caller does the
+ * setup itself, as it always used to.
+ *
+ * Doing it in the user's own transaction, as before, made the new log part
+ * of that transaction: a ROLLBACK TO SAVEPOINT -- which an Odoo import does
+ * for every rejected record -- dropped it again while this backend still
+ * believed it was there, so every later audited row failed; nobody else
+ * could see it until that transaction committed, so every other first
+ * writer waited for it, however long the import ran; and then failed with
+ * a unique violation on pg_namespace, having tried to create the same
+ * schema.  The worker commits within milliseconds, and setups run one at
+ * a time (DbblueAuditLogSetupMain), so the second finds the log ready.
+ *
+ * The worker never waits longer than its lock_timeout, so a lock this
+ * transaction holds cannot leave the two waiting for each other: the
+ * setup fails instead, and the caller reports that.
+ * ---------------------------------------------------------------- */
+static bool
+audit_log_setup_by_worker(void)
+{
+   BackgroundWorker worker;
+   BackgroundWorkerHandle *handle;
+   TimestampTz deadline;
+   bool        started = false;
+
+   if (!IsUnderPostmaster || IsParallelWorker())
+       return false;
+
+   memset(&worker, 0, sizeof(worker));
+   worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+       BGWORKER_BACKEND_DATABASE_CONNECTION;
+   worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+   worker.bgw_restart_time = BGW_NEVER_RESTART;
+   snprintf(worker.bgw_library_name, MAXPGPATH, "postgres");
+   snprintf(worker.bgw_function_name, BGW_MAXLEN, "DbblueAuditLogSetupMain");
+   snprintf(worker.bgw_name, BGW_MAXLEN, "dbblue audit log setup");
+   snprintf(worker.bgw_type, BGW_MAXLEN, "dbblue audit log setup");
+   worker.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
+   worker.bgw_notify_pid = MyProcPid;
+
+   if (!RegisterDynamicBackgroundWorker(&worker, &handle))
+       return false;
+
+   deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                          AUDIT_SETUP_STARTUP_TIMEOUT_MS);
+   for (;;)
+   {
+       BgwHandleStatus status;
+       pid_t       pid;
+
+       CHECK_FOR_INTERRUPTS();
+
+       status = GetBackgroundWorkerPid(handle, &pid);
+       if (status == BGWH_STOPPED)
+           break;
+       if (status == BGWH_POSTMASTER_DIED)
+       {
+           pfree(handle);
+           return false;
+       }
+       if (status == BGWH_STARTED)
+           started = true;
+       else if (!started && GetCurrentTimestamp() >= deadline)
+       {
+           /* Never started: do it here instead. */
+           TerminateBackgroundWorker(handle);
+           pfree(handle);
+           return false;
+       }
+
+       (void) WaitLatch(MyLatch,
+                        WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                        100L, WAIT_EVENT_BGWORKER_SHUTDOWN);
+       ResetLatch(MyLatch);
+   }
+
+   pfree(handle);
+   return true;
+}
+
+/* Two-key advisory lock that serializes the setup workers of a database. */
+#define AUDIT_SETUP_LOCK_KEY1   0x6462626C      /* "dbbl" */
+#define AUDIT_SETUP_LOCK_KEY2   1
+
+/*
+ * DbblueAuditLogSetupMain
+ *
+ * The setup worker started by audit_log_setup_by_worker(): connect to the
+ * database as the bootstrap superuser, create or upgrade the audit log in
+ * one transaction, commit, exit.  Errors end the worker and go to the
+ * server log; the waiting writer finds the log still not ready and says
+ * so.
+ * ---------------------------------------------------------------- */
+void
+DbblueAuditLogSetupMain(Datum main_arg)
+{
+   LOCKTAG     tag;
+
+   BackgroundWorkerUnblockSignals();
+   BackgroundWorkerInitializeConnectionByOid(DatumGetObjectId(main_arg),
+                                             InvalidOid, 0);
+
+   /* Superuser: resolve nothing from a user-writable schema. */
+   SetConfigOption("search_path", "pg_catalog, pg_temp",
+                   PGC_SUSET, PGC_S_SESSION);
+   /* Never wait for long behind another session's lock; see above. */
+   SetConfigOption("lock_timeout", "5s", PGC_SUSET, PGC_S_SESSION);
+
+   SetCurrentStatementStartTimestamp();
+   StartTransactionCommand();
+   pgstat_report_activity(STATE_RUNNING, "dbblue audit: creating the audit log");
+
+   /*
+    * One setup at a time per database, taken before the snapshot so that a
+    * second worker sees what the first committed: two writers that both
+    * found no log start a worker each, and the second must find the log
+    * ready rather than race to create the same schema.
+    */
+   SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, AUDIT_SETUP_LOCK_KEY1,
+                        AUDIT_SETUP_LOCK_KEY2, 2);
+   (void) LockAcquire(&tag, ExclusiveLock, false, false);
+
+   PushActiveSnapshot(GetTransactionSnapshot());
+   if (SPI_connect() != SPI_OK_CONNECT)
+       elog(ERROR, "SPI_connect failed");
+
+   if (audit_log_state() == AUDIT_LOG_INCOMPLETE &&
+       !audit_log_create_objects())
+       elog(ERROR, "dbblue_audit: the audit log could not be set up");
+
+   SPI_finish();
+   PopActiveSnapshot();
+   CommitTransactionCommand();
+   pgstat_report_activity(STATE_IDLE, NULL);
+
+   proc_exit(0);
+}
 
 /*
  * Create the log table if needed, with the bootstrap superuser's rights.
@@ -740,6 +971,8 @@ dbblue_audit_ensure_log_table(void)
    AuditPriv   priv;
    MemoryContext oldcxt;
    ResourceOwner oldowner;
+   AuditLogState state;
+   bool        create;
 
    if (audit_table_checked)
        return;
@@ -758,6 +991,46 @@ dbblue_audit_ensure_log_table(void)
        return;
 
    /*
+    * Register the xact callback once per session; it resets these flags
+    * when a transaction ends (see dbblue_audit_xact_callback).
+    */
+   if (!xact_callback_registered)
+   {
+       RegisterXactCallback(dbblue_audit_xact_callback, NULL);
+       xact_callback_registered = true;
+   }
+
+   /* The common case, once per backend: the log is there and usable. */
+   state = audit_log_state();
+   if (state == AUDIT_LOG_READY)
+   {
+       audit_table_checked = true;
+       audit_table_available = true;
+       return;
+   }
+
+   /*
+    * Missing, or made by an older dbblue: have a worker create or upgrade
+    * it, committed at once and independent of this transaction.  Only if no
+    * worker could be started is it done below, in this transaction, as it
+    * always used to be.  A log that belongs to another role is refused
+    * below with the reason; there is nothing to create.
+    */
+   if (state == AUDIT_LOG_INCOMPLETE && audit_log_setup_by_worker())
+   {
+       AcceptInvalidationMessages();   /* see the worker's catalog changes */
+       if (audit_log_state() == AUDIT_LOG_READY)
+       {
+           audit_table_checked = true;
+           audit_table_available = true;
+           return;
+       }
+       create = false;         /* it failed: report it, don't redo it here */
+   }
+   else
+       create = (state == AUDIT_LOG_INCOMPLETE);
+
+   /*
     * Contained in a subtransaction, because everything inside can raise:
     * the DDL races another backend creating the same schema, a GRANT hits
     * an unexpected ownership, or the retention sweep trips over a trigger
@@ -773,7 +1046,7 @@ dbblue_audit_ensure_log_table(void)
 
    PG_TRY();
    {
-       dbblue_audit_ensure_log_table_guts();
+       dbblue_audit_ensure_log_table_guts(create);
        audit_priv_leave(&priv);
        ReleaseCurrentSubTransaction();
        MemoryContextSwitchTo(oldcxt);
@@ -879,86 +1152,69 @@ audit_verify_log_table_owner(void)
                 errhint("Drop the conflicting object so the audit log can be created.")));
 }
 
+/*
+ * Set the log up in this transaction (create), or -- when it cannot be
+ * made usable from here -- raise the reason.  Runs as the bootstrap
+ * superuser inside the caller's subtransaction, which turns an error into
+ * a refused statement or a WARNING per dbblue_audit_require_write.
+ */
 static void
-dbblue_audit_ensure_log_table_guts(void)
+dbblue_audit_ensure_log_table_guts(bool create)
 {
-   int spi_ret;
-
-
-   if (audit_table_checked)
-       return;
-
-
-   /*
-    * Register the xact callback once per session to reset the flag if a
-    * transaction aborts (which would discard the audit table and require
-    * recreating it in the next transaction).
-    */
-   if (!xact_callback_registered)
-   {
-       RegisterXactCallback(dbblue_audit_xact_callback, NULL);
-       xact_callback_registered = true;
-   }
-
-
    if (SPI_connect() != SPI_OK_CONNECT)
    {
        elog(WARNING, "dbblue_audit: SPI_connect failed in ensure_log_table");
        return;
    }
 
-   /*
-    * Fast path.  Once the log table exists there is nothing to create, and
-    * running the DDL below anyway would fail for every non-superuser:
-    * CREATE SCHEMA IF NOT EXISTS still requires CREATE on the database even
-    * when the schema is already there, and that error would propagate out
-    * of the audit path and abort the user's own statement.
-    */
-   spi_ret = SPI_execute(
-       "SELECT to_regclass('dbblue.dbblue_audit_log') IS NOT NULL"
-       "   AND has_table_privilege('dbblue.dbblue_audit_log', 'INSERT')"
-       "   AND coalesce(has_sequence_privilege("
-       "         pg_get_serial_sequence('dbblue.dbblue_audit_log','id'),"
-       "         'USAGE'), true)"
-       /*
-        * Also require that PUBLIC already has SELECT (grantee 0 in the ACL).
-        * A log table created by an older dbblue was REVOKEd from PUBLIC with
-        * no grant; falling through here re-runs the grant block (once) so
-        * such a database gains the read access non-superuser backups need.
-        */
-       "   AND EXISTS (SELECT 1 FROM pg_class c, aclexplode(c.relacl) a"
-       "                WHERE c.oid = to_regclass('dbblue.dbblue_audit_log')"
-       "                  AND a.grantee = 0 AND a.privilege_type = 'SELECT')"
-       /*
-        * And that both schema and table are the bootstrap superuser's own
-        * (see audit_verify_log_table_owner()).  Existence and INSERT
-        * privilege prove nothing here: the elevated identity has privilege
-        * on every table, including one another role planted.  Anything
-        * else falls through to the slow path, which refuses it with the
-        * reason.
-        */
-       "   AND EXISTS (SELECT 1 FROM pg_class c"
-       "                 JOIN pg_namespace n ON n.oid = c.relnamespace"
-       "                WHERE c.oid = to_regclass('dbblue.dbblue_audit_log')"
-       "                  AND c.relkind = " CppAsString2(RELKIND_RELATION)
-       "                  AND c.relowner = " CppAsString2(BOOTSTRAP_SUPERUSERID)
-       "                  AND n.nspowner = " CppAsString2(BOOTSTRAP_SUPERUSERID) ")",
-       true, 1);
-
-   if (spi_ret == SPI_OK_SELECT && SPI_processed == 1)
+   if (!create)
    {
-       bool        isnull;
-       Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
-                                     SPI_tuptable->tupdesc, 1, &isnull);
-
-       if (!isnull && DatumGetBool(d))
-       {
-           audit_table_checked = true;
-           audit_table_available = true;
-           SPI_finish();
-           return;
-       }
+       /*
+        * It belongs to another role, which the owner check reports by name,
+        * or else the setup worker failed and logged why.
+        */
+       if (OidIsValid(get_namespace_oid("dbblue", true)))
+           audit_verify_log_table_owner();
+       ereport(ERROR,
+               (errmsg("the worker that sets up the audit log failed; the server log has the reason")));
    }
+
+   if (audit_log_create_objects())
+   {
+       /*
+        * Mark it done for this session only after success.
+        * CommandCounterIncrement makes the new table visible
+        * to subsequent SPI calls in the same transaction.
+        */
+       CommandCounterIncrement();
+       audit_table_checked = true;
+
+       /*
+        * A failure earlier in this session (see the PG_CATCH in
+        * dbblue_audit_ensure_log_table) cleared this, and only an aborted
+        * transaction would otherwise set it again; once the log is usable,
+        * this backend must resume auditing.
+        */
+       audit_table_available = true;
+       elog(DEBUG1, "dbblue_audit: dbblue_audit_log table ensured");
+   }
+
+   SPI_finish();
+}
+
+/*
+ * audit_log_create_objects
+ *
+ * Create the dbblue schema and the audit log, or bring a log made by an
+ * older dbblue up to date (Odoo columns, index, grants).  Returns false if
+ * a step reported failure without raising an error.  The caller holds an
+ * SPI connection and runs as the bootstrap superuser: the setup worker, or
+ * a writer for which no worker could be started.
+ */
+static bool
+audit_log_create_objects(void)
+{
+   int spi_ret;
 
    /*
     * Create the dbblue schema if it doesn't exist, then create the audit log
@@ -972,8 +1228,7 @@ dbblue_audit_ensure_log_table_guts(void)
    if (spi_ret < 0)
    {
        elog(WARNING, "dbblue_audit: failed to create dbblue schema: %d", spi_ret);
-       SPI_finish();
-       return;
+       return false;
    }
 
    spi_ret = SPI_execute(
@@ -1004,8 +1259,7 @@ dbblue_audit_ensure_log_table_guts(void)
    if (spi_ret < 0)
    {
        elog(WARNING, "dbblue_audit: failed to create dbblue_audit_log table: %d", spi_ret);
-       SPI_finish();
-       return;
+       return false;
    }
 
    /*
@@ -1096,29 +1350,12 @@ dbblue_audit_ensure_log_table_guts(void)
            false, 0);
 
    if (spi_ret < 0)
-       elog(WARNING, "dbblue_audit: failed to set table permissions: %d", spi_ret);
-   else
    {
-       /*
-        * Mark it done for this session only after success.
-        * CommandCounterIncrement makes the new table visible
-        * to subsequent SPI calls in the same transaction.
-        */
-       CommandCounterIncrement();
-       audit_table_checked = true;
-
-       /*
-        * A failure earlier in this session (see the PG_CATCH in
-        * dbblue_audit_ensure_log_table) cleared this, and only an aborted
-        * transaction would otherwise set it again; once the log is usable,
-        * this backend must resume auditing.
-        */
-       audit_table_available = true;
-       elog(DEBUG1, "dbblue_audit: dbblue_audit_log table ensured");
+       elog(WARNING, "dbblue_audit: failed to set table permissions: %d", spi_ret);
+       return false;
    }
 
-
-   SPI_finish();
+   return true;
 }
 
 
