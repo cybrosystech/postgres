@@ -693,6 +693,13 @@ probe_waits(void)
 		MemoryContextSwitchTo(oldcxt);
 	}
 
+	/*
+	 * Lets tests hold the sampler between passes.  This is deliberately
+	 * before ProcArrayLock is taken: pausing while holding it would block
+	 * every backend that needs the lock exclusively.
+	 */
+	INJECTION_POINT("dbblue-wait-sampler-probe-start", NULL);
+
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
 
 	/* Lets tests raise an ERROR while ProcArrayLock is held. */
@@ -737,12 +744,19 @@ probe_waits(void)
 
 		datid = proc->databaseId;
 
+		/*
+		 * Read the QueryID live, not through pgstat_get_beentry_by_proc_number():
+		 * that returns a transaction-scoped snapshot of the status array, and
+		 * this worker probes outside any transaction, so the snapshot would
+		 * outlive the query it was taken for and wait samples would be charged
+		 * to a query that has already finished.  Passing the pid we just read
+		 * from PGPROC makes the accessor reject an entry that belongs to a
+		 * different backend.  On any failure the sample carries no QueryID.
+		 */
 		if (dbblue_wait_sampling_profile_queries != DBBLUE_WS_PROFILE_QUERIES_NONE)
 		{
-			PgBackendStatus *beentry = pgstat_get_beentry_by_proc_number(i);
-
-			if (beentry)
-				queryid = beentry->st_query_id;
+			if (!pgstat_get_live_query_id(i, pid, &queryid))
+				queryid = 0;
 		}
 
 		/* History: detect a transition, or a slot that changed owner */
