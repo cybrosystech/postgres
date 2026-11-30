@@ -247,6 +247,7 @@ CreateCachedPlan(const RawStmt *raw_parse_tree,
 	plansource->is_oneshot = false;
 	plansource->is_complete = false;
 	plansource->is_saved = false;
+	plansource->keep_on_discard = false;
 	plansource->is_valid = false;
 	plansource->generation = 0;
 	plansource->generic_cost = -1;
@@ -346,6 +347,7 @@ CreateOneShotCachedPlan(RawStmt *raw_parse_tree,
 	plansource->is_oneshot = true;
 	plansource->is_complete = false;
 	plansource->is_saved = false;
+	plansource->keep_on_discard = false;
 	plansource->is_valid = false;
 	plansource->generation = 0;
 	plansource->generic_cost = -1;
@@ -606,6 +608,7 @@ DropCachedPlan(CachedPlanSource *plansource)
 	{
 		dlist_delete(&plansource->node);
 		plansource->is_saved = false;
+	plansource->keep_on_discard = false;
 	}
 
 	/* Decrement generic CachedPlan's refcount and drop if no longer needed */
@@ -2377,10 +2380,11 @@ PlanCacheSysCallback(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 }
 
 /*
- * ResetPlanCache: invalidate all cached plans.
+ * ResetPlanCacheInternal: invalidate cached plans.  With keep_flagged, plan
+ * sources marked keep_on_discard (autoprepare's) are left valid.
  */
-void
-ResetPlanCache(void)
+static void
+ResetPlanCacheInternal(bool keep_flagged)
 {
 	dlist_iter	iter;
 
@@ -2393,6 +2397,9 @@ ResetPlanCache(void)
 
 		/* No work if it's already invalidated */
 		if (!plansource->is_valid)
+			continue;
+
+		if (keep_flagged && plansource->keep_on_discard)
 			continue;
 
 		/*
@@ -2421,6 +2428,30 @@ ResetPlanCache(void)
 
 		cexpr->is_valid = false;
 	}
+}
+
+/*
+ * ResetPlanCache: invalidate all cached plans.
+ */
+void
+ResetPlanCache(void)
+{
+	ResetPlanCacheInternal(false);
+}
+
+/*
+ * ResetPlanCacheForDiscard: DISCARD ALL's version of ResetPlanCache.
+ *
+ * dbblue: connection pools (Odoo's, via psycopg2 connection.reset()) send
+ * DISCARD ALL on every borrow.  Autoprepare's cached statements stay correct
+ * across it, because reuse revalidates search_path, role and any catalog
+ * invalidation (dropped temp tables included), so they are left alone; every
+ * other cached plan and expression is invalidated as before.
+ */
+void
+ResetPlanCacheForDiscard(void)
+{
+	ResetPlanCacheInternal(true);
 }
 
 /*

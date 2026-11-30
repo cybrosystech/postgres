@@ -75,7 +75,7 @@ DiscardAll(bool isTopLevel)
 	DropAllPreparedStatements();
 	Async_UnlistenAll();
 	LockReleaseAll(USER_LOCKMETHOD, true);
-	ResetPlanCache();
+	ResetPlanCacheForDiscard();
 
 	/*
 	 * dbblue: deliberately NOT AutoprepareReset().  Connection poolers and
@@ -83,6 +83,9 @@ DiscardAll(bool isTopLevel)
 	 * ALL, and clearing here would empty the autoprepare table on every
 	 * request.  Its plans stay correct across sessions' state changes: the
 	 * plancache revalidates search_path, role and invalidations on reuse.
+	 * For the same reason ResetPlanCacheForDiscard() above leaves autoprepare's
+	 * cached statements valid; otherwise each pool borrow would throw away the
+	 * reusable plan and every request would plan again.
 	 * DISCARD PLANS and dbblue_autoprepare_reset() clear it explicitly.
 	 */
 	ResetTempTableNamespace();

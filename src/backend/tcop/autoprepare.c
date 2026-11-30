@@ -1414,6 +1414,7 @@ aprep_promote(AutoprepareEntry *entry, Query *analyzed_query,
 
 	if (ps != NULL)
 	{
+		ps->keep_on_discard = true; /* survive DISCARD ALL (pool resets) */
 		SaveCachedPlan(ps); /* reparents the plan to CacheMemoryContext +
 							 * registers it for invalidation callbacks */
 		entry->plansource = ps;
