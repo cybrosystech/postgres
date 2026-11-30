@@ -671,7 +671,7 @@
 
 { name => 'dbblue_audit_operations', type => 'string', context => 'PGC_SUSET', group => 'LOGGING_WHAT',
   short_desc => 'Selects which DML operations the dedicated audit log records.',
-  long_desc => 'A comma-separated list of "insert", "update" and "delete", or "all" or "none". Only operations named here are written to the audit log, and only for tables listed in dbblue_audit_tables. The default records updates and deletes, which is what the audit log covered before this setting existed.',
+  long_desc => 'A comma-separated list of "insert", "update" and "delete", or "all" or "none". Only operations named here are written to the audit log, and only for tables listed in dbblue_audit_tables. "delete" also records each TRUNCATE of such a table, as one row with the number of rows it removed. The default records updates and deletes, which is what the audit log covered before this setting existed.',
   flags => 'GUC_LIST_INPUT',
   variable => 'dbblue_audit_operations',
   boot_val => '"update,delete"',

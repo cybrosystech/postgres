@@ -183,6 +183,9 @@ static void audit_forget_plan(void);
 static void audit_exclude_refresh(void);
 static void audit_exclude_check_table(TupleDesc tupdesc, const char *schema_name, const char *table_name);
 static void dbblue_audit_maybe_prune(void);
+static void audit_write_row(const char *table_name, const char *operation,
+                            const char *old_json, const char *new_json,
+                            HeapTuple actor_tuple, TupleDesc tupdesc);
 static bool audit_retention_is_set(void);
 static SPIPlanPtr audit_insert_plan(void);
 static const char *odoo_actor_name(int32 uid);
@@ -2577,19 +2580,6 @@ dbblue_audit_write(Relation rel,
 {
    char       *old_json  = NULL;
    char       *new_json  = NULL;
-   const char *username;
-   const char *sess_user;
-   char        client_addr[64] = "local";
-   HeapTuple   actor_tuple;
-   int32       create_uid = 0;
-   int32       write_uid = 0;
-   bool        have_create_uid;
-   bool        have_write_uid;
-   const char *created_by = NULL;
-   const char *changed_by = NULL;
-   AuditPriv   priv;
-   MemoryContext oldcxt;
-   ResourceOwner oldowner;
    Bitmapset  *keepcols = NULL;
    HeapTuple   counterpart_old = NULL;
    HeapTuple   counterpart_new = NULL;
@@ -2649,6 +2639,34 @@ dbblue_audit_write(Relation rel,
    }
    list_free_deep(redact_names);
 
+   audit_write_row(table_name, operation, old_json, new_json,
+                   (new_tuple != NULL) ? new_tuple : old_tuple, tupdesc);
+}
+
+/*
+ * audit_write_row
+ *
+ * The second half of dbblue_audit_write(): record who, from where, and the
+ * Odoo actor read off actor_tuple (NULL for none), then insert the row.
+ * Also used for a TRUNCATE, which has no row images of its own.
+ */
+static void
+audit_write_row(const char *table_name, const char *operation,
+                const char *old_json, const char *new_json,
+                HeapTuple actor_tuple, TupleDesc tupdesc)
+{
+   const char *username;
+   const char *sess_user;
+   char        client_addr[64] = "local";
+   int32       create_uid = 0;
+   int32       write_uid = 0;
+   bool        have_create_uid;
+   bool        have_write_uid;
+   const char *created_by = NULL;
+   const char *changed_by = NULL;
+   AuditPriv   priv;
+   MemoryContext oldcxt;
+   ResourceOwner oldowner;
 
    username  = GetUserNameFromId(GetUserId(), false);
    sess_user = GetUserNameFromId(GetSessionUserId(), false);
@@ -2665,7 +2683,6 @@ dbblue_audit_write(Relation rel,
     * DELETE there is no post-image so the pre-image is the last state the
     * row was in.  A table without these columns simply yields nothing.
     */
-   actor_tuple = (new_tuple != NULL) ? new_tuple : old_tuple;
    have_create_uid = audit_get_int_attr(actor_tuple, tupdesc, "create_uid",
                                         &create_uid);
    have_write_uid = audit_get_int_attr(actor_tuple, tupdesc, "write_uid",
@@ -2980,6 +2997,129 @@ dbblue_audit_capture_insert(ResultRelInfo *rri, TupleTableSlot *newslot)
        audit_in_progress = false;
    }
    PG_END_TRY();
+}
+
+/* Rows in rel now: what a TRUNCATE of it is about to remove. */
+static int64
+audit_count_rows(Relation rel)
+{
+   Snapshot    snap = RegisterSnapshot(GetLatestSnapshot());
+   TableScanDesc scan = table_beginscan(rel, snap, 0, NULL, SO_NONE);
+   TupleTableSlot *slot = table_slot_create(rel, NULL);
+   int64       n = 0;
+
+   while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+   {
+       CHECK_FOR_INTERRUPTS();
+       n++;
+   }
+
+   ExecDropSingleTupleTableSlot(slot);
+   table_endscan(scan);
+   UnregisterSnapshot(snap);
+   return n;
+}
+
+/* ----------------------------------------------------------------
+ * dbblue_audit_capture_truncate
+ *
+ * Record a TRUNCATE of audited tables: one audit row per table, saying how
+ * many rows it removed.  Called from ExecuteTruncateGuts() with every
+ * relation the statement truncates -- those named, their partitions, and
+ * any reached by CASCADE -- before any is emptied, so their rows can still
+ * be counted.
+ *
+ * Row-level auditing never sees a TRUNCATE: it removes every row without
+ * deleting any one of them, so the owner of an audited table could empty
+ * it and leave the trail looking untouched.  An audit row per removed row
+ * would make TRUNCATE as slow as the DELETE it replaces; one row saying
+ * that it happened, who did it, from where, and how much it removed keeps
+ * the evidence and most of the speed.  Counting costs one scan of each
+ * table, under the lock the TRUNCATE already holds.
+ *
+ * It is recorded when deletes are (dbblue_audit_operations), since a
+ * TRUNCATE deletes every row.  A partition counts toward the name its
+ * audit rows are logged under, so truncating a partitioned table gives
+ * one row for it rather than one per partition.
+ * ---------------------------------------------------------------- */
+typedef struct AuditTruncateCount
+{
+   const char *nspname;
+   const char *relname;
+   int64       rows;
+} AuditTruncateCount;
+
+void
+dbblue_audit_capture_truncate(List *rels)
+{
+   List       *counts = NIL;
+   ListCell   *lc;
+
+   if (!dbblue_audit_active(DBBLUE_AUDIT_DELETE))
+       return;
+
+   foreach(lc, rels)
+   {
+       Relation    rel = (Relation) lfirst(lc);
+       const char *nspname;
+       const char *relname;
+       AuditTruncateCount *tc = NULL;
+       ListCell   *lc2;
+
+       /* No rows of its own; its partitions are in the list. */
+       if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+           continue;
+       if (!dbblue_audit_table_is_tracked(rel, &nspname, &relname))
+           continue;
+
+       foreach(lc2, counts)
+       {
+           AuditTruncateCount *c = (AuditTruncateCount *) lfirst(lc2);
+
+           if (strcmp(c->relname, relname) == 0 &&
+               strcmp(c->nspname, nspname) == 0)
+           {
+               tc = c;
+               break;
+           }
+       }
+       if (tc == NULL)
+       {
+           tc = palloc0_object(AuditTruncateCount);
+           tc->nspname = nspname;
+           tc->relname = relname;
+           counts = lappend(counts, tc);
+       }
+       tc->rows += audit_count_rows(rel);
+   }
+
+   if (counts == NIL)
+       return;
+
+   audit_in_progress = true;
+   PG_TRY();
+   {
+       dbblue_audit_ensure_log_table();
+       if (audit_table_available)
+       {
+           foreach(lc, counts)
+           {
+               AuditTruncateCount *tc = (AuditTruncateCount *) lfirst(lc);
+               char        json[64];
+
+               snprintf(json, sizeof(json), "{\"rows_removed\": " INT64_FORMAT "}",
+                        tc->rows);
+               audit_write_row(tc->relname, "TRUNCATE", json, NULL,
+                               NULL, NULL);
+           }
+       }
+   }
+   PG_FINALLY();
+   {
+       audit_in_progress = false;
+   }
+   PG_END_TRY();
+   list_free_deep(counts);
 }
 
 

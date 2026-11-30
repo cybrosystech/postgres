@@ -107,6 +107,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/partcache.h"
+#include "utils/pg_audit.h"
 #include "utils/relcache.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -2345,6 +2346,12 @@ ExecuteTruncateGuts(List *explicit_rels,
 			RestoreUserContext(&ucxt);
 		resultRelInfo++;
 	}
+
+	/*
+	 * dbblue dedicated audit log: record the TRUNCATE of any audited table,
+	 * with how many rows it removes, while those rows can still be counted.
+	 */
+	dbblue_audit_capture_truncate(rels);
 
 	/*
 	 * OK, truncate each table.

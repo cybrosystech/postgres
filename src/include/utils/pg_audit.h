@@ -82,6 +82,9 @@ extern void  dbblue_audit_capture_delete(ResultRelInfo   *rri,
 extern void  dbblue_audit_capture_insert(ResultRelInfo   *rri,
                                          TupleTableSlot  *newslot);
 
+/* One audit row per audited table a TRUNCATE empties (tablecmds.c). */
+extern void  dbblue_audit_capture_truncate(List *rels);
+
 /*
  * Cross-partition UPDATE (row movement) is delete+insert under the hood; these
  * let the executor record it as one proper UPDATE instead of a bare INSERT.
