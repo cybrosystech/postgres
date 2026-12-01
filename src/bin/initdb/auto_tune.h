@@ -74,11 +74,13 @@ typedef struct AutoTuneSettings
 
 /*
  * Detect host specs and compute tuned settings, given the max_connections
- * value already chosen by initdb.  On detection failure, returns a struct
+ * value already chosen by initdb, and the max_wal_size given with -c in
+ * megabytes, or 0 if none was.  On detection failure, returns a struct
  * with valid = false and the caller should fall back to upstream defaults.
  */
 extern AutoTuneSettings auto_tune_compute(int max_connections,
 										   const char *data_dir,
-										   int wal_segment_size_mb);
+										   int wal_segment_size_mb,
+										   int max_wal_size_mb);
 
 #endif							/* AUTO_TUNE_H */

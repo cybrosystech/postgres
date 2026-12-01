@@ -61,8 +61,8 @@
  * a 32-bit build.  There the server accepts at most MAX_KILOBYTES =
  * INT_MAX / 1024 kB for work_mem and maintenance_work_mem, 1 kB short of
  * 2 GB, so a 2 GB value would make the server reject postgresql.conf and
- * initdb fail.  The cap is 1 GB rather than MAX_KILOBYTES itself, because a
- * value just under 2 GB would be rounded back up to 2GB by round_memory_kb().
+ * initdb fail.  The cap is 1 GB rather than just under MAX_KILOBYTES, for a
+ * clear margin below that limit.
  * shared_buffers gets the same cap: a 32-bit process cannot map much more
  * than that, and a larger value would be refused by initdb's shared memory
  * probe and replaced with 128 MB.  A 64-bit build has no such ceiling.
@@ -269,8 +269,10 @@ detect_total_ram(bool *from_cgroup)
 
 /*
  * Detect the number of CPUs this cluster may actually use: the online count,
- * or a cgroup CPU quota when one applies and is the tighter of the two.  Sets
- * *from_cgroup so initdb can say which it used.  Returns 0 on failure.
+ * lowered to the CPUs the process may run on (its affinity, as set by taskset
+ * or "docker run --cpuset-cpus", which the server inherits), or a cgroup CPU
+ * quota when one applies and is tighter still.  Sets *from_cgroup so initdb
+ * can say when it used the quota.  Returns 0 on failure.
  *
  * As with memory, the quota is the ceiling that matters for sizing a long-lived
  * cluster, not whatever load average happens to hold during initdb.
@@ -279,8 +281,12 @@ static int
 detect_cpu_count(bool *from_cgroup)
 {
 	int			cpus = get_online_cpus();
+	int			affinity = get_affinity_cpus();
 
 	*from_cgroup = false;
+
+	if (affinity > 0 && (cpus == 0 || affinity < cpus))
+		cpus = affinity;
 
 #if defined(__linux__)
 	{
@@ -467,19 +473,21 @@ clamp_int(int v, int lo, int hi)
 }
 
 /*
- * Round a kB value to a unit a human reads at a glance: whole gigabytes
- * once the value reaches 1 GB, whole megabytes below that (never below
- * 1 MB).  Every tuned memory setting goes through this so initdb reports
- * and writes them as "<n>GB"/"<n>MB" rather than an unwieldy raw kB count.
+ * Round a kB value to a unit a human reads at a glance.  Every tuned memory
+ * setting goes through this, so initdb reports and writes them as
+ * "<n>GB"/"<n>MB" rather than an unwieldy raw kB count:
  *
- * Sub-GB values round down, so a formula's result is never inflated past
- * what the host can back.  At or above 1 GB we round to the *nearest* GB
- * instead: flooring there would throw away up to 1023 MB, which on the
- * settings this tunes (shared_buffers, maintenance_work_mem) is a real
- * loss rather than a rounding artifact.
+ *   below 1 GB    down to a whole megabyte (never below 1 MB);
+ *   1 GB to 8 GB  down to a multiple of 256 MB;
+ *   8 GB and up   to the nearest gigabyte, at most about 6% either way.
  *
- * Both a whole MB and a whole GB are multiples of BLCKSZ (8 kB), which
- * shared_buffers requires.
+ * Below 8 GB a whole gigabyte is too coarse either way: rounding to the
+ * nearest one would turn 1.5 GB, a quarter of a 6 GB host, into 2 GB, a
+ * third of it, and flooring would throw away up to 1023 MB.  Rounding down
+ * there keeps each setting at or just under the share its formula gives.
+ *
+ * Whole megabytes, 256 MB and whole gigabytes are all multiples of BLCKSZ
+ * (8 kB), which shared_buffers requires.
  */
 static int
 round_memory_kb(int kb)
@@ -488,6 +496,8 @@ round_memory_kb(int kb)
 		return KB_PER_MB;
 	if (kb < KB_PER_GB)
 		return (kb / KB_PER_MB) * KB_PER_MB;
+	if (kb < 8 * KB_PER_GB)
+		return (kb / (256 * KB_PER_MB)) * (256 * KB_PER_MB);
 
 	/* int64 so the rounding bias cannot overflow near INT_MAX kB. */
 	return (int) ((((int64) kb + KB_PER_GB / 2) / KB_PER_GB) * KB_PER_GB);
@@ -495,7 +505,7 @@ round_memory_kb(int kb)
 
 AutoTuneSettings
 auto_tune_compute(int max_connections, const char *data_dir,
-				  int wal_segment_size_mb)
+				  int wal_segment_size_mb, int max_wal_size_mb)
 {
 	AutoTuneSettings s;
 	uint64		ram_bytes;
@@ -658,6 +668,14 @@ auto_tune_compute(int max_connections, const char *data_dir,
 	 */
 	s.max_wal_size_mb = clamp_int((int) ((int64) ram_kb / 4 / KB_PER_MB),
 								  1024, 8192);
+
+	/*
+	 * A max_wal_size given with initdb -c replaces this one in
+	 * postgresql.conf, so derive min_wal_size and max_slot_wal_keep_size
+	 * below from it, not from a value the server will never use.
+	 */
+	if (max_wal_size_mb > 0)
+		s.max_wal_size_mb = max_wal_size_mb;
 	s.min_wal_size_mb = s.max_wal_size_mb / 4;
 
 	/*
@@ -666,11 +684,14 @@ auto_tune_compute(int max_connections, const char *data_dir,
 	 * segments of each, which with --wal-segsize of 256 MB or more the RAM
 	 * based values above can miss, and initdb would fail.  With the default
 	 * 16 MB segments those floors are 80 MB and 1 GB, below the values above.
+	 * A max_wal_size given with -c is written as given, so it is kept as it
+	 * is here too.
 	 */
 	s.min_wal_size_mb = Max(s.min_wal_size_mb,
 							DEFAULT_MIN_WAL_SEGS * wal_segment_size_mb);
-	s.max_wal_size_mb = Max(s.max_wal_size_mb,
-							DEFAULT_MAX_WAL_SEGS * wal_segment_size_mb);
+	if (max_wal_size_mb <= 0)
+		s.max_wal_size_mb = Max(s.max_wal_size_mb,
+								DEFAULT_MAX_WAL_SEGS * wal_segment_size_mb);
 
 	/*
 	 * Cap the WAL a replication slot may hold back.  The default of -1 lets a

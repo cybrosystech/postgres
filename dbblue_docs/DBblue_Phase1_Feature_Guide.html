@@ -400,13 +400,13 @@ html.measure body { width: 182mm; }
   <div class="cols">
     <div>
       <h4>What it does</h4>
-      <p>Stock PostgreSQL starts with 128&nbsp;MB of shared memory and 4&nbsp;MB of working memory on any machine. When DBblue creates a new cluster, it detects the server's RAM, CPU count and disk type, honours a container's memory limit and CPU quota (not CPU pinning, such as <code>docker run --cpuset-cpus</code>), and writes settings sized for that machine.</p>
+      <p>Stock PostgreSQL starts with 128&nbsp;MB of shared memory and 4&nbsp;MB of working memory on any machine. When DBblue creates a new cluster, it detects the server's RAM, CPU count and disk type, honours a container's memory limit, CPU quota and CPU pinning (<code>docker run --cpuset-cpus</code>), and writes settings sized for that machine.</p>
     </div>
     <div>
       <h4>Highlights</h4>
       <ul>
-        <li>Memory: about 25% of RAM for shared buffers and 75% assumed for cache (sizes from 1&nbsp;GB up are rounded to whole gigabytes, so a host with a few gigabytes can get a little more), working memory sized for your connection count</li>
-        <li>Parallel query workers sized to your CPUs, or to a container's CPU quota</li>
+        <li>Memory: 25% of RAM for shared buffers, 75% assumed for cache, working memory sized for your connection count</li>
+        <li>Parallel query workers sized to the CPUs the server may use, including a container's CPU quota or pinning</li>
         <li>SSD or HDD detected from the disk holding the data, with planner costs to match</li>
         <li>WAL sized for smooth checkpoints, and the shared memory size is tested before it is written, falling back to the standard size if the system refuses it</li>
       </ul>
@@ -416,7 +416,7 @@ html.measure body { width: 182mm; }
     <h4>How to use it</h4>
 <pre><span class="p">$</span> initdb -D /var/lib/dbblue/data
 <span class="o">auto-tune: detected 30843 MB RAM, 16 CPU(s), storage=ssd (nvme0n1p3)
-auto-tune: probing "shared_buffers" = 8GB ... ok</span>
+auto-tune: probing "shared_buffers" = 7680MB ... ok</span>
 
 <span class="c"># to keep stock PostgreSQL values instead:</span>
 <span class="p">$</span> initdb --no-auto-tune -D /var/lib/dbblue/data</pre>

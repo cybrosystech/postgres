@@ -1339,6 +1339,40 @@ format_kb(int kb)
 }
 
 /*
+ * Read a size given with -c for a setting whose unit is megabytes, such as
+ * max_wal_size: a whole number with no unit or one of kB, MB, GB and TB, as
+ * the server reads it.  Returns megabytes, or 0 for any other form, which is
+ * then left for the server to judge.
+ */
+static int
+parse_size_mb(const char *value)
+{
+	char	   *end;
+	int64		num;
+	int64		mb;
+
+	errno = 0;
+	num = strtoi64(value, &end, 10);
+	if (errno != 0 || end == value || num <= 0 || num > INT_MAX)
+		return 0;
+	while (*end == ' ')
+		end++;
+
+	if (*end == '\0' || strcmp(end, "MB") == 0)
+		mb = num;
+	else if (strcmp(end, "kB") == 0)
+		mb = num / 1024;
+	else if (strcmp(end, "GB") == 0)
+		mb = num * 1024;
+	else if (strcmp(end, "TB") == 0)
+		mb = num * 1024 * 1024;
+	else
+		return 0;
+
+	return (mb > 0 && mb <= INT_MAX) ? (int) mb : 0;
+}
+
+/*
  * Compute auto-tuned settings for the current host and store them in
  * auto_tune_settings.  If the requested shared_buffers exceeds what the
  * kernel will tolerate, fall back to the value already chosen by
@@ -1355,6 +1389,7 @@ apply_auto_tune(void)
 	AutoTuneSettings s;
 	int			desired_buffers;
 	int			tune_connections = n_connections;
+	int			tune_max_wal_mb = 0;
 	_stringlist *gnames,
 			   *gvalues;
 
@@ -1364,7 +1399,8 @@ apply_auto_tune(void)
 	/*
 	 * A max_connections given with -c replaces the probed one when
 	 * postgresql.conf is written, so size work_mem for it, not for the probed
-	 * value.  The last -c wins, as it does in the file.
+	 * value; likewise derive min_wal_size and max_slot_wal_keep_size from a
+	 * max_wal_size given with -c.  The last -c wins, as it does in the file.
 	 */
 	for (gnames = extra_guc_names, gvalues = extra_guc_values;
 		 gnames != NULL;
@@ -1372,6 +1408,15 @@ apply_auto_tune(void)
 	{
 		char	   *end;
 		long		val;
+
+		if (pg_strcasecmp(gnames->str, "max_wal_size") == 0)
+		{
+			int			mb = parse_size_mb(gvalues->str);
+
+			if (mb > 0)
+				tune_max_wal_mb = mb;
+			continue;
+		}
 
 		if (pg_strcasecmp(gnames->str, "max_connections") != 0)
 			continue;
@@ -1382,7 +1427,8 @@ apply_auto_tune(void)
 			tune_connections = (int) val;
 	}
 
-	s = auto_tune_compute(tune_connections, pg_data, wal_segment_size_mb);
+	s = auto_tune_compute(tune_connections, pg_data, wal_segment_size_mb,
+						  tune_max_wal_mb);
 	if (!s.valid)
 	{
 		printf(_("auto-tune: could not detect host specs, using upstream defaults\n"));

@@ -738,11 +738,13 @@ PostgreSQL documentation
      </listitem>
      <listitem>
       <para>
-       <emphasis>CPUs</emphasis>: the number of online CPUs or, on Linux, the
+       <emphasis>CPUs</emphasis>: the number of online CPUs; fewer if
+       <command>initdb</command> may run on only some of them (CPU pinning,
+       as with <literal>taskset</literal> or
+       <literal>docker run --cpuset-cpus</literal>); or, on Linux, the
        control group's CPU quota (<literal>docker run --cpus</literal>,
-       Kubernetes CPU limits), rounded up to a whole CPU, if that is lower.
-       CPU pinning, as with <literal>taskset</literal> or
-       <literal>docker run --cpuset-cpus</literal>, is not taken into account.
+       Kubernetes CPU limits), rounded up to a whole CPU, if that is lower
+       still.
       </para>
      </listitem>
      <listitem>
@@ -762,7 +764,7 @@ PostgreSQL documentation
     and reports what it found, for example:
 <screen>
 auto-tune: detected 30843 MB RAM, 16 CPU(s), storage=ssd (nvme0n1p3)
-auto-tune: probing "shared_buffers" = 8GB ... ok
+auto-tune: probing "shared_buffers" = 7680MB ... ok
 </screen>
     If the memory size or the number of CPUs cannot be determined, it says
     so and writes the standard defaults.
@@ -773,10 +775,10 @@ auto-tune: probing "shared_buffers" = 8GB ... ok
     <xref linkend="app-initdb-auto-tune-table"/>, where
     <replaceable>RAM</replaceable> and <replaceable>CPUs</replaceable> are the
     detected values.  Memory sizes below 1 GB are rounded down to a whole
-    megabyte, and larger ones to the nearest gigabyte, so on a host with a
-    few gigabytes of memory a setting can come out somewhat above its share
-    in the table: for example 2 GB of <varname>shared_buffers</varname> on a
-    6 GB host.
+    megabyte, sizes from 1 GB to 8 GB down to a multiple of 256 MB, and
+    larger ones to the nearest gigabyte, so a setting stays at or close to
+    its share in the table: for example 1536MB of
+    <varname>shared_buffers</varname> on a 6 GB host.
    </para>
 
    <table id="app-initdb-auto-tune-table">
@@ -900,6 +902,12 @@ auto-tune: probing "shared_buffers" = 8GB ... ok
     <varname>max_connections</varname> later, lower
     <varname>work_mem</varname> to match, since each connection may use it
     several times at once.
+   </para>
+
+   <para>
+    In the same way, a value given with <option>-c max_wal_size</option> is
+    the one <varname>min_wal_size</varname> and
+    <varname>max_slot_wal_keep_size</varname> are derived from.
    </para>
 
    <para>
