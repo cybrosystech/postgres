@@ -221,14 +221,6 @@ int			dbblue_standby_max_lag = 64;
 #define DBBLUE_TDE_GLOBAL_PROVIDERS	"1664_providers"
 
 /*
- * Physical replication slot the managed standby streams through, so that we
- * never recycle WAL it has not received yet.  pg_basebackup -C creates it and
- * -R writes it into the standby's primary_slot_name.  How much WAL it may hold
- * back is capped by max_slot_wal_keep_size, which initdb's auto-tune sets.
- */
-#define DBBLUE_STANDBY_SLOT			"dbblue_standby"
-
-/*
  * File in DataDir naming the standby directory last managed, so that a change
  * of dbblue_standby_directory, across a restart too, still finds the standby
  * left in the old one; see retire_previous_standby().

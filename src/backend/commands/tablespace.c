@@ -70,6 +70,7 @@
 #include "miscadmin.h"
 #include "postmaster/bgwriter.h"
 #include "postmaster/dbblue_create_standby.h"
+#include "replication/slot.h"
 #include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
@@ -283,6 +284,20 @@ CreateTableSpace(CreateTableSpaceStmt *stmt)
 				 errdetail("The standby of dbblue_create_standby runs on this same host, and would use the same directory \"%s\" as this server, overwriting this server's files.",
 						   location),
 				 errhint("Set dbblue_create_standby to off first, then create the tablespace.")));
+
+	/*
+	 * Nor while its replication slot still exists.  Set to off, the worker
+	 * drops the slot only once it has stopped the standby; until then -- the
+	 * stop still in progress, or one that failed and waits to be retried --
+	 * a standby may still be streaming, and would replay this.
+	 */
+	if (!in_place && SearchNamedReplicationSlot(DBBLUE_STANDBY_SLOT, true) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot create a tablespace while the standby of dbblue_create_standby may still be running"),
+				 errdetail("Replication slot \"%s\" still exists; it is dropped once the standby has been stopped.",
+						   DBBLUE_STANDBY_SLOT),
+				 errhint("Wait until the server log says the standby was stopped and the slot dropped, then try again.")));
 
 	/*
 	 * Check that location isn't too long. Remember that we're going to append

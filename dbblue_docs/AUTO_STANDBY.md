@@ -314,6 +314,13 @@ and overwrite its files, so `CREATE TABLESPACE` is refused while the feature is 
 `paused`. If you need the tablespace, set `dbblue_create_standby = off` first. The
 standby is then not rebuilt for as long as a tablespace exists.
 
+**"cannot create a tablespace while the standby of dbblue_create_standby may still be running"**
+After `off`, the worker first stops the standby, then drops replication slot
+`dbblue_standby`. Until the slot is gone the standby may still be replaying, so
+`CREATE TABLESPACE` is still refused. This normally takes a moment; wait for
+`dropping replication slot "dbblue_standby"` in the server log and try again. If the slot
+stays, the standby could not be stopped: the log says why, and the worker retries.
+
 **Restarting the worker.** It has no database connection, so `pg_terminate_backend()`
 cannot reach it. Use `kill <pid>` (SIGTERM). The standby stops, and both come back
 within a minute. To retry a failure at once, `SELECT pg_reload_conf();` is enough.
