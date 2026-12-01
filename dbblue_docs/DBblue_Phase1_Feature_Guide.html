@@ -586,6 +586,7 @@ SELECT state, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) 
 FROM pg_stat_replication WHERE application_name = 'dbblue_standby';</pre>
   </div>
   <p class="note"><b>Good to know:</b> this spreads read load; it is not high availability, because the replica shares the primary's server and disks. It needs about twice the database size in free disk space, and tablespaces can't be used while it is on.</p>
+  <p class="note"><b>Watch the disk:</b> free space is checked only when the replica is built. After that, the replica grows along with the database on the same disk, so each 1&nbsp;GB the database grows uses 2&nbsp;GB, and nothing warns as space runs out. A full disk stops the primary, as on any PostgreSQL server. Keep an eye on free disk space; if it runs low, set <code>dbblue_create_standby = off</code>, which stops the replica growing, and delete its directory to get that space back.</p>
 </section>
 
 <div class="page-break"></div>

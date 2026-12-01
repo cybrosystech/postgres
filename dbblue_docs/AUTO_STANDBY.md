@@ -98,6 +98,12 @@ Odoo retries the replica about 20 minutes after a failed connection.
   while it is down or behind.
 - Before every build the worker checks that the copy fits and leaves a margin. If it
   does not, it warns once and waits.
+- **That is the only time free space is checked.** Once running, the standby grows with
+  the database: on the same filesystem, every 1 GB the database grows uses 2 GB, and
+  nothing warns as the margin runs out. When the disk is full, the primary stops (it
+  PANICs on a WAL write), as any PostgreSQL server does. **Watch the free disk space.**
+  If it runs low, set `dbblue_create_standby = off`: the standby stops and no longer
+  grows. Its files stay; delete the standby directory to get that space back.
 
 **Memory.**
 - The standby takes **half** of the primary's `shared_buffers`, `work_mem` and
