@@ -404,6 +404,22 @@ deletes data it cannot prove is its own.
   manager's stop timeout (120 s in `dbblue@.service`), and the server is then killed:
   nothing committed is lost, but the next start runs crash recovery and finishes the
   delete. Avoid stopping the server until the log shows the standby being built again.
+- **Restoring the primary from a physical backup deletes the standby.** A base backup
+  (`pg_basebackup`, pgBackRest, Barman) does not contain replication slots. A primary
+  restored from one is still recognised by its standby, but has no `dbblue_standby` slot,
+  so within seconds of its start the worker stops the standby and deletes it to build a
+  new one (`replication slot "dbblue_standby" does not exist, rebuilding the standby` in
+  the log). If the standby outlived the damage to the primary, it holds everything up to
+  that moment, newer than the backup, and that is lost. **Before starting a primary
+  restored from a physical backup:**
+  - if you need the newer data, do not start the restored primary: promote the standby
+    (`pg_ctl promote -D <standby directory>`) and point Odoo's `db_port` at its port;
+  - otherwise, stop the standby and move its directory aside
+    (`pg_ctl stop -D <standby directory>`, then `mv <standby directory>
+    <standby directory>.old`); a new standby is built when the primary starts.
+
+  DBblue's own backups are `pg_dump` files restored with `pg_restore`, which does not
+  affect the standby.
 - **Standby log with `logging_collector` off.** The standby's log is normally kept like
   the primary's: in the same `log_directory` with the collector on (as
   `dbblue-createcluster` sets it), or next to the primary's log file when the primary
