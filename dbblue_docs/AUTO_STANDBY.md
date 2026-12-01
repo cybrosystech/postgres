@@ -378,6 +378,14 @@ deletes data it cannot prove is its own.
   beside the primary's data directory. Clusters elsewhere are seen only while they run.
 - **Cluster tools.** Dropping or upgrading a cluster leaves the standby's files behind
   (see Cleanup).
+- **Stopping the server while an interrupted build is cleared.** A build cut short (a
+  crash, or a stop during the copy) leaves a partial copy, which the worker deletes
+  when the server next starts (`clearing "…", left behind by a build that was
+  interrupted` in the log). A stop that arrives during that delete waits for it to
+  finish. On a slow or busy disk, deleting a large copy can take longer than the service
+  manager's stop timeout (120 s in `dbblue@.service`), and the server is then killed:
+  nothing committed is lost, but the next start runs crash recovery and finishes the
+  delete. Avoid stopping the server until the log shows the standby being built again.
 - **Standby log with `logging_collector` off.** The standby's log is normally kept like
   the primary's: in the same `log_directory` with the collector on (as
   `dbblue-createcluster` sets it), or next to the primary's log file when the primary
