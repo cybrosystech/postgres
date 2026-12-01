@@ -395,12 +395,8 @@ extern void FreeAccessStrategy(BufferAccessStrategy strategy);
 /* Odoo pinner: register the soft-pin background worker from the postmaster */
 extern void DBBlueRegisterPinnerWorker(void);
 
-/* Odoo pinner: soft-pin a relation's resident buffers */
-extern void SoftPinRelationBuffers(Oid relspcOid, Oid reldbOid,
-								   Oid relfileOid, uint8 tier);
-extern void ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid,
-									Oid relfileOid);
 extern void ClearAllSoftPins(void);
+extern void RecountSoftPinnedBuffers(void);
 
 /*
  * One relation file for SoftPinWalk().  tier is the tier to stamp

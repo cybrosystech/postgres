@@ -2500,7 +2500,7 @@ retry:
 	 */
 	oldFlags = buf_state & BUF_FLAG_MASK;
 	ClearBufferTag(&buf->tag);
-	buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
+	SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
 
 	UnlockBufHdrExt(buf, buf_state,
 					0,
@@ -2590,7 +2590,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	 * leak protection onto the new occupant.
 	 */
 	ClearBufferTag(&buf_hdr->tag);
-	buf_hdr->soft_pin_tier = SOFT_PIN_TIER_NONE;
+	SoftPinSetTier(buf_hdr, SOFT_PIN_TIER_NONE);
 	UnlockBufHdrExt(buf_hdr, buf_state,
 					0,
 					BUF_FLAG_MASK | BUF_USAGECOUNT_MASK,
@@ -9083,52 +9083,49 @@ const PgAioHandleCallbacks aio_local_buffer_readv_cb = {
  */
 
 /*
- * ComputePoolPressure — single-pass pool scan that resolves both the
- * "under pressure" (<5% evictable) and "critical pressure" (<2% evictable)
- * flags in one walk.
+ * ComputePoolPressure — resolve both the "under pressure" (<5% of the pool
+ * not soft-pinned) and "critical pressure" (<2%) flags.
  *
- * Hot-path callers (StrategyGetBuffer) should compute this once per
- * StrategyGetBuffer call and reuse the cached result for every soft-pin
- * encounter. Calling separate per-tier helpers per encounter turns the
- * clock sweep into O(N^2) under sustained pressure with many pinned
- * buffers, which is the issue this function is designed to avoid.
+ * O(1): it reads the count of soft-pinned buffers that SoftPinSetTier() keeps
+ * in StrategyControl, instead of walking every buffer header as the earlier
+ * version did (that walk grew with shared_buffers and ran for nearly every
+ * buffer allocation once a large share of the pool was pinned).
  *
- * Counts buffers as "evictable" iff refcount==0 and soft_pin_tier==NONE.
- * Reads soft_pin_tier non-atomically (a uint8); benign races with the
- * pinner are tolerated — the threshold checks are coarse and a stale
- * read by ±1 buffer cannot flip pressure state in any meaningful way.
- *
- * Early-exit: once free_count crosses the 5% threshold, both flags are
- * known to be false and we return immediately without finishing the walk.
+ * Unlike the walk, buffers that are merely pinned by a backend at this instant
+ * (refcount > 0) are no longer subtracted.  Only a handful are in use at a
+ * time, so the coarse thresholds are unaffected.
  */
 void
 ComputePoolPressure(bool *under_pressure, bool *critical_pressure)
 {
-	int			free_count = 0;
-	int			under_threshold = NBuffers / 20;	/* 5% */
-	int			critical_threshold = NBuffers / 50; /* 2% */
-	int			i;
+	uint32		evictable = NBuffers - StrategySoftPinCount();
 
-	for (i = 0; i < NBuffers; i++)
+	*under_pressure = (evictable < (uint32) (NBuffers / 20));	/* 5% */
+	*critical_pressure = (evictable < (uint32) (NBuffers / 50));	/* 2% */
+}
+
+/*
+ * RecountSoftPinnedBuffers — recompute the soft-pinned buffer count by
+ * walking the pool, and store it.  Called by the pinner once per cycle to
+ * correct any drift; never on a hot path.  A transition that happens during
+ * the walk may be missed, which the next cycle corrects.
+ */
+void
+RecountSoftPinnedBuffers(void)
+{
+	uint32		count = 0;
+
+	for (int i = 0; i < NBuffers; i++)
 	{
-		BufferDesc *buf = GetBufferDescriptor(i);
-		uint64		buf_state = pg_atomic_read_u64(&buf->state);
-
-		if (BUF_STATE_GET_REFCOUNT(buf_state) == 0 &&
-			buf->soft_pin_tier == SOFT_PIN_TIER_NONE)
-		{
-			if (++free_count >= under_threshold)
-			{
-				*under_pressure = false;
-				*critical_pressure = false;
-				return;
-			}
-		}
+		if (pg_atomic_read_u32(&GetBufferDescriptor(i)->soft_pin_tier) !=
+			SOFT_PIN_TIER_NONE)
+			count++;
 	}
 
-	/* did not reach 5% — definitely under pressure */
-	*under_pressure = true;
-	*critical_pressure = (free_count < critical_threshold);
+	if (StrategySoftPinCount() != count)
+		elog(DEBUG1, "soft-pinned buffer count drifted: was %u, recounted %u",
+			 StrategySoftPinCount(), count);
+	StrategySoftPinSetCount(count);
 }
 
 /*
@@ -9162,87 +9159,6 @@ BufferPoolCriticalPressure(void)
 
 	ComputePoolPressure(&under, &critical);
 	return critical;
-}
-
-/*
- * SoftPinRelationBuffers — walk shared_buffers and stamp soft_pin_tier
- * on every resident buffer that belongs to the named relation. Called
- * by the Odoo pinner after pg_prewarm has loaded the pages.
- *
- * Parameters:
- *   relspcOid   - pg_class.reltablespace (caller substitutes
- *                 MyDatabaseTableSpace if the relation is in the
- *                 database default)
- *   reldbOid    - the relation's database OID
- *   relfileOid  - pg_class.relfilenode
- *   tier        - SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2
- */
-void
-SoftPinRelationBuffers(Oid relspcOid, Oid reldbOid,
-					   Oid relfileOid, uint8 tier)
-{
-	int			i;
-	int			pinned = 0;
-
-	for (i = 0; i < NBuffers; i++)
-	{
-		BufferDesc *buf = GetBufferDescriptor(i);
-		uint64		buf_state;
-
-		if (buf->tag.relNumber != relfileOid)
-			continue;
-		if (buf->tag.dbOid != reldbOid)
-			continue;
-		if (buf->tag.spcOid != relspcOid &&
-			buf->tag.spcOid != DEFAULTTABLESPACE_OID)
-			continue;
-
-		buf_state = LockBufHdr(buf);
-
-		if (buf->tag.relNumber == relfileOid &&
-			buf->tag.dbOid == reldbOid &&
-			(buf_state & BM_VALID))
-		{
-			buf->soft_pin_tier = tier;
-			pinned++;
-		}
-
-		UnlockBufHdr(buf);
-	}
-
-	elog(DEBUG1,
-		 "SoftPinRelationBuffers: pinned %d buffers for relfileOid %u (tier %d)",
-		 pinned, relfileOid, tier);
-}
-
-/*
- * ClearSoftPinForRelation — drop soft_pin_tier from every buffer of a
- * relation. Called by the pinner when a relation leaves the pinned set
- * (removed from dbblue_pinned_tables, below the access threshold, or over
- * budget).
- */
-void
-ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid, Oid relfileOid)
-{
-	int			i;
-
-	for (i = 0; i < NBuffers; i++)
-	{
-		BufferDesc *buf = GetBufferDescriptor(i);
-
-		if (buf->tag.relNumber != relfileOid)
-			continue;
-
-		(void) LockBufHdr(buf);
-
-		if (buf->tag.relNumber == relfileOid &&
-			buf->tag.dbOid == reldbOid)
-		{
-			buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
-		}
-
-		UnlockBufHdr(buf);
-	}
 }
 
 /*
@@ -9325,13 +9241,13 @@ SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets, bool apply)
 		{
 			if (apply && tg->tier == SOFT_PIN_TIER_NONE)
 			{
-				buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
+				SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
 				tg->nbuffers++;
 			}
 			else if (buf_state & BM_VALID)
 			{
 				if (apply)
-					buf->soft_pin_tier = tg->tier;
+					SoftPinSetTier(buf, tg->tier);
 				tg->nbuffers++;
 			}
 		}
@@ -9350,17 +9266,15 @@ SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets, bool apply)
 void
 ClearAllSoftPins(void)
 {
-	int			i;
-
-	for (i = 0; i < NBuffers; i++)
+	for (int i = 0; i < NBuffers; i++)
 	{
 		BufferDesc *buf = GetBufferDescriptor(i);
 
-		if (buf->soft_pin_tier == SOFT_PIN_TIER_NONE)
+		if (pg_atomic_read_u32(&buf->soft_pin_tier) == SOFT_PIN_TIER_NONE)
 			continue;
 
 		(void) LockBufHdr(buf);
-		buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
+		SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
 		UnlockBufHdr(buf);
 	}
 }

@@ -608,6 +608,9 @@ cycle_end:
     /* stamp this cycle's pins and unpin what left the set: one cache pass */
     PinnerApplyPins();
 
+    /* correct any drift in the shared count of soft-pinned buffers */
+    RecountSoftPinnedBuffers();
+
     SPI_finish();
     PopActiveSnapshot();
     CommitTransactionCommand();

@@ -136,6 +136,6 @@ BufferManagerShmemInit(void *arg)
 		ConditionVariableInit(BufferDescriptorGetIOCV(buf));
 
 		/* Odoo pinner: start out unpinned. */
-		buf->soft_pin_tier = SOFT_PIN_TIER_NONE;
+		pg_atomic_init_u32(&buf->soft_pin_tier, SOFT_PIN_TIER_NONE);
 	}
 }
