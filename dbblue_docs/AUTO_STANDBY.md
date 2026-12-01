@@ -73,8 +73,9 @@ A standby that is behind still answers queries, but with old data. So the worker
 **fences** it: it restarts the standby with `hot_standby = off`. A fenced standby keeps
 streaming and replaying, but refuses every connection with
 `FATAL: the database system is not accepting connections`. Odoo cannot connect, and
-reads from the primary instead. Once the standby has caught up, the worker restarts it
-open again.
+reads from the primary instead. Once the standby has caught up, and has been fenced for
+at least 2 minutes, the worker restarts it open again. The 2 minutes keep writes that
+come in waves, such as `odoo -u all`, from restarting it in every lull.
 
 The worker fences the standby when any of these happens:
 
