@@ -642,11 +642,11 @@ auto_tune_compute(int max_connections, const char *data_dir,
 	 * than going below it, so a wrong guess never reads ahead less than an
 	 * untuned server.
 	 */
-	s.random_page_cost = ssd ? 1.1 : 4.0;
+	s.random_page_cost = ssd ? "1.1" : "4.0";
 	s.effective_io_concurrency = ssd ? 200 : 16;
 
 	/* Smooth checkpoints over the full interval. */
-	s.checkpoint_completion_target = 0.9;
+	s.checkpoint_completion_target = "0.9";
 
 	/*
 	 * WAL sizing: Odoo writes constantly (every business action is a

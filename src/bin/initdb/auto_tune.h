@@ -53,12 +53,17 @@ typedef struct AutoTuneSettings
 	int			max_parallel_workers_per_gather;
 	int			max_parallel_maintenance_workers;
 
-	/* Storage / planner */
-	double		random_page_cost;
+	/*
+	 * Storage / planner.  Decimal settings are kept as text, written to
+	 * postgresql.conf as is: formatting a double with %f follows initdb's
+	 * LC_NUMERIC, and in a decimal-comma locale would write "1,10", which the
+	 * server rejects.
+	 */
+	const char *random_page_cost;
 	int			effective_io_concurrency;
 
 	/* Checkpoints / WAL */
-	double		checkpoint_completion_target;
+	const char *checkpoint_completion_target;
 	int			min_wal_size_mb;
 	int			max_wal_size_mb;
 	int			max_slot_wal_keep_size_mb;

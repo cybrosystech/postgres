@@ -1670,16 +1670,15 @@ setup_config(void)
 		conflines = replace_guc_value(conflines, "max_parallel_maintenance_workers",
 									  repltok, false);
 
-		snprintf(repltok, sizeof(repltok), "%.2f", t->random_page_cost);
+		/* decimal settings come as text; see AutoTuneSettings */
 		conflines = replace_guc_value(conflines, "random_page_cost",
-									  repltok, false);
+									  t->random_page_cost, false);
 		snprintf(repltok, sizeof(repltok), "%d", t->effective_io_concurrency);
 		conflines = replace_guc_value(conflines, "effective_io_concurrency",
 									  repltok, false);
 
-		snprintf(repltok, sizeof(repltok), "%.2f", t->checkpoint_completion_target);
 		conflines = replace_guc_value(conflines, "checkpoint_completion_target",
-									  repltok, false);
+									  t->checkpoint_completion_target, false);
 
 		/*
 		 * Override the WAL sizes computed above by setup_config's earlier
