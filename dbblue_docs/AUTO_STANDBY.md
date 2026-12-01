@@ -197,7 +197,18 @@ WARNING: dbblue create standby: standby moves from port 5433 to port 5434, as po
 HINT:    Set Odoo's db_replica_port to 5434.
 ```
 
-Update `db_replica_port` and restart Odoo. Until then, Odoo falls back to the primary.
+Update `db_replica_port` and restart Odoo. This only happens when the old port was taken
+while the standby was down (paused, rebuilding, or the server stopped). Until you update
+it, Odoo still connects to the old port:
+- nothing there, or a server that does not accept Odoo's login to that database: Odoo
+  logs `Failed to open a readonly cursor` and falls back to the primary.
+- **another PostgreSQL server with a database of the same name that accepts Odoo's
+  login**, such as a staging copy of production: Odoo's read-only pages **silently show
+  that server's data**.
+
+So when you create another cluster on the same host, do not give it the standby's port,
+even while the standby is down: it is the `port` line in the standby directory's
+`postgresql.auto.conf`. Treat the `standby moves from port` warning as urgent.
 
 ---
 
