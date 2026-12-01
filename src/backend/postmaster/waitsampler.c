@@ -639,15 +639,32 @@ ensure_schema(void)
 		elog(FATAL, "dbblue wait sampler: failed to create index on wait_profile");
 
 	/*
-	 * Let everyone read this diagnostic data, but only the superuser-owned
-	 * worker itself (which bypasses privilege checks entirely) can ever
-	 * insert/update/delete rows or drop the tables.
+	 * These tables hold instance-wide data (backend PIDs, database OIDs, wait
+	 * events, query IDs), the same kind of information pg_stat_activity hides
+	 * from other users, so only pg_read_all_stats members (and superusers) may
+	 * read them.  Only the superuser-owned worker itself (which bypasses
+	 * privilege checks entirely) can ever insert/update/delete rows or drop the
+	 * tables.
+	 *
+	 * The REVOKE is deliberate: it removes a PUBLIC grant left by earlier
+	 * versions of this code, or supplied by default privileges at table
+	 * creation.  This runs on every worker (re)start, so existing installations
+	 * are corrected the next time sampling is enabled.  Grants to other
+	 * specific roles are left alone.
 	 */
-	if (SPI_execute("GRANT SELECT ON dbblue_catalog.wait_history TO PUBLIC",
+	if (SPI_execute("REVOKE SELECT ON dbblue_catalog.wait_history FROM PUBLIC",
+					false, 0) != SPI_OK_UTILITY)
+		elog(FATAL, "dbblue wait sampler: failed to revoke select on wait_history from public");
+
+	if (SPI_execute("REVOKE SELECT ON dbblue_catalog.wait_profile FROM PUBLIC",
+					false, 0) != SPI_OK_UTILITY)
+		elog(FATAL, "dbblue wait sampler: failed to revoke select on wait_profile from public");
+
+	if (SPI_execute("GRANT SELECT ON dbblue_catalog.wait_history TO pg_read_all_stats",
 					false, 0) != SPI_OK_UTILITY)
 		elog(FATAL, "dbblue wait sampler: failed to grant select on wait_history");
 
-	if (SPI_execute("GRANT SELECT ON dbblue_catalog.wait_profile TO PUBLIC",
+	if (SPI_execute("GRANT SELECT ON dbblue_catalog.wait_profile TO pg_read_all_stats",
 					false, 0) != SPI_OK_UTILITY)
 		elog(FATAL, "dbblue wait sampler: failed to grant select on wait_profile");
 

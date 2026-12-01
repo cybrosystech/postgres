@@ -15,6 +15,7 @@ tests += {
       't/004_wait_event_registration_failure.pl',
       't/005_disable_reenable.pl',
       't/006_stale_queryid.pl',
+      't/007_table_privileges.pl',
     ],
   },
 }
