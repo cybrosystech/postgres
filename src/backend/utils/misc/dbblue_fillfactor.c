@@ -130,6 +130,10 @@ parse_fillfactor_map(const char *mapstr, DbblueFFMap *map, int *nentries,
 		char		normname[DBBLUE_FF_KEYLEN];
 		long		ff;
 		int			namelen;
+		bool		has_semicolon;
+		bool		has_space;
+		bool		has_colon;
+		const char *badchar;
 
 		/* Trim leading whitespace from the token. */
 		while (isspace((unsigned char) *token))
@@ -166,6 +170,39 @@ parse_fillfactor_map(const char *mapstr, DbblueFFMap *map, int *nentries,
 			{
 				snprintf(errbuf, errbuflen,
 						 "entry \"%s\" has an empty table name.", token);
+				pfree(buf);
+				return false;
+			}
+			continue;
+		}
+
+		/*
+		 * A semicolon, white space or a colon inside the name can only come
+		 * from entries joined with something other than a comma: the last
+		 * colon of "a:70;b:80" splits off the name "a:70;b", which no table
+		 * is called.  Refuse it rather than accept an entry that never
+		 * matches.  The separator actually used is named first.
+		 */
+		has_semicolon = has_space = has_colon = false;
+		for (int i = 0; i < namelen; i++)
+		{
+			if (token[i] == ';')
+				has_semicolon = true;
+			else if (token[i] == ':')
+				has_colon = true;
+			else if (isspace((unsigned char) token[i]))
+				has_space = true;
+		}
+		badchar = has_semicolon ? "a semicolon" :
+			has_space ? "white space" :
+			has_colon ? "a colon" : NULL;
+		if (badchar)
+		{
+			if (errbuf)
+			{
+				snprintf(errbuf, errbuflen,
+						 "table name \"%.*s\" contains %s; separate entries with commas, as in \"res.partner:70, sale.order:80\".",
+						 namelen, token, badchar);
 				pfree(buf);
 				return false;
 			}

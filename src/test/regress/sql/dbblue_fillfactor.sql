@@ -13,6 +13,8 @@ SET dbblue_fillfactor_map = 'dff.hot:5';            -- below the [10,100] range
 SET dbblue_fillfactor_map = 'dff.hot:150';          -- above the range
 SET dbblue_fillfactor_map = ':70';                  -- empty table name
 SET dbblue_fillfactor_map = 'dff.hot:70, broken';   -- a later entry is malformed
+SET dbblue_fillfactor_map = 'dff.hot:70;dff.warm:75';  -- ';' instead of ','
+SET dbblue_fillfactor_map = 'dff.hot:70 dff.warm:75';  -- ' ' instead of ','
 -- a 64-byte name: longer than any table name can be, so it could never match
 SELECT set_config('dbblue_fillfactor_map', 'dff_' || repeat('x', 60) || ':70', false);
 

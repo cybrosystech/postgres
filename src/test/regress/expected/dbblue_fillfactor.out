@@ -24,6 +24,12 @@ DETAIL:  entry ":70" has an empty table name.
 SET dbblue_fillfactor_map = 'dff.hot:70, broken';   -- a later entry is malformed
 ERROR:  invalid value for parameter "dbblue_fillfactor_map": "dff.hot:70, broken"
 DETAIL:  malformed entry "broken"; expected "tablename:fillfactor".
+SET dbblue_fillfactor_map = 'dff.hot:70;dff.warm:75';  -- ';' instead of ','
+ERROR:  invalid value for parameter "dbblue_fillfactor_map": "dff.hot:70;dff.warm:75"
+DETAIL:  table name "dff.hot:70;dff.warm" contains a semicolon; separate entries with commas, as in "res.partner:70, sale.order:80".
+SET dbblue_fillfactor_map = 'dff.hot:70 dff.warm:75';  -- ' ' instead of ','
+ERROR:  invalid value for parameter "dbblue_fillfactor_map": "dff.hot:70 dff.warm:75"
+DETAIL:  table name "dff.hot:70 dff.warm" contains white space; separate entries with commas, as in "res.partner:70, sale.order:80".
 -- a 64-byte name: longer than any table name can be, so it could never match
 SELECT set_config('dbblue_fillfactor_map', 'dff_' || repeat('x', 60) || ':70', false);
 ERROR:  invalid value for parameter "dbblue_fillfactor_map": "dff_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:70"
