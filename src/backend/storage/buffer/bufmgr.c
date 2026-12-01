@@ -276,6 +276,26 @@ char	   *DBBluePinner_pinned_tables = NULL;
 char	   *DBBluePinner_database = NULL;
 
 /*
+ * check_dbblue_pinner_enabled
+ *
+ * When ALTER SYSTEM turns the pinner on, warn that it will create two
+ * extensions in the pinner database. Only interactive changes are reported,
+ * not the value read from the configuration file at server start.
+ */
+bool
+check_dbblue_pinner_enabled(bool *newval, void **extra, GucSource source)
+{
+	if (*newval && IsUnderPostmaster && IsTransactionState())
+		ereport(WARNING,
+				(errmsg("enabling the db_blue pinner will create the pg_prewarm and pg_buffercache extensions"),
+				 errdetail("When the server restarts, the pinner worker runs CREATE EXTENSION IF NOT EXISTS for both in database \"%s\".",
+						   DBBluePinner_database ? DBBluePinner_database : "postgres"),
+				 errhint("Set dbblue_pinner_database to your Odoo database first, and make sure the contrib modules are installed.")));
+
+	return true;
+}
+
+/*
  * check_dbblue_pinner_database
  *
  * Warn, but do not reject, when ALTER SYSTEM names a database that does not
