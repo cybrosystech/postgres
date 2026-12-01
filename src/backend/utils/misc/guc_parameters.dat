@@ -708,7 +708,9 @@
 
 { name => 'dbblue_pinner_database', type => 'string', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'Database the pinner background worker connects to.',
+  long_desc => 'Set this to your Odoo database; the default, postgres, usually holds none of the pinned tables. If the database does not exist the worker logs a message and retries about once a minute. Changing it requires a restart.',
   flags => 'GUC_NOT_IN_SAMPLE',
+  check_hook => 'check_dbblue_pinner_database',
   variable => 'DBBluePinner_database',
   boot_val => '"postgres"',
 },

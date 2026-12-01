@@ -41,6 +41,7 @@
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 #include "utils/varlena.h"
 #include "db_blue_pinner.h"
 #include "utils/wait_event.h"   /* PG_WAIT_EXTENSION */
@@ -303,20 +304,88 @@ PinnerRunCycleSafe(void)
     PG_END_TRY();
 }
 
+/*
+ * Connection-failure backoff.
+ *
+ * If the worker cannot connect (for example the configured database does
+ * not exist), BackgroundWorkerInitializeConnection ends it with a FATAL
+ * error, and the postmaster would restart it every bgw_restart_time (10 s)
+ * forever, logging a FATAL line each time. This callback is registered
+ * before the connection attempt; if the process exits before
+ * pinner_connected is set, it logs a hint and waits PINNER_CONNECT_BACKOFF_MS
+ * before letting the process exit, so the restarts, and the log noise, happen
+ * about once a minute. A shutdown request cuts the wait short.
+ */
+#define PINNER_CONNECT_BACKOFF_MS   60000
+
+static bool pinner_connected = false;
+
+static void
+PinnerConnectBackoff(int code, Datum arg)
+{
+    if (pinner_connected)
+        return;
+
+    elog(LOG, "db_blue pinner: could not connect to database \"%s\"; "
+         "set dbblue_pinner_database to your Odoo database. "
+         "Retrying in %d s",
+         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         PINNER_CONNECT_BACKOFF_MS / 1000);
+
+    /*
+     * The latch may already be set (it is shared with the failed startup),
+     * so reset it and wait in a loop until the full backoff has passed or a
+     * shutdown is requested.
+     */
+    {
+        TimestampTz end = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                      PINNER_CONNECT_BACKOFF_MS);
+
+        for (;;)
+        {
+            long    left_ms;
+            long    secs;
+            int     usecs;
+
+            ResetLatch(MyLatch);
+            if (ShutdownRequestPending)
+                break;
+            TimestampDifference(GetCurrentTimestamp(), end, &secs, &usecs);
+            left_ms = secs * 1000L + usecs / 1000;
+            if (left_ms <= 0)
+                break;
+            (void) WaitLatch(MyLatch,
+                             WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                             left_ms,
+                             PG_WAIT_EXTENSION);
+        }
+    }
+}
+
 void
 DBBluePinnerMain(Datum main_arg)
 {
     /* Setup signal handlers */
     pqsignal(SIGHUP,  SignalHandlerForConfigReload);
-    pqsignal(SIGTERM, die);
+    /*
+     * Until we are connected, SIGTERM only sets ShutdownRequestPending: die()
+     * does nothing useful once a failed connection has started proc_exit,
+     * and PinnerConnectBackoff needs to see the request to stop waiting.
+     */
+    pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
     BackgroundWorkerUnblockSignals();
 
-    /* Connect to Odoo database */
+    /* Connect to Odoo database (see PinnerConnectBackoff for failures) */
+    before_shmem_exit(PinnerConnectBackoff, (Datum) 0);
     BackgroundWorkerInitializeConnection(
         DBBluePinner_database ? DBBluePinner_database : "postgres",
         NULL,
         0
     );
+    pinner_connected = true;
+    pqsignal(SIGTERM, die);
+    if (ShutdownRequestPending)
+        proc_exit(0);
 
     elog(LOG, "db_blue pinner started (database: %s, interval: %ds, "
          "max_pin_pct: %d%%)",

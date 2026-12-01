@@ -38,8 +38,10 @@
 #include <unistd.h>
 
 #include "access/tableam.h"
+#include "access/xact.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_tablespace_d.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
@@ -64,6 +66,8 @@
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
+#include "utils/guc.h"
+#include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
@@ -270,6 +274,30 @@ int			backend_flush_after = DEFAULT_BACKEND_FLUSH_AFTER;
 bool		DBBluePinner_enabled = false;	/* master switch: register the pinner worker? */
 char	   *DBBluePinner_pinned_tables = NULL;
 char	   *DBBluePinner_database = NULL;
+
+/*
+ * check_dbblue_pinner_database
+ *
+ * Warn, but do not reject, when ALTER SYSTEM names a database that does not
+ * exist: the database may be created before the next restart. The lookup
+ * needs catalog access, so it is skipped when the value is read from the
+ * configuration file by the postmaster or outside a transaction.
+ */
+bool
+check_dbblue_pinner_database(char **newval, void **extra, GucSource source)
+{
+	if (*newval != NULL && **newval != '\0' &&
+		IsUnderPostmaster && IsTransactionState() &&
+		OidIsValid(MyDatabaseId) &&
+		!OidIsValid(get_database_oid(*newval, true)))
+		ereport(WARNING,
+				(errcode(ERRCODE_UNDEFINED_DATABASE),
+				 errmsg("database \"%s\" does not exist", *newval),
+				 errdetail("The db_blue pinner connects to this database at server start and will retry about once a minute until it exists."),
+				 errhint("Set dbblue_pinner_database to your Odoo database.")));
+
+	return true;
+}
 int			DBBluePinner_check_interval = 0;
 int			DBBluePinner_max_pin_percent = 35;
 int			DBBluePinner_min_access_count = 100;
