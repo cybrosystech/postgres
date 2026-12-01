@@ -671,6 +671,7 @@
 
 { name => 'dbblue_max_pin_size_percent', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'Max percentage of shared_buffers used for pinned tables.',
+  long_desc => 'The pinned share is a reservation: pinned pages are not released automatically, even if the pinned tables go unused. If the rest of the workload needs more cache, lower this setting or raise shared_buffers.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'DBBluePinner_max_pin_percent',
   boot_val => '35',
