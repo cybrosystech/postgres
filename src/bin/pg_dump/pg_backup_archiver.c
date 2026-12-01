@@ -446,6 +446,11 @@ RestoreArchive(Archive *AHX)
 				if (jobs > 1)
 					fprintf(stderr, _("%s: only %d database connections are available; restoring with %d parallel jobs instead\n"),
 							progname, avail, jobs);
+				else if (avail > 0)
+					fprintf(stderr, ngettext("%s: only %d database connection is available; restoring without parallel jobs instead\n",
+											 "%s: only %d database connections are available; restoring without parallel jobs instead\n",
+											 avail),
+							progname, avail);
 				else
 					fprintf(stderr, _("%s: no spare database connections are available; restoring without parallel jobs instead\n"),
 							progname);
