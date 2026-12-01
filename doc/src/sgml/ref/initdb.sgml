@@ -741,6 +741,8 @@ PostgreSQL documentation
        <emphasis>CPUs</emphasis>: the number of online CPUs or, on Linux, the
        control group's CPU quota (<literal>docker run --cpus</literal>,
        Kubernetes CPU limits), rounded up to a whole CPU, if that is lower.
+       CPU pinning, as with <literal>taskset</literal> or
+       <literal>docker run --cpuset-cpus</literal>, is not taken into account.
       </para>
      </listitem>
      <listitem>
@@ -771,7 +773,10 @@ auto-tune: probing "shared_buffers" = 8GB ... ok
     <xref linkend="app-initdb-auto-tune-table"/>, where
     <replaceable>RAM</replaceable> and <replaceable>CPUs</replaceable> are the
     detected values.  Memory sizes below 1 GB are rounded down to a whole
-    megabyte, and larger ones to the nearest gigabyte.
+    megabyte, and larger ones to the nearest gigabyte, so on a host with a
+    few gigabytes of memory a setting can come out somewhat above its share
+    in the table: for example 2 GB of <varname>shared_buffers</varname> on a
+    6 GB host.
    </para>
 
    <table id="app-initdb-auto-tune-table">
@@ -882,8 +887,9 @@ auto-tune: probing "shared_buffers" = 8GB ... ok
    <para>
     <command>initdb</command> starts a test server with the chosen
     <varname>shared_buffers</varname> before writing it.  If the operating
-    system refuses that much shared memory, it keeps the largest value that
-    worked and says so.
+    system refuses that much shared memory, it falls back to the value its
+    standard start-up test already confirmed, normally 128 MB, without
+    trying sizes in between, and says so.
    </para>
 
    <para>

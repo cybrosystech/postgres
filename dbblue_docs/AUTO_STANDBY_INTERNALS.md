@@ -671,7 +671,8 @@ LAG CHECK, first, for BEHIND, STALLED and DISCONNECTED:
 
 CAUGHT_UP or BEHIND:
     stalled_since = 0
-    if (fenced && CAUGHT_UP):
+    if (fenced && CAUGHT_UP
+        && fenced for ≥ DBBLUE_STANDBY_MIN_FENCE_MS (2 min)):
         LOG "has caught up ..., restarting it to accept connections again"
         return true                               // → unfence
     return false
@@ -723,6 +724,9 @@ far behind (a quiet database).
 
 - Each arrow is a **restart** (`stop_standby()` then the start path), so open replica
   connections are dropped.
+- The way back to OPEN also waits until the standby has been fenced for at least
+  `DBBLUE_STANDBY_MIN_FENCE_MS` (2 minutes), counted from the first tick that sees it
+  fenced, so that writes in waves do not restart it in every lull.
 - A disconnected fenced standby **stays fenced** until it can stream again.
 - A restart often fixes a stall by itself: a replay paused with `pg_wal_replay_pause()`
   does not survive a restart.
@@ -1174,6 +1178,7 @@ All at the top of `dbblue_create_standby.c`.
 | `DBBLUE_STANDBY_STALL_MS` | 60 s | stall/disconnect fence; idle-slot xmin release |
 | `DBBLUE_STANDBY_LAG_MS` | 10 s | how long a standby must stay over `max_lag` before it is fenced |
 | `DBBLUE_STANDBY_UNSTREAMED_LAG_MS` | 30 s | the same for a standby that does not stream, measured from the slot |
+| `DBBLUE_STANDBY_MIN_FENCE_MS` | 2 min | how long a fenced standby stays fenced at least before it is let back in |
 | `DBBLUE_STANDBY_SLOT_RELEASE_MS` | 5 s | wait for slot release before drop |
 | `DBBLUE_STANDBY_STOP_WAIT_MS` | 60 s | shutdown wait for the standby |
 | `DBBLUE_STANDBY_OUTPUT_LINES` / `_LINE_MAX` / `_SCAN` | 5 / 512 B / 64 KB | failure excerpt |

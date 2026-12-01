@@ -238,7 +238,7 @@ WAL.
 
 | Event | What happens |
 |---|---|
-| Standby crashes | Restarted within about 10 s, same port |
+| Standby crashes | Restarted within about 10 s, same port. If a query of the crashed standby is still running, starts fail until it ends: after a few retries 10 s apart, the retries back off from 1 minute up to an hour (a reload retries at once) |
 | Primary restarts | Standby stopped first, started again with the primary, same port |
 | Primary crashes or immediate stop | Standby keeps running; picked up again when the primary starts |
 | Standby far behind, or replay stopped | Fenced until caught up (see above) |

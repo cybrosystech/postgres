@@ -74,10 +74,11 @@ CREATE DATABASE <replaceable class="parameter">name</replaceable>
   <note>
    <para>
     <productname>DBblue</productname> departs from this default.  When
-    <varname>dbblue_default_builtin_locale</varname> is on (the default)
+    <xref linkend="guc-dbblue-default-builtin-locale"/> is on (the default)
     and the command names no <literal>TEMPLATE</literal>,
     <literal>ENCODING</literal>, <literal>LOCALE</literal>,
-    <literal>LC_COLLATE</literal>, <literal>LC_CTYPE</literal> or
+    <literal>LC_COLLATE</literal>, <literal>LC_CTYPE</literal>,
+    <literal>BUILTIN_LOCALE</literal>, <literal>ICU_LOCALE</literal> or
     <literal>LOCALE_PROVIDER</literal>, the new database is cloned from
     <literal>template0</literal> with <literal>UTF8</literal> encoding and
     the builtin <literal>C.UTF-8</literal> locale instead of being cloned
@@ -93,7 +94,9 @@ CREATE DATABASE <replaceable class="parameter">name</replaceable>
     to <literal>C</literal> rather than inherited from
     <literal>template0</literal>, so the database does not depend on any
     operating-system locale and can be dumped with
-    <command>pg_dump -C</command> and restored on any host.
+    <command>pg_dump -C</command> and restored on any host running
+    <productname>PostgreSQL</productname> 17 or later, which the builtin
+    provider requires.
    </para>
 
    <para>

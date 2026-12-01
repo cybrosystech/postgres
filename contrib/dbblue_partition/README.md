@@ -272,11 +272,13 @@ updated.
 
 ## Files
 
-- `dbblue_partition--1.0.sql` — the whole extension, in one script.
-  `default_version` in `dbblue_partition.control` stays at `1.0`, so
-  `CREATE EXTENSION`/`ALTER EXTENSION ... UPDATE` reads only this file; a
-  fresh install runs nothing else.  Like every released version script it
-  is immutable: fixes go into a new update script, never here.  After
+- `dbblue_partition--1.0.sql` — the base script of the extension.
+  `default_version` in `dbblue_partition.control` is `1.4`, so
+  `CREATE EXTENSION` runs this script and then the update scripts
+  `1.0--1.1` to `1.3--1.4` in order, and `ALTER EXTENSION ... UPDATE` runs
+  only the update scripts an existing install still lacks.  Like every
+  released version script it is immutable: fixes go into a new update
+  script, never here.  After
   changing it, confirm the deployed definitions match with
 
   ```sql

@@ -3071,6 +3071,97 @@ include_dir 'conf.d'
         </para>
        </listitem>
       </varlistentry>
+      <varlistentry id="guc-dbblue-enable-tableam-multi-insert" xreflabel="dbblue_enable_tableam_multi_insert">
+       <term><varname>dbblue_enable_tableam_multi_insert</varname> (<type>boolean</type>)
+       <indexterm>
+        <primary><varname>dbblue_enable_tableam_multi_insert</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Enables <productname>DBblue</productname>'s batched loading of the
+         rows that fill a new table: <command>CREATE TABLE AS</command>,
+         <command>SELECT INTO</command>,
+         <command>CREATE MATERIALIZED VIEW</command> and
+         <command>REFRESH MATERIALIZED VIEW</command>.  The rows are packed
+         into pages in the session's own memory and written out in batches,
+         fully WAL-logged, instead of being inserted one at a time through
+         shared buffers.  The default is <literal>off</literal>.
+        </para>
+        <para>
+         It applies only to tables using the <literal>heap</literal> access
+         method, and is not used while logical decoding is active; the normal
+         path is taken then.  A statement that also writes to the table it is
+         filling stops with an error rather than load wrong data.
+         <command>INSERT ... SELECT</command> and <command>COPY</command> are
+         not affected.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-bulk-write-maxpages" xreflabel="dbblue_bulk_write_maxpages">
+       <term><varname>dbblue_bulk_write_maxpages</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_bulk_write_maxpages</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets how many pages a bulk write keeps in the session's own memory
+         before writing them out.  Bulk writes include index builds,
+         <command>VACUUM FULL</command>, <command>CLUSTER</command> and the
+         loads done by
+         <xref linkend="guc-dbblue-enable-tableam-multi-insert"/>.
+         If this value is specified without units, it is taken as blocks,
+         that is <symbol>BLCKSZ</symbol> bytes, typically 8kB.  The default
+         is 32 blocks, the value stock <productname>PostgreSQL</productname>
+         uses, and the maximum is 512.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-heap-bulk-extend-size" xreflabel="dbblue_heap_bulk_extend_size">
+       <term><varname>dbblue_heap_bulk_extend_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_heap_bulk_extend_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the number of pages a table is extended by at a time.  It
+         applies to every insert or update that has to extend a table of at
+         least 128 pages, not only to bulk loads.  The extension is limited to
+         1/16 of the table's current size and to 999 pages, so that
+         <command>VACUUM</command> does not truncate the unused tail again.
+         <literal>0</literal> (the default) turns this off, and
+         <literal>-1</literal> uses a size based on
+         <xref linkend="guc-shared-buffers"/>.  If this value is specified
+         without units, it is taken as blocks, that is
+         <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-index-bulk-extend-size" xreflabel="dbblue_index_bulk_extend_size">
+       <term><varname>dbblue_index_bulk_extend_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_index_bulk_extend_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the number of pages a B-tree index is extended by at a time.
+         It applies to every page split that has to extend a B-tree index of
+         at least 128 pages, not only to bulk loads.  The extension is limited
+         to 1/16 of the index's current size, and the unused pages are kept in
+         the free space map for later splits.  <literal>0</literal> (the
+         default) turns this off, and <literal>-1</literal> uses a size based
+         on <xref linkend="guc-shared-buffers"/>.  If this value is specified
+         without units, it is taken as blocks, that is
+         <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+        </para>
+       </listitem>
+      </varlistentry>
      </variablelist>
     </sect2>
 
@@ -4195,6 +4286,186 @@ include_dir 'conf.d'
         If this value is specified without units, it is taken as seconds.
         This parameter can only be set in the
         <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-enabled" xreflabel="dbblue_backup_enabled">
+      <term><varname>dbblue_backup_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s automatic backups.  A
+        background launcher runs <application>pg_dump</application> in custom
+        format for each database listed in
+        <xref linkend="guc-dbblue-backup-databases"/>, once per
+        <xref linkend="guc-dbblue-backup-interval"/>, and records each backup
+        in the table <literal>dbblue.dbblue_backup_history</literal> of
+        <xref linkend="guc-dbblue-backup-database"/>.
+        <application>pg_dump</application> connects over the local Unix
+        socket as the operating-system user the server runs as, so
+        <filename>pg_hba.conf</filename> must allow that user
+        <literal>peer</literal> or <literal>trust</literal> authentication
+        locally; no password is supplied.  The default is
+        <literal>off</literal>.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-databases" xreflabel="dbblue_backup_databases">
+      <term><varname>dbblue_backup_databases</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_databases</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        A comma-separated list of the databases to back up.  Nothing is
+        backed up unless its name appears here; the default is empty.  Names
+        are case-sensitive and matched exactly as written; double quotes are
+        needed only around a name containing a comma or whitespace.  A
+        database named <literal>.</literal> or <literal>..</literal>, or whose
+        name contains <literal>/</literal>, cannot be listed.  This parameter
+        can only be set in the <filename>postgresql.conf</filename> file or on
+        the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-directory" xreflabel="dbblue_backup_directory">
+      <term><varname>dbblue_backup_directory</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_directory</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The directory backups are written under, one subdirectory per
+        database.  It must be an absolute path, without <literal>..</literal>
+        components, to an existing directory outside the data directory, with
+        symbolic links resolved, that only the operating-system user the
+        server runs as can write to, inside folders that only that user or
+        root can write to.  This is checked again at every cycle, and no
+        backup is taken while it does not hold; the reason is logged.  This
+        parameter can only be set at server start.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-database" xreflabel="dbblue_backup_database">
+      <term><varname>dbblue_backup_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The database the backup launcher connects to, and where it keeps its
+        history table <literal>dbblue.dbblue_backup_history</literal>.  The
+        default is <literal>postgres</literal>.  This parameter can only be
+        set at server start.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-interval" xreflabel="dbblue_backup_interval">
+      <term><varname>dbblue_backup_interval</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_interval</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The minimum time between the starts of two successful backups of the
+        same database, counted from the start of the last successful one, so
+        that a recurring backup keeps the same time of day.  A failed backup
+        is retried after <xref linkend="guc-dbblue-backup-naptime"/>, and the
+        wait doubles with each further failure in a row, up to this interval;
+        a configuration reload ends the current wait.  If this value is
+        specified without units, it is taken as seconds.  The default is one
+        day, and the minimum one minute.  This parameter can only be set in
+        the <filename>postgresql.conf</filename> file or on the server command
+        line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-naptime" xreflabel="dbblue_backup_naptime">
+      <term><varname>dbblue_backup_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often the backup launcher wakes up to look for backups that are
+        due.  If this value is specified without units, it is taken as
+        seconds.  The default is five minutes, and the minimum ten seconds.
+        This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-retention-count" xreflabel="dbblue_backup_retention_count">
+      <term><varname>dbblue_backup_retention_count</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_retention_count</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How many successful backups to keep per database.  After each
+        successful backup, older successful backups of the same database
+        beyond this count are deleted, both the file and its history row.
+        <literal>0</literal> keeps only the newest backup.  The default is 7.
+        This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-min-free-space" xreflabel="dbblue_backup_min_free_space">
+      <term><varname>dbblue_backup_min_free_space</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_min_free_space</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Free disk space always left on the file system of
+        <xref linkend="guc-dbblue-backup-directory"/>.  A backup is not started
+        unless that file system has at least this much free space plus the
+        size of the database's last successful backup, and a running backup
+        is stopped, and its partial file removed, as soon as free space falls
+        below this amount.  When the backup directory shares a file system
+        with the data directory, this keeps a backup from filling it and
+        stopping the database.  <literal>0</literal> turns both checks off.
+        If this value is specified without units, it is taken as megabytes.
+        The default is 2GB.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-timeout" xreflabel="dbblue_backup_timeout">
+      <term><varname>dbblue_backup_timeout</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_timeout</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The longest one <application>pg_dump</application> may run before it
+        is stopped, so that a hung backup cannot hold up the launcher.
+        <literal>0</literal> turns the limit off.  If this value is specified
+        without units, it is taken as seconds.  The default is one hour.  This
+        parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.
        </para>
       </listitem>
      </varlistentry>
@@ -10589,10 +10860,14 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         other than <literal>zstd</literal> only changes the
         <emphasis>default</emphasis>; a session can still request zstd
         explicitly.  Turning this parameter off is therefore the only way to
-        guarantee that a cluster produces no new zstd-compressed data.
-        That is required when the data directory must remain readable by a
-        server built without zstd support, such as a standby running
-        unmodified <productname>PostgreSQL</productname>.
+        guarantee that a cluster produces no new zstd-compressed
+        <acronym>TOAST</acronym> data.  It does not affect
+        <xref linkend="guc-wal-compression"/>: on a server built with zstd,
+        <literal>wal_compression = zstd</literal> still writes zstd-compressed
+        full-page images.  Keeping both off zstd is required when the data
+        directory or its WAL must remain readable by a server built without
+        zstd support, such as a standby running unmodified
+        <productname>PostgreSQL</productname>.
        </para>
 
        <para>
@@ -11783,6 +12058,40 @@ SET XML OPTION { DOCUMENT | CONTENT };
         configuration file with a setting that corresponds to the
         chosen <varname>lc_ctype</varname> locale, if a configuration
         matching that locale can be identified.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-default-builtin-locale" xreflabel="dbblue_default_builtin_locale">
+      <term><varname>dbblue_default_builtin_locale</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_default_builtin_locale</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When on (the default), a <command>CREATE DATABASE</command> that
+        names no <literal>TEMPLATE</literal>, <literal>ENCODING</literal>,
+        <literal>LOCALE</literal>, <literal>LC_COLLATE</literal>,
+        <literal>LC_CTYPE</literal>, <literal>BUILTIN_LOCALE</literal>,
+        <literal>ICU_LOCALE</literal> or <literal>LOCALE_PROVIDER</literal>
+        option creates the database from <literal>template0</literal> with
+        <literal>UTF8</literal> encoding, the builtin
+        <literal>C.UTF-8</literal> locale, and <literal>C</literal> for
+        <literal>LC_COLLATE</literal> and <literal>LC_CTYPE</literal>.  The
+        same applies to <literal>LC_COLLATE = 'C'</literal> combined with
+        <literal>UTF8</literal> encoding and
+        <literal>TEMPLATE template0</literal>, the form Odoo uses.  Such a
+        database does not use <literal>template1</literal>: a
+        <literal>WARNING</literal> says so when no options were given, and a
+        <literal>NOTICE</literal> for the <literal>LC_COLLATE = 'C'</literal>
+        form.
+       </para>
+       <para>
+        Turn this off for the standard <productname>PostgreSQL</productname>
+        behaviour, where <command>CREATE DATABASE</command> copies
+        <literal>template1</literal>.  See <xref linkend="sql-createdatabase"/>
+        for details.
        </para>
       </listitem>
      </varlistentry>
