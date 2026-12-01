@@ -330,9 +330,13 @@ pg_restore: restoring with 8 parallel jobs; use -j/--jobs to choose a different 
            <application>pg_restore</application>
            <option>-a</option>, <option>--section=data</option>, or an
            <option>-L</option> list that leaves out the table definitions.
-           Those tables' foreign keys already exist, and only restoring in
-           archive order, with referenced tables first, keeps the foreign-key
-           checks from failing;
+           Those tables' foreign keys already exist, so the data must be loaded
+           in archive order.  Only an archive made with
+           <application>pg_dump</application> <option>-a</option> puts
+           referenced tables first, though: loading just the data of a full
+           archive into existing tables can still fail on foreign keys, even
+           with one job, unless <option>--disable-triggers</option> is given,
+           which requires superuser privileges;
           </para>
          </listitem>
          <listitem>
