@@ -378,3 +378,27 @@ deletes data it cannot prove is its own.
   beside the primary's data directory. Clusters elsewhere are seen only while they run.
 - **Cluster tools.** Dropping or upgrading a cluster leaves the standby's files behind
   (see Cleanup).
+- **Standby log with `logging_collector` off.** The standby's log is normally kept like
+  the primary's: in the same `log_directory` with the collector on (as
+  `dbblue-createcluster` sets it), or next to the primary's log file when the primary
+  logs to a file (Debian's `pg_ctlcluster`), where the same logrotate rule covers it.
+  But with the collector off and the primary logging to the journal or a pipe (a systemd
+  unit that runs `postgres` directly, such as `dbblue@.service`, or Docker), the
+  standby writes its whole log, including every query it logs, to
+  `<data directory>_standby.log`. Nothing rotates that file, as with any server started
+  with `pg_ctl -l`, and it is on the data disk. If you turn the collector off, add a
+  logrotate rule for it, for example `/etc/logrotate.d/dbblue-standby`:
+
+  ```
+  /var/lib/dbblue/clusters/*_standby.log {
+      su dbblue dbblue
+      weekly
+      rotate 4
+      copytruncate
+      compress
+      missingok
+      notifempty
+  }
+  ```
+
+  `copytruncate` is needed, as the standby keeps the file open.
