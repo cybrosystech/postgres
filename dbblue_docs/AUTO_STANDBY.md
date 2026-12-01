@@ -157,6 +157,12 @@ else, set `dbblue_standby_directory` first. The directory must:
   (`<dir>.building`) and possibly the standby's log go next to it. For a disk mounted
   at a root-owned `/mnt/disk2`, use `/mnt/disk2/pg/standby` with `/mnt/disk2/pg` owned
   by the server's user, not `/mnt/disk2/standby`.
+- sit in a directory **no other user can write to** (not group- or world-writable, so
+  not `/tmp` or a shared folder). The marker, log and PID file next to the standby are
+  opened by name, following symbolic links: another user able to create files there
+  could plant a link, and have the server overwrite or append to any file of the
+  server's user, such as `postgresql.conf`. The default location, beside the data
+  directory, is safe.
 
 ---
 
