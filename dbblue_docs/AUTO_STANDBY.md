@@ -86,8 +86,9 @@ The worker fences the standby when any of these happens:
 | Replay stopped, or not streaming at all, even if not far behind | 60 seconds without progress |
 
 While fenced, the port file is removed and the slot no longer holds back VACUUM on the
-primary. Each fence and unfence is a restart, so it drops open replica connections.
-Odoo retries the replica about 20 minutes after a failed connection.
+primary. Each fence and unfence is a restart, so it drops open replica connections, and
+a request running on the replica at that moment fails. Odoo retries the replica about
+20 minutes after a failed connection.
 
 ---
 
@@ -184,12 +185,19 @@ What happens in Odoo:
   replica.
 - **Writes** always go to the primary.
 - **Fallback:** if the replica refuses a connection (fenced, restarting, down), Odoo
-  falls back to the primary and tries the replica again about **20 minutes** later.
-  Users see no error.
+  sends new requests to the primary and tries the replica again about **20 minutes**
+  later. A list or report already running on the replica when the standby restarts
+  (fence, unfence, pause, off or a crash) fails with an error; running it again works.
 
-**Read-after-write.** A replica is always a moment behind. Within
-`dbblue_standby_max_lag` (64 MB by default), a record just saved may not appear on a
-list view refresh for a short while. Lower `dbblue_standby_max_lag` if that matters.
+**Reading just after a change.** The standby applies each change a moment after the
+primary commits it: usually within a few milliseconds, sometimes a few hundred. Right
+after a button, Odoo reloads the record, and that reload is a read, so it goes to the
+standby. If it gets there first, the user may see the old state (an order still showing
+"Quotation" after Confirm), or a red notification that a just-created record "cannot be
+found" (an invoice opened right after Create Invoice). Reloading the page shows the
+right data. `dbblue_standby_max_lag` does not change this: it takes a standby out of
+service when it is far behind for seconds, not for these milliseconds. If your users
+cannot accept this, leave `db_replica_host` unset for that Odoo server.
 
 **If the port changes**, the worker warns:
 
