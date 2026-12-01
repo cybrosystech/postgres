@@ -1094,17 +1094,20 @@ dbblue_audit_ensure_log_table(void)
        audit_forget_plan();
        audit_table_checked = false;    /* retry in the next transaction */
 
+       /* keep the cause's own hint, which says how to repair the log */
        if (dbblue_audit_require_write)
            ereport(ERROR,
                    (errcode(ERRCODE_INTERNAL_ERROR),
                     errmsg("dbblue_audit: could not prepare the audit log"),
                     errdetail("%s", edata->message),
+                    edata->hint ? errhint("%s", edata->hint) :
                     errhint("Set dbblue_audit_require_write to off to let unaudited changes proceed.")));
 
        ereport(WARNING,
                (errmsg("dbblue_audit: could not prepare the audit log: %s",
                        edata->message),
-                errdetail("Changes to audited tables will not be recorded until this is resolved.")));
+                errdetail("Changes to audited tables will not be recorded until this is resolved."),
+                edata->hint ? errhint("%s", edata->hint) : 0));
        FreeErrorData(edata);
        audit_table_available = false;
    }
@@ -1163,7 +1166,7 @@ audit_verify_log_table_owner(void)
                 errmsg("schema \"dbblue\" is owned by role \"%s\", not by the bootstrap superuser; refusing to keep the audit log in it",
                        OidIsValid(nspowner) ?
                        GetUserNameFromId(nspowner, true) : "?"),
-                errhint("Inspect the schema, then drop it or make the bootstrap superuser its owner.")));
+                errhint("Rename the schema, for example with ALTER SCHEMA dbblue RENAME TO dbblue_restored, and a new audit log is created. Do not make the bootstrap superuser its owner: anything its current owner left in it would then run with superuser rights.")));
 
    d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
    if (!isnull)

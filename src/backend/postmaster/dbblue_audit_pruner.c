@@ -640,7 +640,7 @@ AuditPrunerMain(Datum main_arg)
 					 errmsg("dbblue audit pruner: not sweeping database \"%s\": \"dbblue.dbblue_audit_log\" or its schema is not owned by the bootstrap superuser",
 							dbname),
 					 errdetail("Another role controls it, so deleting from it as superuser could run that role's code with superuser rights."),
-					 errhint("Inspect schema \"dbblue\" in that database; drop the conflicting objects, or make the bootstrap superuser their owner.")));
+					 errhint("Rename schema \"dbblue\" in that database, for example to dbblue_restored, and a new audit log is created. Do not make the bootstrap superuser its owner: anything its current owner left in it would then run with superuser rights.")));
 			proc_exit(0);
 			break;
 
