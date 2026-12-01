@@ -452,6 +452,7 @@ auto-tune: probing "shared_buffers" = 8GB ... ok</span>
 <span class="o">pg_restore: restoring with 8 parallel jobs; use -j/--jobs to choose a different number</span></pre>
   </div>
   <p class="note"><b>Good to know:</b> an explicit <code>-j</code> always wins. Input from a pipe, tar archives, <code>--single-transaction</code> and data-only restores use one job. The job count comes from the CPUs of the machine running pg_restore, so set <code>-j</code> yourself when restoring to a remote server.</p>
+  <p class="note"><b>Odoo backups:</b> the speedup applies when <code>pg_restore</code> reads a custom-format file: Odoo's "pg_dump custom format" backups, DBblue's automatic backups (feature 05), or your own <code>pg_dump -Fc</code>. Odoo's default zip backup holds plain SQL, which Odoo restores with <code>psql</code>, so it does not restore any faster. A large restore through Odoo's database manager can also be cut off by Odoo's <code>limit_time_real</code> (120&nbsp;s by default): restore large databases from the terminal with <code>pg_restore</code> and copy the filestore, as described under "Restoring for Odoo" in feature 05.</p>
 </section>
 
 <div class="page-break"></div>
