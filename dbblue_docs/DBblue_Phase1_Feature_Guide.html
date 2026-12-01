@@ -613,10 +613,11 @@ FROM pg_stat_replication WHERE application_name = 'dbblue_standby';</pre>
   </div>
   <div class="use">
     <h4>How to use it</h4>
-<pre>ALTER SYSTEM SET dbblue_audit_tables     = 'res_partner, account_move';
-ALTER SYSTEM SET dbblue_audit_operations = 'insert,update,delete';  <span class="c">-- default: update,delete</span>
-ALTER SYSTEM SET dbblue_audit_retention  = '1 year';                <span class="c">-- default: keep everything</span>
+<pre>ALTER SYSTEM SET dbblue_audit_tables    = 'res_partner, account_move';
+ALTER SYSTEM SET dbblue_audit_retention = '1 year';                 <span class="c">-- default: keep everything</span>
 SELECT pg_reload_conf();
+<span class="c">-- Updates and deletes are audited by default. Before adding inserts</span>
+<span class="c">-- (dbblue_audit_operations), read "Restoring a backup" below.</span>
 
 SELECT logged_at, dml_op, odoo_changed_by, client_addr,
        old_data->>'email' AS old_email, new_data->>'email' AS new_email
