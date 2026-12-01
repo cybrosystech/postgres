@@ -12,9 +12,8 @@ SET client_min_messages = warning;
 \set SHOW_CONTEXT never
 SET timezone = 'UTC';
 
--- Refuses to run until explicitly enabled (off by default)
+-- No setting has to be turned on first: a call goes straight to validation
 CALL dbblue_partition_model('anything');
-SET dbblue_partition.enabled = on;
 
 -- ---------------------------------------------------------------------
 -- Validation: fail early, before touching anything

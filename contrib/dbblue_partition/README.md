@@ -4,7 +4,6 @@ Odoo-aware, in-place conversion of an existing table to native range
 partitioning.  One call:
 
 ```sql
-SET dbblue_partition.enabled = on;
 CALL dbblue_partition_model('sale.order', 'create_date', '1 month');
 ```
 
@@ -34,10 +33,10 @@ data move, retention, background maintenance) is delegated to pg_partman.
 `model` accepts an Odoo model name (`'sale.order'`) or a table name
 (`'sale_order'`, `'Part Case'` — case and spaces preserved).
 
-All *mutating* entry points refuse to run until `dbblue_partition.enabled = on`
-— off by default, per DBblue convention.  `dbblue_partition_status()` is
-read-only and stays available for monitoring.  The GUC deliberately avoids
-reserved SQL keywords, so `SET`/`SHOW` always work.
+The conversion functions need no setting to be turned on first.  Until
+September 2026 they refused to run until `dbblue_partition.enabled = on`;
+that gate was removed, and the setting no longer has any effect.
+`dbblue_partition_status()` is read-only and stays available for monitoring.
 
 ## How a conversion runs
 
@@ -248,8 +247,7 @@ One worker per listed database calls pg_partman's `run_maintenance()` on
 the interval, resolving pg_partman's schema at run time.  With no
 database configured the library loads but starts nothing (off by
 default, per DBblue convention).  Preloading it also declares
-`dbblue_partition.enabled` as a real GUC, so `SHOW` works before any
-`SET`.  (pg_partman's own `pg_partman_bgw` still builds but is not meant
+`dbblue_partition.enabled`, which no longer has any effect.  (pg_partman's own `pg_partman_bgw` still builds but is not meant
 to be preloaded on DBblue.)
 
 Alternatively schedule pg_partman's `run_maintenance()` via cron, in whichever
