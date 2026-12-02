@@ -281,6 +281,72 @@ RESET dbblue_safe_mode;
 DROP TABLE dsu_imp;
 \set VERBOSITY terse
 
+-- ---------- A user cannot switch it off ----------
+-- Safe mode is enabled per role, for the people who run SQL by hand, and only
+-- guards anything if they cannot turn it off: SET, SET LOCAL, RESET,
+-- set_config(), a function's SET clause and their own role settings all need
+-- superuser.
+CREATE ROLE regress_dsu_consultant;
+GRANT SELECT, UPDATE ON dsu_acct TO regress_dsu_consultant;
+GRANT CREATE ON SCHEMA public TO regress_dsu_consultant;
+ALTER ROLE regress_dsu_consultant SET dbblue_safe_mode = on;
+SELECT setconfig FROM pg_db_role_setting
+  WHERE setrole = 'regress_dsu_consultant'::regrole;
+SET dbblue_safe_mode = on;		-- what logging in as the role does
+SET SESSION AUTHORIZATION regress_dsu_consultant;
+SHOW dbblue_safe_mode;
+SET dbblue_safe_mode = off;
+BEGIN;
+SET LOCAL dbblue_safe_mode = off;
+ROLLBACK;
+RESET dbblue_safe_mode;
+SELECT set_config('dbblue_safe_mode', 'off', false);
+CREATE FUNCTION dsu_unguarded() RETURNS void LANGUAGE sql
+  SET dbblue_safe_mode = off AS 'UPDATE dsu_acct SET bal = 0';
+ALTER ROLE regress_dsu_consultant SET dbblue_safe_mode = off;
+ALTER ROLE regress_dsu_consultant RESET dbblue_safe_mode;
+-- still on: an unrestricted statement is refused, a restricted one runs
+SHOW dbblue_safe_mode;
+UPDATE dsu_acct SET bal = 0;
+UPDATE dsu_acct SET bal = bal WHERE id = 1;
+RESET SESSION AUTHORIZATION;
+RESET dbblue_safe_mode;
+DROP OWNED BY regress_dsu_consultant;
+DROP ROLE regress_dsu_consultant;
+
+-- ---------- MERGE ... WHEN NOT MATCHED BY SOURCE ----------
+-- Such an action changes the target rows the ON condition does NOT match, so
+-- for it "ON false" reaches every row, and so does an ON condition that never
+-- mentions the target.  One that joins the target is fine.
+SET dbblue_safe_mode = on;
+MERGE INTO dsu_acct a USING (VALUES (1)) s(id) ON false
+  WHEN NOT MATCHED BY SOURCE THEN DELETE;
+MERGE INTO dsu_acct a USING (VALUES (1)) s(id) ON s.id = 1
+  WHEN NOT MATCHED BY SOURCE THEN UPDATE SET bal = 0;
+WITH m AS (
+  MERGE INTO dsu_acct a USING (VALUES (1)) s(id) ON a.id = s.id
+    WHEN NOT MATCHED BY SOURCE THEN UPDATE SET bal = bal
+    RETURNING a.id)
+SELECT id AS not_matched_by_source FROM m ORDER BY id;
+RESET dbblue_safe_mode;
+
+-- ---------- WITH and EXPLAIN on a normal table ----------
+-- A data-modifying WITH is checked like the statement on its own, and so is a
+-- statement under EXPLAIN: with ANALYZE it really runs, and without it the
+-- same statement is refused too, so the plan of a refused statement is never
+-- shown as if it were acceptable.
+SET dbblue_safe_mode = on;
+WITH gone AS (DELETE FROM dsu_acct RETURNING *) SELECT count(*) FROM gone;
+WITH gone AS (UPDATE dsu_acct SET bal = 0 WHERE true RETURNING *)
+  SELECT count(*) FROM gone;
+EXPLAIN (COSTS OFF) DELETE FROM dsu_acct;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+  DELETE FROM dsu_acct;
+WITH gone AS (DELETE FROM dsu_acct WHERE id = 99 RETURNING *)
+  SELECT count(*) AS deleted FROM gone;
+RESET dbblue_safe_mode;
+SELECT count(*) AS rows_left FROM dsu_acct;
+
 -- cleanup
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();
