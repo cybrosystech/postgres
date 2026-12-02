@@ -9067,10 +9067,10 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         With <literal>insert</literal> included, restoring a backup into an
         audited database records every restored row as an insert.  Do not
         include it in databases restored as a role other than the bootstrap
-        superuser, as Odoo's database manager does, while
-        <xref linkend="guc-dbblue-audit-require-write"/> is on: the restored log then belongs
-        to that role and cannot be written, so the restored rows are refused
-        and those tables come back empty, while the restore reports success.
+        superuser, as Odoo's database manager does: the restored log then
+        belongs to that role and cannot be written, so the restored rows are
+        refused and those tables come back empty, while the restore reports
+        success.
         Only superusers and users with the appropriate <literal>SET</literal>
         privilege can change this setting.
        </para>
@@ -9147,28 +9147,6 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         <command>DELETE</command> still record the whole row, and so does an
         update of a table without a primary key.  The default is
         <literal>off</literal>.
-        Only superusers and users with the appropriate <literal>SET</literal>
-        privilege can change this setting.
-       </para>
-      </listitem>
-     </varlistentry>
-
-     <varlistentry id="guc-dbblue-audit-require-write" xreflabel="dbblue_audit_require_write">
-      <term><varname>dbblue_audit_require_write</varname> (<type>boolean</type>)
-      <indexterm>
-       <primary><varname>dbblue_audit_require_write</varname> configuration parameter</primary>
-      </indexterm>
-      </term>
-      <listitem>
-       <para>
-        What happens to a change that cannot be audited, because the audit
-        log is unusable (for example owned by a role other than the bootstrap
-        superuser after a restore) or the row is too large for
-        <type>jsonb</type>.  On, the default, refuses the change, so no
-        audited table changes without a record.  Off lets the change proceed
-        unaudited, with a <literal>WARNING</literal>.  Any other failure to
-        write the audit row, such as a full disk, refuses the change either
-        way.
         Only superusers and users with the appropriate <literal>SET</literal>
         privilege can change this setting.
        </para>

@@ -27,7 +27,7 @@ SET dbblue_audit_tables = 'public.dao_t';
 INSERT INTO dao_t VALUES (1, 10);
 ERROR:  dbblue_audit: could not prepare the audit log
 DETAIL:  schema "dbblue" is owned by role "regress_dao_owner", not by the bootstrap superuser; refusing to keep the audit log in it
-HINT:  Set dbblue_audit_require_write to off to let unaudited changes proceed.
+HINT:  Rename the schema, for example with ALTER SCHEMA dbblue RENAME TO dbblue_restored, and a new audit log is created. Do not make the bootstrap superuser its owner: anything its current owner left in it would then run with superuser rights.
 \set VERBOSITY terse
 SELECT to_regclass('dbblue.dbblue_audit_log') IS NULL AS no_log_table;
  no_log_table 
@@ -80,7 +80,7 @@ SET dbblue_audit_tables = 'public.dao_t';
 INSERT INTO dao_t VALUES (4, 40);
 ERROR:  dbblue_audit: could not prepare the audit log
 DETAIL:  "dbblue.dbblue_audit_log" is not an ordinary table owned by the bootstrap superuser; refusing to write the audit log to it
-HINT:  Set dbblue_audit_require_write to off to let unaudited changes proceed.
+HINT:  Drop the conflicting object so the audit log can be created.
 \set VERBOSITY terse
 SELECT count(*) AS rows_in_dao_t FROM dao_t;
  rows_in_dao_t 

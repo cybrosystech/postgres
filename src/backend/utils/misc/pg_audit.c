@@ -1094,14 +1094,17 @@ dbblue_audit_ensure_log_table(void)
        audit_forget_plan();
        audit_table_checked = false;    /* retry in the next transaction */
 
-       /* keep the cause's own hint, which says how to repair the log */
+       /*
+        * Keep the cause's own hint, which says how to repair the log.  Never
+        * point at dbblue_audit_require_write: it is internal, not a setting
+        * for administrators.
+        */
        if (dbblue_audit_require_write)
            ereport(ERROR,
                    (errcode(ERRCODE_INTERNAL_ERROR),
                     errmsg("dbblue_audit: could not prepare the audit log"),
                     errdetail("%s", edata->message),
-                    edata->hint ? errhint("%s", edata->hint) :
-                    errhint("Set dbblue_audit_require_write to off to let unaudited changes proceed.")));
+                    edata->hint ? errhint("%s", edata->hint) : 0));
 
        ereport(WARNING,
                (errmsg("dbblue_audit: could not prepare the audit log: %s",
@@ -2904,7 +2907,7 @@ audit_write_row(const char *table_name, const char *operation,
                            table_name),
                     errdetail("The row is larger than the %d bytes a jsonb value can hold.",
                               AUDIT_JSON_MAX),
-                    errhint("List its largest columns in dbblue_audit_exclude_columns, or set dbblue_audit_require_write to off to let unaudited changes proceed.")));
+                    errhint("List its largest columns in dbblue_audit_exclude_columns.")));
 
        ereport(WARNING,
                (errmsg("dbblue_audit: could not record the change to \"%s\": the row is larger than the %d bytes a jsonb value can hold",
