@@ -219,6 +219,51 @@ RESET dbblue_safe_mode;
 SELECT id, bal FROM dsu_acct ORDER BY id;
 DROP TABLE dsu_src;
 
+-- ---------- Temporary tables ----------
+-- Only the session that created a temporary table can see it, and it is
+-- dropped with the session, so safe mode leaves it alone.  Normal and
+-- unlogged tables are still guarded, and so is a normal table reached through
+-- a temporary view or through a rule on a temporary table.
+CREATE TEMP TABLE dsu_tmp (id int, v int);
+INSERT INTO dsu_tmp VALUES (1, 0), (2, 0);
+CREATE TEMP TABLE dsu_tmp_part (id int, v int) PARTITION BY RANGE (id);
+CREATE TEMP TABLE dsu_tmp_p1 PARTITION OF dsu_tmp_part FOR VALUES FROM (0) TO (10);
+INSERT INTO dsu_tmp_part VALUES (1, 0);
+CREATE UNLOGGED TABLE dsu_unlogged (id int, v int);
+INSERT INTO dsu_unlogged VALUES (1, 0);
+CREATE TABLE dsu_perm (id int, v int);
+INSERT INTO dsu_perm VALUES (1, 0), (2, 0);
+CREATE TEMP VIEW dsu_tmp_view AS SELECT * FROM dsu_perm WHERE v = 0;
+CREATE TEMP TABLE dsu_tmp_ruled (id int, v int);
+INSERT INTO dsu_tmp_ruled VALUES (1, 0);
+CREATE RULE dsu_tmp_ruled_upd AS ON UPDATE TO dsu_tmp_ruled
+  DO INSTEAD UPDATE dsu_perm SET v = 9;
+SET dbblue_safe_mode = on;
+SET dbblue_safe_mode_truncate = on;
+-- temporary tables: allowed
+UPDATE dsu_tmp SET v = 1;
+MERGE INTO dsu_tmp USING (VALUES (1)) s(id) ON true WHEN MATCHED THEN UPDATE SET v = 2;
+SELECT count(*) FILTER (WHERE v = 2) AS merged FROM dsu_tmp;
+WITH d AS (DELETE FROM dsu_tmp RETURNING *) SELECT count(*) AS deleted FROM d;
+DELETE FROM dsu_tmp_part;
+INSERT INTO dsu_tmp VALUES (1, 0);
+TRUNCATE dsu_tmp;
+-- unlogged and normal tables: refused
+DELETE FROM dsu_unlogged;
+TRUNCATE dsu_unlogged;
+UPDATE dsu_perm SET v = 1;
+-- a normal table reached through a temporary view or a rule: refused
+DELETE FROM dsu_tmp_view;
+UPDATE dsu_tmp_ruled SET v = 1 WHERE id = 1;
+RESET dbblue_safe_mode_truncate;
+RESET dbblue_safe_mode;
+SELECT (SELECT count(*) FROM dsu_tmp) AS tmp,
+       (SELECT count(*) FROM dsu_tmp_part) AS tmp_part,
+       (SELECT count(*) FROM dsu_unlogged) AS unlogged,
+       (SELECT count(*) FILTER (WHERE v <> 0) FROM dsu_perm) AS perm_changed;
+DROP VIEW dsu_tmp_view;
+DROP TABLE dsu_tmp, dsu_tmp_part, dsu_unlogged, dsu_perm, dsu_tmp_ruled;
+
 -- cleanup
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();

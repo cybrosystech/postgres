@@ -2043,6 +2043,13 @@ dbblue_safe_mode_check_truncate(List *rels)
 			continue;
 
 		/*
+		 * Nor is a temporary table guarded; see
+		 * dbblue_safe_mode_ignores_relation().
+		 */
+		if (dbblue_safe_mode_ignores_relation(RelationGetRelid(rel)))
+			continue;
+
+		/*
 		 * Nothing to lose in a table without pages.  A foreign table's data
 		 * cannot be inspected here, so it counts as having data.
 		 */

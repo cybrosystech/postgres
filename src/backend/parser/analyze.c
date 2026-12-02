@@ -81,8 +81,49 @@ bool		dbblue_safe_mode_truncate = false;
 int			dbblue_safe_mode_storing = 0;
 
 /*
+ * dbblue_safe_mode_ignores_relation
+ *		Is this a temporary table, which safe mode leaves alone?
+ *
+ * Only the session that created a temporary table can see it, and it is
+ * dropped when the session ends, so changing every row of one cannot lose
+ * anything another session, or a later one, relies on.  Scripts use them as
+ * scratch space -- create one, COPY into it, clean it up with whole-table
+ * UPDATEs, join it to the real table -- and guarding them would make that
+ * impossible, since even "WHERE true" is refused.  Every other table is
+ * guarded, unlogged ones included: an unlogged table is shared and outlives
+ * the session, and an Odoo table may have been switched to unlogged with
+ * ALTER TABLE ... SET UNLOGGED.
+ *
+ * Only a table counts, never a view.  A temporary view can be defined over a
+ * normal table, so its rows are that table's rows; and rewriting folds the
+ * view's own WHERE clause into the statement, so if the parse-time check let
+ * "DELETE FROM temp_view" through, the rewritten statement would look
+ * restricted and nothing would stop it.  For the same reason the rewritten
+ * statement is judged by the table it finally changes, so a rule on a
+ * temporary table that turns the change into one on a normal table is
+ * checked.
+ */
+bool
+dbblue_safe_mode_ignores_relation(Oid relid)
+{
+	char		relkind;
+
+	if (!OidIsValid(relid))
+		return false;
+
+	relkind = get_rel_relkind(relid);
+	if (relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE)
+		return false;
+
+	return get_rel_persistence(relid) == RELPERSISTENCE_TEMP;
+}
+
+/*
  * dbblue_safe_mode_check
  *		Refuse a statement that would change every row of a table.
+ *
+ * "relid" is the table the command changes; a temporary table is not
+ * guarded (see dbblue_safe_mode_ignores_relation).
  *
  * "qual" is the *transformed* restriction limiting which rows the command
  * touches -- the WHERE clause of an UPDATE or DELETE, or for MERGE the ON
@@ -119,9 +160,13 @@ int			dbblue_safe_mode_storing = 0;
  * swallows -- so a refused statement must not look like one.
  */
 void
-dbblue_safe_mode_check(const char *cmd, const char *restriction, Node *qual)
+dbblue_safe_mode_check(Oid relid, const char *cmd, const char *restriction,
+					   Node *qual)
 {
 	if (!dbblue_safe_mode || dbblue_safe_mode_storing > 0)
+		return;
+
+	if (dbblue_safe_mode_ignores_relation(relid))
 		return;
 
 	if (qual == NULL)
@@ -559,8 +604,14 @@ dbblue_safe_mode_check_rewritten(Query *query)
 				const char *cmd = (query->commandType == CMD_DELETE) ?
 					"DELETE" : "UPDATE";
 				Node	   *qual = query->jointree ? query->jointree->quals : NULL;
+				Oid			relid = rt_fetch(query->resultRelation,
+											 query->rtable)->relid;
 
-				dbblue_safe_mode_check(cmd, "WHERE clause", qual);
+				/* judged by the table finally changed, not the one named */
+				if (dbblue_safe_mode_ignores_relation(relid))
+					break;
+
+				dbblue_safe_mode_check(relid, cmd, "WHERE clause", qual);
 
 				if (!qual_reaches_result_rel(query, qual))
 					dbblue_safe_mode_reject_unreached(query, cmd, "WHERE clause");
@@ -570,6 +621,11 @@ dbblue_safe_mode_check_rewritten(Query *query)
 		case CMD_MERGE:
 			{
 				ListCell   *lc;
+				Oid			relid = rt_fetch(query->resultRelation,
+											 query->rtable)->relid;
+
+				if (dbblue_safe_mode_ignores_relation(relid))
+					break;
 
 				foreach(lc, query->mergeActionList)
 				{
@@ -593,7 +649,8 @@ dbblue_safe_mode_check_rewritten(Query *query)
 													  list_make2(reach, action->qual),
 													  -1);
 
-					dbblue_safe_mode_check(action->commandType == CMD_DELETE ?
+					dbblue_safe_mode_check(relid,
+										   action->commandType == CMD_DELETE ?
 										   "MERGE ... THEN DELETE" :
 										   "MERGE ... THEN UPDATE",
 										   "condition", reach);
@@ -933,7 +990,8 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	 * and folding a collatable comparison before its collation is resolved
 	 * fails ("could not determine which collation to use").
 	 */
-	dbblue_safe_mode_check("DELETE", "WHERE clause", qual);
+	dbblue_safe_mode_check(RelationGetRelid(pstate->p_target_relation),
+						   "DELETE", "WHERE clause", qual);
 
 	/* this must be done after collations, for reliable comparison of exprs */
 	if (pstate->p_hasAggs)
@@ -2902,7 +2960,8 @@ transformUpdateStmt(ParseState *pstate, UpdateStmt *stmt)
 	assign_query_collations(pstate, qry);
 
 	/* see the matching comment in transformDeleteStmt */
-	dbblue_safe_mode_check("UPDATE", "WHERE clause", qual);
+	dbblue_safe_mode_check(RelationGetRelid(pstate->p_target_relation),
+						   "UPDATE", "WHERE clause", qual);
 
 	return qry;
 }

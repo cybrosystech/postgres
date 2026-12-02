@@ -11076,6 +11076,18 @@ HINT:  Add a WHERE clause selecting the rows to change, or ask a superuser to tu
        </para>
 
        <para>
+        Temporary tables are not checked.  Only the session that created one
+        can see it, and it is dropped when the session ends, so changing every
+        row of one loses nothing that anyone else relies on; scripts often load
+        data into a temporary table and clean it up with whole-table
+        <command>UPDATE</command>s before using it.  Every other table is
+        checked, including unlogged tables.  A temporary view is checked like
+        any other view, since its rows can belong to a normal table, and a
+        statement that a rule on a temporary table rewrites into a change of a
+        normal table is checked against that table.
+       </para>
+
+       <para>
         A statement stored in a function or a rule is checked when it runs,
         not when it is stored: storing it changes no rows.  So a
         <application>PL/pgSQL</application> or SQL-language function (with a
@@ -11152,8 +11164,9 @@ DETAIL:  The table contains data, and TRUNCATE removes every row.
         created before loading it, so restoring as a role with both settings on
         works.  A table whose rows were all deleted keeps its pages until
         <command>VACUUM</command> releases them, and counts as having data.  A
-        foreign table counts as having data.  A <command>TRUNCATE</command>
-        replayed by logical replication is never checked.
+        foreign table counts as having data.  A temporary table can always be
+        truncated.  A <command>TRUNCATE</command> replayed by logical
+        replication is never checked.
        </para>
       </listitem>
      </varlistentry>

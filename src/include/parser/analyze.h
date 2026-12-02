@@ -36,8 +36,9 @@ extern PGDLLIMPORT bool dbblue_safe_mode_truncate;
  */
 extern PGDLLIMPORT int dbblue_safe_mode_storing;
 
-extern void dbblue_safe_mode_check(const char *cmd, const char *restriction,
-								   Node *qual);
+extern bool dbblue_safe_mode_ignores_relation(Oid relid);
+extern void dbblue_safe_mode_check(Oid relid, const char *cmd,
+								   const char *restriction, Node *qual);
 extern void dbblue_safe_mode_check_rewritten(Query *query);
 
 

@@ -439,7 +439,8 @@ transformMergeStmt(ParseState *pstate, MergeStmt *stmt)
 											  list_make2(reach, action->qual),
 											  -1);
 
-			dbblue_safe_mode_check(action->commandType == CMD_DELETE ?
+			dbblue_safe_mode_check(RelationGetRelid(pstate->p_target_relation),
+								   action->commandType == CMD_DELETE ?
 								   "MERGE ... THEN DELETE" :
 								   "MERGE ... THEN UPDATE",
 								   "condition", reach);
