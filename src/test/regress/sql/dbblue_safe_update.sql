@@ -264,6 +264,23 @@ SELECT (SELECT count(*) FROM dsu_tmp) AS tmp,
 DROP VIEW dsu_tmp_view;
 DROP TABLE dsu_tmp, dsu_tmp_part, dsu_unlogged, dsu_perm, dsu_tmp_ruled;
 
+-- ---------- What a "does not refer to the table" refusal says ----------
+-- Shown in full: such a restriction selects every row or none, and the hint
+-- depends on whether the user wrote the statement (a forgotten join, so join
+-- it) or a rule produced it.
+\set VERBOSITY default
+CREATE TABLE dsu_imp (partner_id int, new_bal int);
+INSERT INTO dsu_imp VALUES (1, 50);
+SET dbblue_safe_mode = on;
+UPDATE dsu_acct a SET bal = i.new_bal FROM dsu_imp i WHERE i.partner_id = 1;
+DELETE FROM dsu_acct a USING dsu_imp i WHERE i.partner_id = 1;
+MERGE INTO dsu_acct a USING dsu_imp i ON i.partner_id = 1
+  WHEN MATCHED THEN UPDATE SET bal = i.new_bal;
+UPDATE dsu_vt SET flag = true WHERE id = 3;
+RESET dbblue_safe_mode;
+DROP TABLE dsu_imp;
+\set VERBOSITY terse
+
 -- cleanup
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();

@@ -551,6 +551,19 @@ qual_reaches_result_rel(Query *query, Node *qual)
 /*
  * dbblue_safe_mode_reject_unreached
  *		Complain that `qual` leaves every row of the target reachable.
+ *
+ * A restriction that never mentions the target selects every row of it or
+ * none, depending on values the statement does not control -- whether the
+ * other table has a matching row, a parameter, a PL/pgSQL variable -- so the
+ * detail says exactly that rather than claiming every row.
+ *
+ * The hint depends on where the statement came from.  Mostly it is the
+ * user's own: an UPDATE ... FROM, DELETE ... USING or MERGE whose condition
+ * filters the other table but never ties it to the target (a forgotten
+ * join), so tell them to add one.  Otherwise a rule produced it, by
+ * rewriting a restricted statement into an unrestricted change of another
+ * table, and adding conditions to what the user wrote will not help.  MERGE
+ * never comes from a rule: it cannot run on a table that has rules.
  */
 static void
 dbblue_safe_mode_reject_unreached(Query *query, const char *cmd,
@@ -559,14 +572,36 @@ dbblue_safe_mode_reject_unreached(Query *query, const char *cmd,
 	RangeTblEntry *rte = rt_fetch(query->resultRelation, query->rtable);
 	const char *relname = get_rel_name(rte->relid);
 
-	ereport(ERROR,
-			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
-				   cmd, relname ? relname : "?"),
-			errdetail("The %s does not refer to \"%s\", so it cannot select which of its rows are changed.",
-					  restriction, relname ? relname : "?"),
-			errhint("This can happen when a rule rewrites the statement onto a different table. Restrict the statement on \"%s\" itself, or ask a superuser to turn dbblue_safe_mode off.",
-					relname ? relname : "?"));
+	if (relname == NULL)
+		relname = "?";
+
+	if (query->querySource != QSRC_ORIGINAL)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("A rule rewrote the statement into this change of \"%s\". Change \"%s\" directly, with a WHERE clause selecting its rows, or ask a superuser to turn dbblue_safe_mode off.",
+						relname, relname));
+	else if (query->commandType == CMD_MERGE)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("Add a condition on a column of \"%s\" to the ON clause, such as one joining it to the source.",
+						relname));
+	else
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("Add a condition on a column of \"%s\" to the WHERE clause, such as one joining it to the other table in FROM or USING.",
+						relname));
 }
 
 void

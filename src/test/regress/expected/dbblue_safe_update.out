@@ -362,6 +362,34 @@ SELECT (SELECT count(*) FROM dsu_tmp) AS tmp,
 
 DROP VIEW dsu_tmp_view;
 DROP TABLE dsu_tmp, dsu_tmp_part, dsu_unlogged, dsu_perm, dsu_tmp_ruled;
+-- ---------- What a "does not refer to the table" refusal says ----------
+-- Shown in full: such a restriction selects every row or none, and the hint
+-- depends on whether the user wrote the statement (a forgotten join, so join
+-- it) or a rule produced it.
+\set VERBOSITY default
+CREATE TABLE dsu_imp (partner_id int, new_bal int);
+INSERT INTO dsu_imp VALUES (1, 50);
+SET dbblue_safe_mode = on;
+UPDATE dsu_acct a SET bal = i.new_bal FROM dsu_imp i WHERE i.partner_id = 1;
+ERROR:  UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+DETAIL:  The WHERE clause does not refer to "dsu_acct", so it selects either every row of it or none.
+HINT:  Add a condition on a column of "dsu_acct" to the WHERE clause, such as one joining it to the other table in FROM or USING.
+DELETE FROM dsu_acct a USING dsu_imp i WHERE i.partner_id = 1;
+ERROR:  DELETE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+DETAIL:  The WHERE clause does not refer to "dsu_acct", so it selects either every row of it or none.
+HINT:  Add a condition on a column of "dsu_acct" to the WHERE clause, such as one joining it to the other table in FROM or USING.
+MERGE INTO dsu_acct a USING dsu_imp i ON i.partner_id = 1
+  WHEN MATCHED THEN UPDATE SET bal = i.new_bal;
+ERROR:  MERGE ... THEN UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+DETAIL:  The condition does not refer to "dsu_acct", so it selects either every row of it or none.
+HINT:  Add a condition on a column of "dsu_acct" to the ON clause, such as one joining it to the source.
+UPDATE dsu_vt SET flag = true WHERE id = 3;
+ERROR:  UPDATE would change every row of "dsu_t" because dbblue_safe_mode is enabled
+DETAIL:  The WHERE clause does not refer to "dsu_t", so it selects either every row of it or none.
+HINT:  A rule rewrote the statement into this change of "dsu_t". Change "dsu_t" directly, with a WHERE clause selecting its rows, or ask a superuser to turn dbblue_safe_mode off.
+RESET dbblue_safe_mode;
+DROP TABLE dsu_imp;
+\set VERBOSITY terse
 -- cleanup
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();
