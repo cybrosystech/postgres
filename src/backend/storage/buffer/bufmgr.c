@@ -71,6 +71,7 @@
 #include "utils/hsearch.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
+#include "utils/varlena.h"
 #include "utils/rel.h"
 #include "utils/resowner.h"
 #include "utils/timestamp.h"
@@ -274,6 +275,57 @@ int			backend_flush_after = DEFAULT_BACKEND_FLUSH_AFTER;
 bool		DBBluePinner_enabled = false;	/* master switch: register the pinner worker? */
 char	   *DBBluePinner_pinned_tables = NULL;
 char	   *DBBluePinner_database = NULL;
+
+/*
+ * check_dbblue_pinned_tables
+ *
+ * Reject, in an interactive change such as ALTER SYSTEM, a list the pinner
+ * would not understand: bad list syntax, or a tier suffix other than :tier1
+ * or :tier2 (the pinner would otherwise just warn and use tier2). A value
+ * read from the configuration file at startup is always accepted, so an old
+ * setting can never stop the server from starting.
+ */
+bool
+check_dbblue_pinned_tables(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *namelist;
+	ListCell   *lc;
+	bool		ok = true;
+
+	if (*newval == NULL || **newval == '\0' ||
+		!IsUnderPostmaster || !IsTransactionState())
+		return true;
+
+	rawstring = pstrdup(*newval);
+	if (!SplitIdentifierString(rawstring, ',', &namelist))
+	{
+		GUC_check_errdetail("List syntax is invalid.");
+		ok = false;
+	}
+	else
+	{
+		foreach(lc, namelist)
+		{
+			const char *colon = strrchr((const char *) lfirst(lc), ':');
+
+			if (colon != NULL &&
+				strcmp(colon + 1, "tier1") != 0 &&
+				strcmp(colon + 1, "tier2") != 0)
+			{
+				GUC_check_errdetail("Unknown tier suffix \"%s\" in \"%s\".",
+									colon + 1, (const char *) lfirst(lc));
+				GUC_check_errhint("Use :tier1 or :tier2, or no suffix for tier2.");
+				ok = false;
+				break;
+			}
+		}
+	}
+
+	list_free(namelist);
+	pfree(rawstring);
+	return ok;
+}
 
 /*
  * check_dbblue_pinner_enabled

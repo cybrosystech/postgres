@@ -168,6 +168,22 @@
                                         # 0 to disable vacuum buffer access strategy;
                                         # range 128kB to 16GB
 
+# DBblue advanced caching (soft-pinned tables)
+#dbblue_pinner_enabled = off            # run the pinner background worker;
+                                        # creates the pg_prewarm and pg_buffercache
+                                        # extensions in dbblue_pinner_database
+                                        # (change requires restart)
+#dbblue_pinner_database = 'postgres'    # database the pinner connects to; set to
+                                        # your Odoo database
+                                        # (change requires restart)
+#dbblue_pinned_tables = ''              # comma-separated tables to keep in cache;
+                                        # [schema.]table[:tier1|:tier2]
+#dbblue_max_pin_size_percent = 35       # max % of shared_buffers to pin; range 5-60
+#dbblue_pin_check_interval = 30         # seconds between pinner cycles;
+                                        # 0 = prewarm at startup only
+#dbblue_min_access_count = 0            # skip listed tables used fewer times than
+                                        # this; 0 = no filter
+
 # SLRU buffers (change requires restart)
 #commit_timestamp_buffers = 0           # memory for pg_commit_ts (0 = auto)
 #multixact_offset_buffers = 16          # memory for pg_multixact/offsets

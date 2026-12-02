@@ -1,11 +1,8 @@
 /*-------------------------------------------------------------------------
  * db_blue_pinner.c
  *
- * Background worker: reads db_blue.pinned_tables from the GUC, preloads
+ * Background worker: reads dbblue_pinned_tables from the GUC, preloads
  * those relations into shared_buffers and applies soft-pin flags.
- *
- * DROP THIS FILE into: contrib/pg_prewarm/db_blue_pinner.c
- * Add it to contrib/pg_prewarm/Makefile OBJS list.
  *
  * REGISTRATION: the worker is registered from core (DBBlueRegisterPinnerWorker
  * in bufmgr.c), gated by dbblue_pinner_enabled — no shared_preload_libraries
@@ -57,9 +54,9 @@
  */
 
 /*
- * db_blue.pinned_tables
+ * dbblue_pinned_tables
  *
- * Comma-separated list of table names to keep warm in shared_buffers.
+ * Comma-separated list of tables to keep warm in shared_buffers.
  * Supports two-tier syntax:
  *
  *   "table_name"            → Tier 2 (OLTP, yields under pressure); a
@@ -67,49 +64,49 @@
  *   "table_name:tier1"      → Tier 1 (never yield, metadata only)
  *
  * Example:
- *   db_blue.pinned_tables = '
+ *   dbblue_pinned_tables = '
  *       res_users:tier1, res_company:tier1,
  *       res_partner, account_move, product_product
  *   '
  */
 
 /*
- * db_blue.pin_check_interval
+ * dbblue_pin_check_interval
  *
  * How often (seconds) the pinner re-checks which tables need re-loading.
  * Set to 0 to disable periodic checks (prewarm on startup only).
  *
- * Recommended: 300 (5 minutes). Under heavy autovacuum activity or
- * when reports run frequently, consider 60-120.
+ * Default: 30. A longer interval (for example 300) means less worker
+ * activity; a shorter one makes list changes take effect sooner.
  */
 
 /*
- * db_blue.max_pin_size_percent
+ * dbblue_max_pin_size_percent
  *
  * Maximum percentage of shared_buffers the pinner may occupy with
- * pinned data. The pinner sorts pinned_tables by access frequency
- * (from pg_stat_user_tables) and fills up to this budget.
+ * pinned data. Tables are taken in tier order (tier 1 first), then in the
+ * order they appear in dbblue_pinned_tables, until this budget is used up.
+ * The share is a reservation: pinned pages are not released automatically.
  *
  * IMPORTANT: Leave at least 60% free for normal OLTP working set.
  * Recommended: 25-40%. Never set above 60%.
  */
 
 /*
- * db_blue.pinner_database
+ * dbblue_pinner_database
  *
  * The database the pinner worker connects to. For single-database
- * Odoo setups, set this to your Odoo database name. For multi-DB
- * setups, run one pinner per database (future enhancement).
+ * Odoo setups, set this to your Odoo database name. Only one database is
+ * served per server.
  */
 
 /*
- * db_blue.min_access_count
+ * dbblue_min_access_count
  *
  * Minimum total access count (seq_scan + idx_scan from
  * pg_stat_user_tables) a table must have before the pinner considers
  * it a candidate. Tables below this threshold are skipped even if
- * listed in pinned_tables. Prevents warming tables that are
- * configured but never actually accessed.
+ * listed in dbblue_pinned_tables.
  *
  * Defaults to 0: a table named in dbblue_pinned_tables is an explicit
  * request, and access counts are zero after a restart or crash, so a
@@ -591,7 +588,7 @@ PinnerRunCycle(void)
     if (nentries == 0)
     {
         elog(DEBUG1, "db_blue pinner: no valid tables found in "
-             "db_blue.pinned_tables");
+             "dbblue_pinned_tables");
         goto cycle_end;
     }
 
@@ -783,7 +780,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
     if (!SplitIdentifierString(rawstring, ',', &namelist))
     {
         elog(WARNING,
-             "db_blue pinner: invalid db_blue.pinned_tables syntax");
+             "db_blue pinner: invalid dbblue_pinned_tables syntax");
         return 0;
     }
 
