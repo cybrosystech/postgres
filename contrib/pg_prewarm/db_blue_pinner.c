@@ -62,7 +62,8 @@
  * Comma-separated list of table names to keep warm in shared_buffers.
  * Supports two-tier syntax:
  *
- *   "table_name"            → Tier 2 (OLTP, yields under pressure)
+ *   "table_name"            → Tier 2 (OLTP, yields under pressure); a
+ *                             schema-qualified name "schema.table" is accepted
  *   "table_name:tier1"      → Tier 1 (never yield, metadata only)
  *
  * Example:
@@ -124,9 +125,12 @@
  * PinEntry — one resolved entry from the pinned_tables GUC.
  * The pinner resolves table names → OIDs once per cycle.
  */
+/* room for a schema-qualified name: schema.table */
+#define PIN_NAME_LEN    (2 * NAMEDATALEN)
+
 typedef struct PinEntry
 {
-    char    table_name[NAMEDATALEN];
+    char    table_name[PIN_NAME_LEN];   /* [schema.]table */
     Oid     relid;          /* pg_class.oid */
     Oid     relfileOid;     /* pg_class.relfilenode */
     Oid     relspcOid;      /* pg_class.reltablespace */
@@ -725,6 +729,37 @@ ParseTierSuffix(char *table_name)
 }
 
 /*
+ * ResolvePinName — turn "table" or "schema.table" into a relation OID.
+ *
+ * A plain name is looked up through the search path. With a dot, the part
+ * before the first dot is the schema. Returns InvalidOid if the schema or
+ * the relation does not exist.
+ */
+static Oid
+ResolvePinName(const char *name)
+{
+    const char *dot = strchr(name, '.');
+
+    if (dot == NULL)
+        return RelnameGetRelid(name);
+    else
+    {
+        char    schema[NAMEDATALEN];
+        Oid     nspid;
+
+        if ((size_t) (dot - name) >= sizeof(schema))
+            return InvalidOid;
+        memcpy(schema, name, dot - name);
+        schema[dot - name] = '\0';
+
+        nspid = get_namespace_oid(schema, true);
+        if (!OidIsValid(nspid))
+            return InvalidOid;
+        return get_relname_relid(dot + 1, nspid);
+    }
+}
+
+/*
  * ResolvePinEntries — turn the pinned_tables GUC string into a
  * populated PinEntry array with OIDs, sizes, and access counts.
  *
@@ -755,7 +790,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
     foreach(lc, namelist)
     {
         char       *raw_name;
-        char        table_name[NAMEDATALEN];
+        char        table_name[PIN_NAME_LEN];
         uint8       tier;
         Oid         relid;
         PinEntry   *e;
@@ -768,13 +803,13 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
         /* Trim whitespace */
         while (*raw_name == ' ') raw_name++;
 
-        strlcpy(table_name, raw_name, NAMEDATALEN);
+        strlcpy(table_name, raw_name, PIN_NAME_LEN);
 
         /* Parse and strip tier suffix */
         tier = ParseTierSuffix(table_name);
 
         /* Resolve name → OID */
-        relid = RelnameGetRelid(table_name);
+        relid = ResolvePinName(table_name);
         if (!OidIsValid(relid))
         {
             elog(WARNING,
@@ -787,7 +822,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
         e = &entries[nentries];
         MemSet(e, 0, sizeof(PinEntry));
 
-        strlcpy(e->table_name, table_name, NAMEDATALEN);
+        strlcpy(e->table_name, table_name, PIN_NAME_LEN);
         e->relid        = relid;
         e->relfileOid = GetRelFileNumber(relid);
         e->relspcOid    = get_rel_tablespace(relid);
