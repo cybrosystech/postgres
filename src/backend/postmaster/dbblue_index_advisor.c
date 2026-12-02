@@ -25,10 +25,11 @@
  *		advisor_simplify_grouped()).  Statements still not analysable are
  *		counted, and reported once per pass.
  *	 3. Turn that column usage into candidate CREATE INDEX statements:
- *		one single-column candidate per referenced column plus one
- *		composite candidate per table (equality columns first, then
- *		grouping/ordering columns, range columns last), capped at
- *		max_index_columns keys.
+ *		one single-column candidate per referenced column plus, per table,
+ *		two composites capped at max_index_columns keys: equality columns
+ *		first, then grouping/ordering columns, range columns last; and
+ *		equality columns then the first range column.  A column with a
+ *		unique index of its own, such as Odoo's "id", is left out of both.
  *	 4. Discard candidates whose key list is already the leading prefix
  *		of an existing index.
  *	 5. Obtain the planner's baseline cost for the query with
@@ -84,6 +85,7 @@
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
@@ -117,6 +119,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/relcache.h"
 #include "utils/resowner.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -1557,17 +1560,70 @@ add_candidate(List **candidates, Oid relid, int nkeys, const AttrNumber *keys)
 }
 
 /*
+ * unique_key_columns
+ *		The columns of relid that a valid, non-partial unique index has as
+ *		its only key column: the primary key "id" of every Odoo table, and
+ *		any other column unique on its own.
+ */
+static Bitmapset *
+unique_key_columns(Oid relid)
+{
+	Bitmapset  *cols = NULL;
+	Relation	rel;
+	List	   *indexes;
+	ListCell   *lc;
+
+	rel = try_table_open(relid, AccessShareLock);
+	if (rel == NULL)
+		return NULL;
+
+	indexes = RelationGetIndexList(rel);
+	foreach(lc, indexes)
+	{
+		HeapTuple	tup = SearchSysCache1(INDEXRELID,
+										  ObjectIdGetDatum(lfirst_oid(lc)));
+		Form_pg_index idx;
+
+		if (!HeapTupleIsValid(tup))
+			continue;
+		idx = (Form_pg_index) GETSTRUCT(tup);
+		if (idx->indisunique && idx->indisvalid && idx->indnkeyatts == 1 &&
+			idx->indkey.values[0] != 0 &&
+			heap_attisnull(tup, Anum_pg_index_indpred, NULL))
+			cols = bms_add_member(cols, idx->indkey.values[0]);
+		ReleaseSysCache(tup);
+	}
+	list_free(indexes);
+	table_close(rel, AccessShareLock);
+
+	return cols;
+}
+
+/*
  * build_candidates
  *		Turn the per-table column usage of one query into a list of
  *		IndexCandidates.
  *
- * For every referenced column a single-column candidate is emitted, and
- * for every table with at least two usable columns one composite
- * candidate.  The composite follows the equality → group/sort → range
- * ordering rule: equality columns narrow the scan the most, ordering
- * columns can then satisfy GROUP BY / ORDER BY, and a range column stops
- * the b-tree from being useful for anything that follows it, so it goes
- * last.
+ * For every referenced column a single-column candidate is emitted, and for
+ * every table with at least two usable columns up to two composites:
+ *
+ * - equality → group/sort → range: equality columns narrow the scan the
+ *	 most, ordering columns can then satisfy GROUP BY / ORDER BY, and a range
+ *	 column stops the b-tree from being useful for anything that follows it,
+ *	 so it goes last;
+ * - equality → first range column, which the first loses whenever the
+ *	 ordering columns fill max_index_columns.  Odoo orders nearly every list
+ *	 by its model's default order -- "sequence, id" for stock.move -- so for
+ *	 "product = X and date in a range" the first composite became
+ *	 (product_id, sequence, id), and the index that answers the filter,
+ *	 (product_id, date), was never priced.  Both are priced with HypoPG, so
+ *	 the planner decides which serves the query better.
+ *
+ * A column with a unique index of its own -- above all the primary key "id",
+ * which Odoo appends to almost every ORDER BY as a tie-breaker -- is left out
+ * of the composites: after it no further column can narrow anything, and it
+ * only took a key slot from a column that could.  Its single-column
+ * candidate stays, and existing_index_covers() drops it.
  */
 static List *
 build_candidates(List *tables)
@@ -1579,7 +1635,9 @@ build_candidates(List *tables)
 	{
 		TableUsage *usage = (TableUsage *) lfirst(lc);
 		List	   *composite = NIL;
+		List	   *eq_range = NIL;
 		List	   *role_lists[4];
+		Bitmapset  *unique_cols = unique_key_columns(usage->relid);
 		ListCell   *lc2;
 		int			i;
 
@@ -1599,6 +1657,7 @@ build_candidates(List *tables)
 				AttrNumber	attno = (AttrNumber) lfirst_int(lc2);
 
 				if (!list_member_int(composite, (int) attno) &&
+					!bms_is_member(attno, unique_cols) &&
 					list_length(composite) <
 					dbblue_auto_index_suggestion_max_index_columns)
 					composite = lappend_int(composite, (int) attno);
@@ -1606,19 +1665,49 @@ build_candidates(List *tables)
 		}
 
 		/*
-		 * Emit the composite candidate before the single-column ones.  It is
-		 * usually the most valuable suggestion, and add_candidate enforces a
-		 * hard cap (ADVISOR_MAX_CANDIDATES); adding singles first could push
-		 * the composite past the cap on a wide, multi-column query.
+		 * The equality columns, keeping one key slot free, then the first
+		 * range column that is neither unique nor among them.
 		 */
-		if (list_length(composite) >= 2)
+		foreach(lc2, usage->range_cols)
 		{
-			int			nkeys = list_length(composite);
-			AttrNumber *keys = (AttrNumber *) palloc(nkeys * sizeof(AttrNumber));
+			AttrNumber	attno = (AttrNumber) lfirst_int(lc2);
 
-			i = 0;
-			foreach(lc2, composite)
-				keys[i++] = (AttrNumber) lfirst_int(lc2);
+			if (bms_is_member(attno, unique_cols) ||
+				list_member_int(usage->eq_cols, (int) attno))
+				continue;
+
+			foreach_int(eq, usage->eq_cols)
+			{
+				if (!bms_is_member(eq, unique_cols) &&
+					!list_member_int(eq_range, eq) &&
+					list_length(eq_range) <
+					dbblue_auto_index_suggestion_max_index_columns - 1)
+					eq_range = lappend_int(eq_range, eq);
+			}
+			if (eq_range != NIL)
+				eq_range = lappend_int(eq_range, (int) attno);
+			break;
+		}
+
+		/*
+		 * Emit the composites before the single-column ones.  They are
+		 * usually the most valuable suggestions, and add_candidate enforces a
+		 * hard cap (ADVISOR_MAX_CANDIDATES); adding singles first could push
+		 * a composite past the cap on a wide, multi-column query.  The second
+		 * is dropped there when it equals the first.
+		 */
+		for (i = 0; i < 2; i++)
+		{
+			List	   *keylist = (i == 0) ? composite : eq_range;
+			int			nkeys = list_length(keylist);
+			AttrNumber *keys;
+			int			k = 0;
+
+			if (nkeys < 2)
+				continue;
+			keys = (AttrNumber *) palloc(nkeys * sizeof(AttrNumber));
+			foreach(lc2, keylist)
+				keys[k++] = (AttrNumber) lfirst_int(lc2);
 
 			add_candidate(&candidates, usage->relid, nkeys, keys);
 			pfree(keys);
@@ -1636,6 +1725,8 @@ build_candidates(List *tables)
 		}
 
 		list_free(composite);
+		list_free(eq_range);
+		bms_free(unique_cols);
 	}
 
 	return candidates;
