@@ -14,7 +14,12 @@
  *		(parse_analyze_varparams, so the $n placeholders left behind by
  *		pg_stat_statements' normalisation are accepted) and collect the
  *		columns of user tables appearing in WHERE / JOIN / HAVING
- *		predicates, GROUP BY and ORDER BY.
+ *		predicates, GROUP BY and ORDER BY.  A grouped SELECT whose
+ *		normalised text no longer parses -- the same expression with a
+ *		constant in its select list, GROUP BY and ORDER BY, as in Odoo's
+ *		grouped views -- is analysed as a simplified copy instead (see
+ *		advisor_simplify_grouped()).  Statements still not analysable are
+ *		counted, and reported once per pass.
  *	 3. Turn that column usage into candidate CREATE INDEX statements:
  *		one single-column candidate per referenced column plus one
  *		composite candidate per table (equality columns first, then
@@ -90,9 +95,11 @@
 #include "libpq/pqsignal.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -107,6 +114,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -259,7 +267,10 @@ static void advisor_ensure_environment(void);
 static bool advisor_exec_in_subxact(const char *sql, const char *what);
 static void advisor_run_pass(void);
 static List *advisor_load_workload(void);
-static void advisor_process_entry(WorkloadEntry *entry);
+static char *advisor_process_entry(WorkloadEntry *entry);
+static RawStmt *advisor_simplify_grouped(RawStmt *raw);
+static List *advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
+									   char **analysed_text);
 static void collect_query_columns(Query *query, List **tables);
 static void collect_from_node(Query *query, Node *node, List **tables);
 static void classify_qual(Query *query, Node *clause, List **tables);
@@ -273,6 +284,7 @@ static bool existing_index_covers(Oid relid, int nkeys,
 static void advisor_prune_stale(TimestampTz pass_start);
 static double advisor_plan_cost(const char *query_text, Oid userid);
 static void advisor_evaluate_candidate(WorkloadEntry *entry,
+									   const char *query_text,
 									   IndexCandidate *cand,
 									   double baseline);
 static void advisor_store_suggestion(WorkloadEntry *entry,
@@ -1855,8 +1867,8 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
  *		spoil its siblings.
  */
 static void
-advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
-						   double baseline)
+advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
+						   IndexCandidate *cand, double baseline)
 {
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
@@ -1874,7 +1886,8 @@ advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
 		(void) SPI_execute(hypo_sql, false, 0);
 		pfree(hypo_sql);
 
-		hypo_cost = advisor_plan_cost(entry->query_text, entry->userid);
+		/* the text the baseline was priced on; see advisor_process_entry() */
+		hypo_cost = advisor_plan_cost(query_text, entry->userid);
 
 		if (hypo_cost >= 0.0 && hypo_cost < baseline)
 		{
@@ -1934,15 +1947,196 @@ advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
 }
 
 /*
+ * advisor_collect_select_columns
+ *		raw_expression_tree_walker callback: add each column reference of a
+ *		select list to the List ** context, once.  Not those inside a
+ *		subquery, which may name the subquery's own tables, nor "*".
+ */
+static bool
+advisor_collect_select_columns(Node *node, void *context)
+{
+	List	  **columns = (List **) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		return false;
+	if (IsA(node, ColumnRef))
+	{
+		ColumnRef  *cref = (ColumnRef *) node;
+
+		if (!IsA(llast(cref->fields), A_Star) &&
+			!list_member(*columns, cref))
+			*columns = lappend(*columns, cref);
+		return false;
+	}
+	return raw_expression_tree_walker(node, advisor_collect_select_columns,
+									  context);
+}
+
+/*
+ * advisor_simplify_grouped
+ *		A copy of a grouped SELECT that parse analysis accepts although
+ *		pg_stat_statements' normalisation broke the original, or NULL when
+ *		raw is not a plain grouped SELECT.
+ *
+ * pg_stat_statements replaces a constant with $n only where parse analysis
+ * recorded it.  An expression a query repeats in its select list, GROUP BY
+ * and ORDER BY is analysed once, so only one copy of its constant becomes
+ * $n, the copies then differ, and analysing the stored text fails with
+ * "must appear in the GROUP BY clause".  Odoo writes exactly that for its
+ * grouped views: date_trunc('month', date) in every pivot and graph grouped
+ * by month, name->>'en_US' for a translated field, code_store->>'1' for a
+ * company-dependent one.  Those reports are often the slowest statements of
+ * all, so they are worth analysing anyway.
+ *
+ * The copy keeps what decides which index helps -- FROM, WHERE, GROUP BY,
+ * HAVING, LIMIT -- and drops ORDER BY, which only sorts the grouped rows,
+ * and DISTINCT.  The select list, where the other mismatched copy may be,
+ * becomes count(*) and a count(col) for every column it read: those keep the
+ * planner reading the same columns, where count(*) alone could let it pick
+ * an index-only scan the real statement cannot use, and overstate an index.
+ * Without ORDER BY, an index that would also deliver the groups in order is
+ * valued a little lower, never higher.  A mismatch inside HAVING is not
+ * repaired, and analysing the copy then fails as well.
+ */
+static RawStmt *
+advisor_simplify_grouped(RawStmt *raw)
+{
+	SelectStmt *sel;
+	List	   *columns = NIL;
+	List	   *targets = NIL;
+	FuncCall   *count_star;
+	ResTarget  *rt;
+	RawStmt    *copy;
+	ListCell   *lc;
+
+	if (!IsA(raw->stmt, SelectStmt))
+		return NULL;
+	sel = (SelectStmt *) raw->stmt;
+	if (sel->op != SETOP_NONE || sel->groupClause == NIL ||
+		sel->intoClause != NULL)
+		return NULL;
+
+	(void) raw_expression_tree_walker((Node *) sel->targetList,
+									  advisor_collect_select_columns,
+									  &columns);
+
+	/* pg_catalog.count, whatever the search_path */
+	count_star = makeFuncCall(SystemFuncName("count"), NIL,
+							  COERCE_EXPLICIT_CALL, -1);
+	count_star->agg_star = true;
+	rt = makeNode(ResTarget);
+	rt->val = (Node *) count_star;
+	rt->location = -1;
+	targets = list_make1(rt);
+
+	foreach(lc, columns)
+	{
+		rt = makeNode(ResTarget);
+		rt->val = (Node *) makeFuncCall(SystemFuncName("count"),
+										list_make1(copyObject(lfirst(lc))),
+										COERCE_EXPLICIT_CALL, -1);
+		rt->location = -1;
+		targets = lappend(targets, rt);
+	}
+
+	copy = copyObject(raw);
+	sel = (SelectStmt *) copy->stmt;
+	sel->targetList = targets;
+	sel->sortClause = NIL;
+	sel->distinctClause = NIL;
+	return copy;
+}
+
+/*
+ * advisor_analyse_statement
+ *		Parse and analyse entry's text as the user who ran it, and return
+ *		the candidate indexes for it (NIL for a statement of a kind that is
+ *		not analysed).  Errors propagate to the caller.
+ *
+ * With simplify, a grouped SELECT is analysed as advisor_simplify_grouped()'s
+ * copy instead, and *analysed_text is set to SQL text for that copy, for
+ * advisor_plan_cost() to price; NIL is returned, and *analysed_text left
+ * alone, when it is not a grouped SELECT.  The text is deparsed in the same
+ * identity and search_path as the analysis: deparsing calls data types'
+ * output functions, and must name objects as they will be resolved.  $n
+ * placeholders that only the dropped clauses held leave a gap in the
+ * numbering, which EXPLAIN (GENERIC_PLAN) accepts.
+ */
+static List *
+advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
+						  char **analysed_text)
+{
+	List	   *parsetree_list;
+	List	   *tables = NIL;
+	RawStmt    *raw;
+	Oid		   *paramtypes = NULL;
+	int			numparams = 0;
+	Query	   *query;
+	char	   *text = NULL;
+	Oid			save_userid;
+	int			save_sec_context;
+	int			nestlevel;
+
+	parsetree_list = pg_parse_query(entry->query_text);
+	if (list_length(parsetree_list) != 1)
+		return NIL;
+
+	raw = linitial_node(RawStmt, parsetree_list);
+	if (!IsA(raw->stmt, SelectStmt) &&
+		!IsA(raw->stmt, UpdateStmt) &&
+		!IsA(raw->stmt, DeleteStmt) &&
+		!IsA(raw->stmt, InsertStmt) &&
+		!IsA(raw->stmt, MergeStmt))
+		return NIL;
+
+	if (simplify)
+	{
+		raw = advisor_simplify_grouped(raw);
+		if (raw == NULL)
+			return NIL;
+	}
+
+	/*
+	 * Resolve the query's names as its own user would, with the database's
+	 * search_path, like advisor_plan_cost() plans it.  On error the
+	 * caller's subtransaction abort restores the identity and the GUCs.
+	 */
+	nestlevel = advisor_use_query_search_path();
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(entry->userid,
+						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
+	query = parse_analyze_varparams(raw, entry->query_text,
+									&paramtypes, &numparams, NULL);
+	if (simplify)
+		text = pg_get_querydef(query, false);
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+	AtEOXact_GUC(true, nestlevel);
+
+	collect_query_columns(query, &tables);
+	if (simplify)
+		*analysed_text = text;
+	return build_candidates(tables);
+}
+
+/*
  * advisor_process_entry
  *		Analyse one pg_stat_statements entry end-to-end inside its own
  *		transaction.
+ *
+ * Returns NULL, or, when the statement could not be analysed at all, why,
+ * allocated in advisor_cxt for advisor_run_pass() to report.  A statement of
+ * a kind that is not analysed, or one cheap enough to skip, is no failure.
  */
-static void
+static char *
 advisor_process_entry(WorkloadEntry *entry)
 {
 	List	   *volatile candidates = NIL;
 	volatile double baseline;
+	char	   *volatile analysed_text = entry->query_text;
+	char	   *volatile not_analysed = NULL;
+	volatile bool grouping_error = false;
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
 	ListCell   *lc;
@@ -1952,7 +2146,9 @@ advisor_process_entry(WorkloadEntry *entry)
 		ereport(DEBUG1,
 				(errmsg("dbblue index advisor: queryid %lld skipped, text longer than %d bytes",
 						(long long) entry->queryid, ADVISOR_MAX_QUERY_LEN)));
-		return;
+		return MemoryContextStrdup(advisor_cxt,
+								   psprintf("its text is longer than %d bytes",
+											ADVISOR_MAX_QUERY_LEN));
 	}
 
 	SetCurrentStatementStartTimestamp();
@@ -1974,46 +2170,7 @@ advisor_process_entry(WorkloadEntry *entry)
 	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
-		List	   *parsetree_list;
-		List	   *tables = NIL;
-
-		parsetree_list = pg_parse_query(entry->query_text);
-
-		if (list_length(parsetree_list) == 1)
-		{
-			RawStmt    *raw = linitial_node(RawStmt, parsetree_list);
-
-			if (IsA(raw->stmt, SelectStmt) ||
-				IsA(raw->stmt, UpdateStmt) ||
-				IsA(raw->stmt, DeleteStmt) ||
-				IsA(raw->stmt, InsertStmt) ||
-				IsA(raw->stmt, MergeStmt))
-			{
-				Oid		   *paramtypes = NULL;
-				int			numparams = 0;
-				Query	   *query;
-				Oid			save_userid;
-				int			save_sec_context;
-				int			nestlevel;
-
-				/*
-				 * Resolve the query's names as its own user would, with the
-				 * database's search_path, like advisor_plan_cost() plans it.
-				 */
-				nestlevel = advisor_use_query_search_path();
-				GetUserIdAndSecContext(&save_userid, &save_sec_context);
-				SetUserIdAndSecContext(entry->userid,
-									   save_sec_context | SECURITY_RESTRICTED_OPERATION);
-				query = parse_analyze_varparams(raw, entry->query_text,
-												&paramtypes, &numparams,
-												NULL);
-				SetUserIdAndSecContext(save_userid, save_sec_context);
-				AtEOXact_GUC(true, nestlevel);
-
-				collect_query_columns(query, &tables);
-				candidates = build_candidates(tables);
-			}
-		}
+		candidates = advisor_analyse_statement(entry, false, NULL);
 
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldcxt);
@@ -2033,10 +2190,58 @@ advisor_process_entry(WorkloadEntry *entry)
 		ereport(DEBUG1,
 				(errmsg("dbblue index advisor: queryid %lld not analysable: %s",
 						(long long) entry->queryid, edata->message)));
+		not_analysed = MemoryContextStrdup(advisor_cxt, edata->message);
+		grouping_error = (edata->sqlerrcode == ERRCODE_GROUPING_ERROR);
 		FreeErrorData(edata);
 		candidates = NIL;
 	}
 	PG_END_TRY();
+
+	/*
+	 * A grouped SELECT that normalisation broke: analyse its simplified copy
+	 * instead, and price that copy below.  See advisor_simplify_grouped().
+	 */
+	if (grouping_error)
+	{
+		BeginInternalSubTransaction(NULL);
+		PG_TRY();
+		{
+			char	   *text = NULL;
+
+			candidates = advisor_analyse_statement(entry, true, &text);
+			if (text != NULL)
+			{
+				analysed_text = text;
+				not_analysed = NULL;
+				ereport(DEBUG1,
+						(errmsg("dbblue index advisor: queryid %lld analysed without its select list and ORDER BY: %s",
+								(long long) entry->queryid, text)));
+			}
+
+			ReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(oldcxt);
+			edata = CopyErrorData();
+			FlushErrorState();
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+
+			ereport(DEBUG1,
+					(errmsg("dbblue index advisor: queryid %lld not analysable, even simplified: %s",
+							(long long) entry->queryid, edata->message)));
+			not_analysed = MemoryContextStrdup(advisor_cxt, edata->message);
+			FreeErrorData(edata);
+			candidates = NIL;
+		}
+		PG_END_TRY();
+	}
 
 	/*
 	 * Drop candidates an existing index already covers.
@@ -2106,7 +2311,7 @@ advisor_process_entry(WorkloadEntry *entry)
 		BeginInternalSubTransaction(NULL);
 		PG_TRY();
 		{
-			baseline = advisor_plan_cost(entry->query_text, entry->userid);
+			baseline = advisor_plan_cost(analysed_text, entry->userid);
 			ReleaseCurrentSubTransaction();
 			MemoryContextSwitchTo(oldcxt);
 			CurrentResourceOwner = oldowner;
@@ -2125,6 +2330,9 @@ advisor_process_entry(WorkloadEntry *entry)
 			ereport(DEBUG1,
 					(errmsg("dbblue index advisor: queryid %lld baseline EXPLAIN failed: %s",
 							(long long) entry->queryid, edata->message)));
+			not_analysed = MemoryContextStrdup(advisor_cxt,
+											   psprintf("EXPLAIN failed: %s",
+														edata->message));
 			FreeErrorData(edata);
 			baseline = -1.0;
 		}
@@ -2155,7 +2363,7 @@ advisor_process_entry(WorkloadEntry *entry)
 			{
 				if (ShutdownRequestPending)
 					break;
-				advisor_evaluate_candidate(entry,
+				advisor_evaluate_candidate(entry, analysed_text,
 										   (IndexCandidate *) lfirst(lc),
 										   baseline);
 			}
@@ -2166,6 +2374,8 @@ advisor_process_entry(WorkloadEntry *entry)
 	PopActiveSnapshot();
 	CommitTransactionCommand();
 	pgstat_report_activity(STATE_IDLE, NULL);
+
+	return not_analysed;
 }
 
 /*
@@ -2323,6 +2533,9 @@ advisor_run_pass(void)
 	List	   *entries;
 	ListCell   *lc;
 	TimestampTz pass_start = GetCurrentTimestamp();
+	int			nfailed = 0;
+	int64		first_failed_queryid = 0;
+	char	   *first_failed_reason = NULL;
 
 	advisor_pass_start = pass_start;
 
@@ -2334,12 +2547,33 @@ advisor_run_pass(void)
 
 	foreach(lc, entries)
 	{
+		WorkloadEntry *entry = (WorkloadEntry *) lfirst(lc);
+		char	   *reason;
+
 		if (ShutdownRequestPending)
 			break;
 		CHECK_FOR_INTERRUPTS();
 
-		advisor_process_entry((WorkloadEntry *) lfirst(lc));
+		reason = advisor_process_entry(entry);
+		if (reason != NULL && nfailed++ == 0)
+		{
+			first_failed_queryid = entry->queryid;
+			first_failed_reason = reason;
+		}
 	}
+
+	/*
+	 * Say so once a pass when statements could not be analysed, as no index
+	 * is suggested for them.  Each is logged at DEBUG1 only, and without
+	 * this an admin seeing no suggestion would take it that no index helps.
+	 */
+	if (nfailed > 0)
+		ereport(LOG,
+				(errmsg("dbblue index advisor: %d of %d statement(s) in database \"%s\" could not be analysed",
+						nfailed, list_length(entries), advisor_dbname),
+				 errdetail("The first, queryid %lld: %s",
+						   (long long) first_failed_queryid, first_failed_reason),
+				 errhint("No index is suggested for them. Set log_min_messages to debug1 to see each one.")));
 
 	/*
 	 * Prune only after a complete pass; an interrupted pass must not wipe
