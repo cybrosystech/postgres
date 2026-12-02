@@ -3,9 +3,10 @@
  * dbblue_index_advisor.c
  *	  dbblue auto index suggestion background worker.
  *
- * The advisor wakes up every dbblue_auto_index_suggestion_interval seconds
- * and performs one analysis pass over the workload of the database it is
- * connected to (dbblue_auto_index_suggestion_database):
+ * Every dbblue_auto_index_suggestion_interval seconds the advisor sweeps the
+ * cluster, and performs one analysis pass over the workload of each database
+ * where dbblue_auto_index_suggestion_enabled is on (see below for how that is
+ * set per database):
  *
  *	 1. Fetch the top-N queries by total execution time from
  *		pg_stat_statements, restricted to the current database and to

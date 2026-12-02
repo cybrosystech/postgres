@@ -933,7 +933,9 @@
 
 #local_preload_libraries = ''
 #session_preload_libraries = ''
-#shared_preload_libraries = ''         # (change requires restart)
+#shared_preload_libraries = 'pg_stat_statements,hypopg'        # (change requires restart)
+                                        # the index advisor needs both: keep
+                                        # them when adding a library
 #jit_provider = 'llvmjit'               # JIT library to use
 
 # - Other Defaults -
