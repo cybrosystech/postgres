@@ -336,9 +336,6 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 					if (!critical_pressure)
 						break;
 					SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
-					elog(LOG,
-						 "StrategyGetBuffer: releasing tier 1 pin on buf %d under critical pressure",
-						 buf->buf_id);
 				}
 				else if (tier == SOFT_PIN_TIER_2)
 				{
