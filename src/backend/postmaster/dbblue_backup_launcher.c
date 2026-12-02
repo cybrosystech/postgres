@@ -3299,8 +3299,20 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 		 * Drop or Rename the name is gone, which is certain; otherwise go by
 		 * pg_dump's error -- the server's message if it got it, libpq's when
 		 * the connection was cut mid-COPY.  A crash would also cut it, but
-		 * restarts this worker too, so never gets here.  The messages are in
-		 * English only; in another language a Duplicate counts as a failure.
+		 * restarts this worker too, so never gets here.
+		 *
+		 * Two errors are stops by another session too, though no one ended
+		 * the dump's: a deadlock, which pg_dump, only ever reading, can only
+		 * be in with a session changing tables, as odoo -u does, the server
+		 * picking the dump to end; and a relation dropped since the dump's
+		 * snapshot, which pg_dump still lists but can no longer open, as
+		 * when odoo -u drops and creates again the SQL view of a report.
+		 * Neither says anything is wrong with the backups, so neither may
+		 * raise the retry delay; and should one keep coming back, the
+		 * warning after DBBLUE_BACKUP_STOPS_WARN_AFTER stops says so.
+		 *
+		 * The messages are in English only; in another language these are
+		 * counted as failures, as a Duplicate is.
 		 */
 		if (stop_reason == NULL && !ShutdownRequestPending)
 		{
@@ -3309,7 +3321,9 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 			if (gone ||
 				(dump_errors != NULL &&
 				 (strstr(dump_errors, "terminating connection due to administrator command") != NULL ||
-				  strstr(dump_errors, "server closed the connection unexpectedly") != NULL)))
+				  strstr(dump_errors, "server closed the connection unexpectedly") != NULL ||
+				  strstr(dump_errors, "deadlock detected") != NULL ||
+				  strstr(dump_errors, "could not open relation with OID") != NULL)))
 			{
 				if (gone)
 					ereport(LOG,
