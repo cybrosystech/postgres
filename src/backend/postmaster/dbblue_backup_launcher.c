@@ -350,8 +350,10 @@ static HTAB *skip_warnings = NULL;	/* in TopMemoryContext */
 /*
  * Set once a pg_dump was refused because the server is shutting down: a
  * smart shutdown, which waits for client sessions -- pg_dump's included --
- * to end and only then stops this worker.  No more backups are tried until
- * then, and none of this is recorded as a failure.
+ * to end and only then stops this worker.  Also set once a pg_dump was
+ * stopped because this worker is shutting down, as in a fast shutdown.  No
+ * more backups are tried until then, and none of this is recorded as a
+ * failure.
  */
 static bool server_shutting_down = false;
 
@@ -3260,6 +3262,27 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 		const char *reason = stop_reason != NULL ? stop_reason :
 			dump_errors != NULL ? dump_errors :
 			wait_result_to_str(rc);
+
+		/*
+		 * Stopped because this worker is shutting down: a fast shutdown, the
+		 * default of pg_ctl stop and of service scripts, signals this worker
+		 * and pg_dump's server session at the same time (or this worker alone
+		 * was terminated).  This worker then kills the dump itself (see
+		 * run_backup_command()), unless the server ended its session first;
+		 * either way, the database is backed up once backups resume.  So it
+		 * is logged, not recorded or counted as a failure, as a smart
+		 * shutdown is below.  A dump this worker stopped for another reason
+		 * (a timeout, low disk space, a cancel) is still a failure.
+		 */
+		if (stop_reason == NULL && ShutdownRequestPending)
+		{
+			ereport(LOG,
+					(errmsg("dbblue backup launcher: shutting down, so the backup of database \"%s\" was stopped; it is not counted as a failure",
+							dbname)));
+			server_shutting_down = true;
+			unlink(partfile);
+			return false;
+		}
 
 		/*
 		 * Refused because a smart shutdown is waiting for the client
