@@ -655,8 +655,8 @@
 },
 
 {name => 'dbblue_audit_enabled', type => 'bool', context => 'PGC_SUSET', group => 'LOGGING_WHAT',
-  short_desc => 'Allow the dbblue specific dedicated audit log functionality',
-  long_desc => 'Can be set to off for environments where global configuration changes should be made using a different method.',
+  short_desc => 'Enables the dedicated audit log.',
+  long_desc => 'On (the default), changes to the tables listed in dbblue_audit_tables are written to dbblue.dbblue_audit_log, so nothing is recorded until that list is set. Off records nothing, and the audit pruner leaves the database alone; a superuser can turn it off for one session, for example with PGOPTIONS for a restore, or for one database with ALTER DATABASE.',
   variable => 'dbblue_audit_enabled',
   boot_val => 'true',
 },
@@ -707,7 +707,8 @@
 },
 
 { name => 'dbblue_audit_tables', type => 'string', context => 'PGC_SUSET', group => 'LOGGING_WHAT',
-  short_desc => 'Specifies the table names for the audit purposes',
+  short_desc => 'Tables whose changes the dedicated audit log records.',
+  long_desc => 'A comma-separated list of table names, optionally schema-qualified; unquoted names are folded to lower case, double-quoted ones kept as written. A name without a schema matches the table in every schema, and a listed partitioned table also audits its partitions. Foreign and temporary tables are never audited, and wildcards are rejected. Empty (the default) audits nothing; dbblue_audit_operations chooses which changes are recorded.',
   flags => 'GUC_LIST_INPUT',
   variable => 'dbblue_audit_tables',
   boot_val => '""',

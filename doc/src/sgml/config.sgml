@@ -8988,6 +8988,242 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-dbblue-audit-enabled" xreflabel="dbblue_audit_enabled">
+      <term><varname>dbblue_audit_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s dedicated audit log.
+        Each change to a table listed in <xref linkend="guc-dbblue-audit-tables"/>, of the
+        kinds chosen in <xref linkend="guc-dbblue-audit-operations"/>, is written to the
+        table <literal>dbblue.dbblue_audit_log</literal> of the same database, in the same transaction, with the old
+        and new row as <type>jsonb</type>; on Odoo tables the Odoo user
+        behind the change is recorded too.  The log is created on the first
+        audited change, owned by the bootstrap superuser, and its rows are
+        written with that identity, so no role can add, change or delete
+        them.  Any role that can connect can read it, so that Odoo's own
+        backup can include it; mask sensitive values with
+        <xref linkend="guc-dbblue-audit-exclude-columns"/>, or revoke <literal>SELECT</literal>
+        on it from <literal>PUBLIC</literal>.
+       </para>
+       <para>
+        The default is <literal>on</literal>, but nothing is recorded until
+        <xref linkend="guc-dbblue-audit-tables"/> lists a table.  Turned off for a session,
+        for example with
+        <literal>PGOPTIONS='-c dbblue_audit_enabled=off'</literal> for a
+        restore, or for a database with <command>ALTER DATABASE</command>,
+        nothing is recorded there, and the audit pruner leaves that database
+        alone.  Changes made while <xref linkend="guc-session-replication-role"/> is
+        <literal>replica</literal>, such as those of logical replication or a
+        bulk reload, are not recorded either.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-tables" xreflabel="dbblue_audit_tables">
+      <term><varname>dbblue_audit_tables</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_tables</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The tables whose changes the audit log records, as a comma-separated
+        list of table names, optionally schema-qualified.  As in SQL, unquoted
+        names are folded to lower case and double-quoted ones are kept as
+        written.  A name without a schema matches the table in every schema.
+        A partitioned table's partitions are audited too, and their rows are
+        recorded under the listed table's name.  Foreign and temporary tables
+        are never audited, even when listed, and wildcards are rejected.  The
+        default, empty, audits nothing.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-operations" xreflabel="dbblue_audit_operations">
+      <term><varname>dbblue_audit_operations</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_operations</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Which changes the audit log records: a comma-separated list of
+        <literal>insert</literal>, <literal>update</literal> and
+        <literal>delete</literal>, or <literal>all</literal> or
+        <literal>none</literal>.  <literal>delete</literal> also records each
+        <command>TRUNCATE</command> of an audited table, as one row with the
+        number of rows it removed.  The default is
+        <literal>update,delete</literal>.
+       </para>
+       <para>
+        With <literal>insert</literal> included, restoring a backup into an
+        audited database records every restored row as an insert.  Do not
+        include it in databases restored as a role other than the bootstrap
+        superuser, as Odoo's database manager does, while
+        <xref linkend="guc-dbblue-audit-require-write"/> is on: the restored log then belongs
+        to that role and cannot be written, so the restored rows are refused
+        and those tables come back empty, while the restore reports success.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-database" xreflabel="dbblue_audit_database">
+      <term><varname>dbblue_audit_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Limits the audit log to these databases: a comma-separated list of
+        database names, matched exactly, case included.  The default, empty,
+        audits every database.  It only narrows: a database left out is not
+        audited even if <xref linkend="guc-dbblue-audit-enabled"/> is turned on for it with
+        <command>ALTER DATABASE</command>, and a database listed is audited
+        only while <xref linkend="guc-dbblue-audit-enabled"/> is on and
+        <xref linkend="guc-dbblue-audit-tables"/> lists a table.  The audit pruner visits
+        only these databases too.  Listing the production databases here
+        keeps a copy restored or duplicated under another name out of the log
+        until it is added.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-exclude-columns" xreflabel="dbblue_audit_exclude_columns">
+      <term><varname>dbblue_audit_exclude_columns</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_exclude_columns</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Columns whose values are masked in the audit log: a comma-separated
+        list of <literal><replaceable>table</replaceable>.<replaceable>column</replaceable></literal>,
+        <literal><replaceable>schema</replaceable>.<replaceable>table</replaceable>.<replaceable>column</replaceable></literal>
+        or <literal>*.<replaceable>column</replaceable></literal> entries,
+        where <literal>*</literal> matches every table.  A masked column still
+        appears in <structfield>old_data</structfield> and
+        <structfield>new_data</structfield>, with the value
+        <literal>***</literal>, the same before and after a change.  An entry
+        with only a column name, such as <literal>password</literal>, matches
+        nothing: write <literal>*.password</literal>.
+       </para>
+       <para>
+        Use it for passwords and personal identifiers, and for very large
+        values, such as attachments stored in the database: a row larger than
+        about 256&nbsp;MB as <type>jsonb</type> cannot be audited.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-changed-columns-only" xreflabel="dbblue_audit_changed_columns_only">
+      <term><varname>dbblue_audit_changed_columns_only</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_changed_columns_only</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When on, an <command>UPDATE</command> records in
+        <structfield>old_data</structfield> and
+        <structfield>new_data</structfield> only the columns whose value
+        changed, plus the primary key, instead of the whole row.  This keeps
+        the log much smaller on wide tables, but an audit row alone then no
+        longer shows the whole record.  <command>INSERT</command> and
+        <command>DELETE</command> still record the whole row, and so does an
+        update of a table without a primary key.  The default is
+        <literal>off</literal>.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-require-write" xreflabel="dbblue_audit_require_write">
+      <term><varname>dbblue_audit_require_write</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_require_write</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        What happens to a change that cannot be audited, because the audit
+        log is unusable (for example owned by a role other than the bootstrap
+        superuser after a restore) or the row is too large for
+        <type>jsonb</type>.  On, the default, refuses the change, so no
+        audited table changes without a record.  Off lets the change proceed
+        unaudited, with a <literal>WARNING</literal>.  Any other failure to
+        write the audit row, such as a full disk, refuses the change either
+        way.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-retention" xreflabel="dbblue_audit_retention">
+      <term><varname>dbblue_audit_retention</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_retention</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How long audit rows are kept, as an interval such as
+        <literal>90 days</literal>, <literal>6 months</literal> or
+        <literal>7 years</literal>; months and years are calendar months and
+        years.  Older rows are deleted by the audit pruner, a background
+        worker that wakes every <xref linkend="guc-dbblue-audit-prune-naptime"/>, so a row
+        can outlive its retention by up to that long.  The default,
+        <literal>0</literal>, keeps every row.
+       </para>
+       <para>
+        The pruner runs only while this is set server-wide, in
+        <filename>postgresql.conf</filename> or with
+        <command>ALTER SYSTEM</command>.  It visits the databases in
+        <xref linkend="guc-dbblue-audit-database"/>, or every database that is not a template
+        and accepts connections when that is empty, and
+        <command>ALTER DATABASE ... SET</command> then gives one database its
+        own retention.  A database where it is set only with
+        <command>ALTER DATABASE</command> is pruned only while audited changes
+        are made in it.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-prune-naptime" xreflabel="dbblue_audit_prune_naptime">
+      <term><varname>dbblue_audit_prune_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_prune_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often the audit pruner wakes up to delete rows older than
+        <xref linkend="guc-dbblue-audit-retention"/>.  If this value is specified without
+        units, it is taken as seconds.  The default is one minute, and the
+        range one second to one day.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
      <sect2 id="runtime-config-logging-csvlog">

@@ -378,14 +378,14 @@ audit_forget_plan(void)
  * The audit trail is written with the bootstrap superuser's identity, not
  * the identity of whoever ran the statement.
  *
- * That is what lets dbblue.dbblue_audit_log carry no privileges for PUBLIC
- * at all.  If the insert ran as the invoking user, the table would need
- * INSERT granted to PUBLIC -- and a role with INSERT can forge entries
- * naming someone else, while the SELECT it would also need lets it read
- * old_data/new_data for tables it has no rights to.  Elevating here closes
- * both: the only way to add a row is to actually modify an audited table,
- * and the identity columns are filled in from the real user before the
- * switch.
+ * That is what lets dbblue.dbblue_audit_log grant PUBLIC no INSERT, UPDATE,
+ * DELETE or TRUNCATE.  If the insert ran as the invoking user, the table
+ * would need INSERT granted to PUBLIC -- and a role with INSERT can forge
+ * entries naming someone else.  Elevating here closes that: the only way to
+ * add a row is to actually modify an audited table, and the identity columns
+ * are filled in from the real user before the switch.  PUBLIC can still read
+ * the log, deliberately, so that a non-superuser pg_dump such as Odoo's own
+ * backup can include it (see the grants in audit_log_create_objects()).
  *
  * Callers must pair these and restore in a PG_FINALLY, since an error
  * inside SPI would otherwise leave the elevated identity in place.
