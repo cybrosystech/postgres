@@ -644,7 +644,7 @@ WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
   <div class="cols">
     <div>
       <h4>What it does</h4>
-      <p>With safe mode on, DBblue refuses UPDATE, DELETE and MERGE statements that would change every row of a table, whether they have no WHERE clause or one that is always true, such as <code>WHERE 1=1</code>. Optionally it also refuses TRUNCATE of a table that holds data.</p>
+      <p>With safe mode on, DBblue refuses UPDATE, DELETE and MERGE statements that would change every row of a table: no WHERE clause, one that is always true, such as <code>WHERE 1=1</code>, or one that never mentions the table, like an UPDATE … FROM that forgot its join. Optionally it also refuses TRUNCATE of a table that holds data.</p>
     </div>
     <div>
       <h4>Highlights</h4>
@@ -652,6 +652,7 @@ WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
         <li>Checked before anything runs, including inside EXPLAIN ANALYZE, CTEs and rules</li>
         <li>Applies to everyone it is set for, superusers included</li>
         <li>Turn it on per role, for the people and tools that run ad-hoc SQL</li>
+        <li>Temporary tables are left alone, so scripts can clean up their scratch tables freely</li>
         <li>Functions and rules can still be created and restored; they are checked when they run</li>
       </ul>
     </div>
@@ -662,7 +663,11 @@ WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
 ALTER ROLE analyst SET dbblue_safe_mode_truncate = on;   <span class="c">-- optional</span>
 
 DELETE FROM res_partner;
-<span class="o">ERROR:  DELETE requires a WHERE clause because dbblue_safe_mode is enabled</span></pre>
+<span class="o">ERROR:  DELETE requires a WHERE clause because dbblue_safe_mode is enabled</span>
+
+UPDATE res_partner p SET phone = i.phone
+  FROM partner_import i WHERE i.partner_id = 42;   <span class="c">-- forgot: AND p.id = i.partner_id</span>
+<span class="o">ERROR:  UPDATE would change every row of "res_partner" because dbblue_safe_mode is enabled</span></pre>
   </div>
   <p class="note"><b>Good to know:</b> it guards against mistakes; it is not a security control, and a condition that matches every row without being obviously true still passes. Don't enable it for the Odoo application's own role: Odoo deliberately runs some whole-table updates, for example when it neutralizes a copied database.</p>
 </section>
