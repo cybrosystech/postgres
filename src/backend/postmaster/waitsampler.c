@@ -215,7 +215,7 @@ WaitSamplerMain(Datum main_arg)
 				next_profile,
 				next_retention,
 				retry_after = 0;	/* after an error, don't retry SPI before this */
-	bool		connected = false;	/* attached to the sampling database yet? */
+	volatile bool connected = false;	/* attached to the sampling database yet? */
 	sigjmp_buf	local_sigjmp_buf;
 
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
