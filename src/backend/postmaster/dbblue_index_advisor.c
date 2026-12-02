@@ -8,9 +8,12 @@
  * where dbblue_auto_index_suggestion_enabled is on (see below for how that is
  * set per database):
  *
- *	 1. Fetch the top-N queries by total execution time from
+ *	 1. Fetch the most expensive queries by total execution time from
  *		pg_stat_statements, restricted to the current database and to
- *		queries executed at least min_calls times.
+ *		queries executed at least min_calls times, and work down that list
+ *		until top_n_queries of them have had index candidates priced:
+ *		Odoo's batched saves, INSERTs and catalog queries yield none, and
+ *		do not use up the budget (see advisor_run_pass()).
  *	 2. For each query, run the raw parser and parse analysis
  *		(parse_analyze_varparams, so the $n placeholders left behind by
  *		pg_stat_statements' normalisation are accepted) and collect the
@@ -136,6 +139,15 @@ char	   *dbblue_auto_index_suggestion_database = NULL;
 
 /* Upper bound on candidates generated for one query. */
 #define ADVISOR_MAX_CANDIDATES		16
+
+/*
+ * A pass prices index candidates for up to top_n_queries statements, and
+ * reads at most this many times as many from pg_stat_statements to find
+ * them: statements that yield no candidate are passed over without counting
+ * (see advisor_run_pass()), and this bounds a pass whose workload is mostly
+ * such statements.
+ */
+#define ADVISOR_FETCH_FACTOR		4
 
 /* Name of the table suggestions are written to (in schema public). */
 #define ADVISOR_RESULT_TABLE		"dbblue_index_suggestions"
@@ -268,7 +280,7 @@ static void advisor_ensure_environment(void);
 static bool advisor_exec_in_subxact(const char *sql, const char *what);
 static void advisor_run_pass(void);
 static List *advisor_load_workload(void);
-static char *advisor_process_entry(WorkloadEntry *entry);
+static char *advisor_process_entry(WorkloadEntry *entry, bool *priced);
 static RawStmt *advisor_simplify_grouped(RawStmt *raw);
 static List *advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
 									   char **analysed_text);
@@ -2129,9 +2141,11 @@ advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
  * Returns NULL, or, when the statement could not be analysed at all, why,
  * allocated in advisor_cxt for advisor_run_pass() to report.  A statement of
  * a kind that is not analysed, or one cheap enough to skip, is no failure.
+ * *priced is set to whether index candidates were priced for it, which is
+ * what counts toward top_n_queries.
  */
 static char *
-advisor_process_entry(WorkloadEntry *entry)
+advisor_process_entry(WorkloadEntry *entry, bool *priced)
 {
 	List	   *volatile candidates = NIL;
 	volatile double baseline;
@@ -2141,6 +2155,8 @@ advisor_process_entry(WorkloadEntry *entry)
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
 	ListCell   *lc;
+
+	*priced = false;
 
 	if (strlen(entry->query_text) > ADVISOR_MAX_QUERY_LEN)
 	{
@@ -2355,6 +2371,8 @@ advisor_process_entry(WorkloadEntry *entry)
 
 		if (baseline > 0.0)
 		{
+			*priced = true;
+
 			ereport(DEBUG1,
 					(errmsg("dbblue index advisor: queryid %lld: %d candidate(s), baseline cost %.2f",
 							(long long) entry->queryid,
@@ -2381,9 +2399,11 @@ advisor_process_entry(WorkloadEntry *entry)
 
 /*
  * advisor_load_workload
- *		Read the top-N most expensive statements of the connected
- *		database from pg_stat_statements.  The returned list and its
- *		entries live in advisor_cxt.
+ *		Read the most expensive statements of the connected database from
+ *		pg_stat_statements, most total time first: ADVISOR_FETCH_FACTOR
+ *		times top_n_queries of them, for advisor_run_pass() to work down
+ *		until top_n_queries have had candidates priced.  The returned list
+ *		and its entries live in advisor_cxt.
  */
 static List *
 advisor_load_workload(void)
@@ -2409,7 +2429,8 @@ advisor_load_workload(void)
 				   advisor_pgss_schema,
 				   MyDatabaseId,
 				   dbblue_auto_index_suggestion_min_calls,
-				   dbblue_auto_index_suggestion_top_n_queries);
+				   dbblue_auto_index_suggestion_top_n_queries *
+				   ADVISOR_FETCH_FACTOR);
 
 	ret = SPI_execute(sql, true, 0);
 	if (ret != SPI_OK_SELECT)
@@ -2535,6 +2556,8 @@ advisor_run_pass(void)
 	ListCell   *lc;
 	TimestampTz pass_start = GetCurrentTimestamp();
 	int			nfailed = 0;
+	int			nexamined = 0;
+	int			npriced = 0;
 	int64		first_failed_queryid = 0;
 	char	   *first_failed_reason = NULL;
 
@@ -2543,25 +2566,46 @@ advisor_run_pass(void)
 	entries = advisor_load_workload();
 
 	ereport(LOG,
-			(errmsg("dbblue index advisor: analysing %d statement(s) from pg_stat_statements in database \"%s\"",
-					list_length(entries), advisor_dbname)));
+			(errmsg("dbblue index advisor: analysing pg_stat_statements in database \"%s\": %d statement(s) read, index candidates to be priced for up to %d",
+					advisor_dbname, list_length(entries),
+					dbblue_auto_index_suggestion_top_n_queries)));
 
+	/*
+	 * Work down the list, most total time first, until top_n_queries
+	 * statements have had candidates priced.  Only those count: in an Odoo
+	 * database many of the most expensive statements yield none -- the
+	 * ORM's batched saves (UPDATE ... FROM (VALUES ...)), INSERTs, catalog
+	 * queries -- and counting them used up most of the budget before the
+	 * slow reads an index could help were reached.  Those cost little here,
+	 * as only a statement with candidates is planned with HypoPG.
+	 */
 	foreach(lc, entries)
 	{
 		WorkloadEntry *entry = (WorkloadEntry *) lfirst(lc);
 		char	   *reason;
+		bool		priced;
 
-		if (ShutdownRequestPending)
+		if (ShutdownRequestPending ||
+			npriced >= dbblue_auto_index_suggestion_top_n_queries)
 			break;
 		CHECK_FOR_INTERRUPTS();
 
-		reason = advisor_process_entry(entry);
+		reason = advisor_process_entry(entry, &priced);
+		nexamined++;
+		if (priced)
+			npriced++;
 		if (reason != NULL && nfailed++ == 0)
 		{
 			first_failed_queryid = entry->queryid;
 			first_failed_reason = reason;
 		}
 	}
+
+	if (nexamined > npriced)
+		ereport(LOG,
+				(errmsg("dbblue index advisor: priced index candidates for %d of %d statement(s) examined in database \"%s\"",
+						npriced, nexamined, advisor_dbname),
+				 errdetail("The others yielded no candidate to price: statements that only insert rows, Odoo's batched saves, catalog queries, statements existing indexes already serve, and those below dbblue_auto_index_suggestion_min_baseline_cost; they do not count toward dbblue_auto_index_suggestion_top_n_queries.")));
 
 	/*
 	 * Say so once a pass when statements could not be analysed, as no index
@@ -2571,7 +2615,7 @@ advisor_run_pass(void)
 	if (nfailed > 0)
 		ereport(LOG,
 				(errmsg("dbblue index advisor: %d of %d statement(s) in database \"%s\" could not be analysed",
-						nfailed, list_length(entries), advisor_dbname),
+						nfailed, nexamined, advisor_dbname),
 				 errdetail("The first, queryid %lld: %s",
 						   (long long) first_failed_queryid, first_failed_reason),
 				 errhint("No index is suggested for them. Set log_min_messages to debug1 to see each one.")));

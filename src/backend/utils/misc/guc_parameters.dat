@@ -791,8 +791,8 @@
 },
 
 { name => 'dbblue_auto_index_suggestion_top_n_queries', type => 'int', context => 'PGC_SIGHUP', group => 'STATS_MONITORING',
-  short_desc => 'How many top queries from pg_stat_statements to analyse per run.',
-  long_desc => 'Queries are ranked by total execution time across all calls; only this many of the top entries are processed each tick.',
+  short_desc => 'How many statements from pg_stat_statements to price index candidates for per run.',
+  long_desc => 'Statements are taken by total execution time across all calls, most first, until this many have had index candidates priced. Statements that yield none, such as INSERTs, Odoo\'s batched saves, catalog queries and statements existing indexes already serve, do not count. At most four times this many statements are read per run.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'dbblue_auto_index_suggestion_top_n_queries',
   boot_val => '50',
