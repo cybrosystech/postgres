@@ -31,7 +31,9 @@
  *    InitPostgres has applied that database's own ALTER DATABASE settings
  *    by then, its dbblue_create_brin is already the effective value for
  *    that database -- so the worker itself decides whether to scan, and a
- *    disabled database costs one immediate exit.
+ *    disabled database costs one catalog query (for an INVALID index left
+ *    by an interrupted build, see brin_drop_leftover_invalid_indexes()) and
+ *    an exit.
  *
  *    Letting the worker decide is what keeps the semantics honest.  The
  *    launcher cannot read the per-database settings itself: a process with
@@ -695,6 +697,117 @@ brin_database_busy(const char *dbname)
 }
 
 /*
+ * brin_drop_leftover_invalid_indexes
+ *		Drop every INVALID index this worker left in this database, on any
+ *		table, whether or not the feature is on here.
+ *
+ * The per-table drop in run_brin_scan() only reaches tables on this cycle's
+ * candidate list, and only runs where the feature is on.  Neither holds for
+ * a build interrupted by an Odoo Duplicate: Odoo terminates every session in
+ * the source database first, this worker's build included, and CREATE
+ * DATABASE ... TEMPLATE then copies the INVALID index into the new database
+ * -- but not the source's ALTER DATABASE settings, so the feature is off in
+ * the copy.  There the index would cost every write on the table, make REPACK
+ * refuse the table ("An invalid index cannot be processed correctly"), and
+ * never be reported.  A table whose create_date correlation has since fallen
+ * below the threshold keeps such an index the same way, feature on or not.
+ *
+ * Only an index this worker would have built is touched: BRIN, INVALID, on
+ * the single column create_date, under the exact name the worker gives that
+ * table, on a table the database owner may change.  The drop itself is
+ * brin_drop_own_invalid_index(), which checks again.  Nothing is built here,
+ * so where the feature is off it stays off, and the cost there is this one
+ * catalog query per cycle.  Like any index work, the drops wait while the
+ * database is busy.
+ */
+static void
+brin_drop_leftover_invalid_indexes(const char *dbname)
+{
+	uint64		nleft = 0;
+	char	  **schemas = NULL;
+	char	  **tables = NULL;
+	char	  **indexes = NULL;
+
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+	{
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		MemoryContextSwitchTo(brin_worker_cxt);
+		return;
+	}
+
+	if (SPI_execute("SELECT n.nspname, t.relname, ic.relname "
+					"FROM pg_catalog.pg_index i "
+					"JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid "
+					"JOIN pg_catalog.pg_am am ON am.oid = ic.relam "
+					"JOIN pg_catalog.pg_class t ON t.oid = i.indrelid "
+					"JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+					"JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid "
+					"                              AND a.attnum = i.indkey[0] "
+					"WHERE NOT i.indisvalid "
+					"  AND am.amname = 'brin' "
+					"  AND i.indnatts = 1 "
+					"  AND a.attname = 'create_date' "
+					"  AND pg_catalog.pg_has_role(t.relowner, 'USAGE')",
+					true, 0) == SPI_OK_SELECT && SPI_processed > 0)
+	{
+		MemoryContext oldctx = MemoryContextSwitchTo(brin_worker_cxt);
+		uint64		nrows = SPI_processed;
+
+		schemas = palloc(nrows * sizeof(char *));
+		tables = palloc(nrows * sizeof(char *));
+		indexes = palloc(nrows * sizeof(char *));
+
+		for (uint64 r = 0; r < nrows; r++)
+		{
+			HeapTuple	tup = SPI_tuptable->vals[r];
+			TupleDesc	desc = SPI_tuptable->tupdesc;
+			char	   *schema_val = SPI_getvalue(tup, desc, 1);
+			char	   *table_val = SPI_getvalue(tup, desc, 2);
+			char	   *index_val = SPI_getvalue(tup, desc, 3);
+			char	   *ours;
+
+			if (schema_val == NULL || table_val == NULL || index_val == NULL)
+				continue;
+
+			/* The name run_brin_scan() gives this table, truncated alike. */
+			ours = psprintf("%s_create_date_brin_idx", table_val);
+			truncate_identifier(ours, strlen(ours), false);
+			if (strcmp(ours, index_val) != 0)
+				continue;		/* someone else's index: never dropped */
+
+			schemas[nleft] = pstrdup(schema_val);
+			tables[nleft] = pstrdup(table_val);
+			indexes[nleft] = pstrdup(index_val);
+			nleft++;
+		}
+		MemoryContextSwitchTo(oldctx);
+	}
+
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(brin_worker_cxt);
+
+	for (uint64 r = 0; r < nleft; r++)
+	{
+		if (ShutdownRequestPending)
+			break;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (brin_database_busy(dbname))
+			break;
+
+		(void) brin_drop_own_invalid_index(schemas[r], tables[r], indexes[r],
+										   dbname);
+	}
+}
+
+/*
  * Run one scan cycle: find eligible create_date columns and create BRIN
  * indexes.  Each index creation runs in its own transaction to avoid
  * holding locks across the whole cycle.
@@ -710,6 +823,12 @@ run_brin_scan(const char *dbname)
 	uint64		nrows;
 	uint64		ncandidates = 0;
 	MemoryContext oldctx;
+
+	/*
+	 * First clear what an interrupted build left on a table that is no
+	 * longer a candidate, which the per-table drop below would never reach.
+	 */
+	brin_drop_leftover_invalid_indexes(dbname);
 
 	/* ---- Phase 1: read pg_stats ---- */
 	StartTransactionCommand();
@@ -1077,8 +1196,9 @@ DBBlueBrinWorkerMain(Datum main_arg)
 	 * SIGTERM ends the worker at once, as it does a backend, even in the
 	 * middle of a concurrent build: a fast shutdown must not wait for a build
 	 * over a large table, nor DROP DATABASE give up while one runs.  The
-	 * INVALID index such a build leaves is dropped the next time the table is
-	 * visited; see brin_drop_own_invalid_index().
+	 * INVALID index such a build leaves is dropped by the next worker in that
+	 * database, or in a copy of it, whether the feature is on there or not;
+	 * see brin_drop_leftover_invalid_indexes().
 	 */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, die);
@@ -1152,23 +1272,32 @@ DBBlueBrinWorkerMain(Datum main_arg)
 	PG_exception_stack = &local_sigjmp_buf;
 
 	/*
+	 * A standby can neither create nor drop indexes; it will scan if it is
+	 * promoted.  Checked first, as both paths below may drop an index.
+	 */
+	if (RecoveryInProgress())
+		proc_exit(0);
+
+	/*
 	 * This is where the feature is actually switched on or off.  InitPostgres
 	 * has applied this database's ALTER DATABASE settings over the
 	 * cluster-wide value, so dbblue_create_brin now holds the effective value
-	 * for this database and nothing further needs resolving: a database that
-	 * has been turned off costs this one immediate exit.
+	 * for this database and nothing further needs resolving.  A database that
+	 * has been turned off still gets one thing: an INVALID index this worker
+	 * left is dropped, as an Odoo Duplicate made during a build copies it into
+	 * a database where the feature is off (see
+	 * brin_drop_leftover_invalid_indexes()).  Nothing is built there, and
+	 * when there is nothing to drop it costs one catalog query.
 	 */
 	if (!dbblue_create_brin)
 	{
+		if (!ShutdownRequestPending)
+			brin_drop_leftover_invalid_indexes(dbname);
 		ereport(DEBUG1,
-				(errmsg("dbblue BRIN: dbblue_create_brin is off in database \"%s\", nothing to do",
+				(errmsg("dbblue BRIN: dbblue_create_brin is off in database \"%s\", nothing to build",
 						dbname)));
 		proc_exit(0);
 	}
-
-	/* A standby cannot create indexes; it will scan if it is promoted. */
-	if (RecoveryInProgress())
-		proc_exit(0);
 
 	if (!ShutdownRequestPending)
 		run_brin_scan(dbname);
