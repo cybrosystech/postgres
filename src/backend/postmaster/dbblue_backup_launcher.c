@@ -3907,6 +3907,10 @@ enforce_retention(const char *dbname, const char *status)
  *	- dumps of a database that was dropped, or removed from
  *	  dbblue_backup_databases (retention leaves those alone: they may be
  *	  the only copy left);
+ *	- dumps of an earlier database of a name still backed up, one dropped
+ *	  and created again, as Odoo's Drop and Restore does: the new database
+ *	  is another one (see database_oid), and the old dumps may hold work
+ *	  done after the dump that was restored;
  *	- dumps in an earlier dbblue_backup_directory (retention only removes
  *	  files in the current one).
  *
@@ -3927,13 +3931,14 @@ report_unmanaged_backups(void)
 {
 	/*
 	 * Every successful backup, and whether its database is still backed up
-	 * (exists and is configured).  Which of them are leftovers is decided in
-	 * C below, with the same checks retention uses, so that the two always
-	 * agree.
+	 * (exists and is configured), or a database of its name is but it is not
+	 * that one.  Which of them are leftovers is decided in C below, with the
+	 * same checks retention uses, so that the two always agree.
 	 */
 	static const char *sql =
 		"SELECT h.database_name, h.file_path,"
-		"       (d.oid IS NOT NULL AND h.database_oid = d.oid AND h.database_name = ANY ($1)) AS managed"
+		"       (d.oid IS NOT NULL AND h.database_oid = d.oid AND h.database_name = ANY ($1)) AS managed,"
+		"       (d.oid IS NOT NULL AND h.database_oid IS DISTINCT FROM d.oid AND h.database_name = ANY ($1)) AS replaced"
 		" FROM dbblue.dbblue_backup_history h"
 		"      LEFT JOIN pg_catalog.pg_database d ON d.datname = h.database_name"
 		" WHERE h.status = 'success' AND h.file_path IS NOT NULL"
@@ -3978,6 +3983,7 @@ report_unmanaged_backups(void)
 			char	   *dbname = SPI_getvalue(tuple, tupdesc, 1);
 			char	   *path = SPI_getvalue(tuple, tupdesc, 2);
 			bool		managed = DatumGetBool(SPI_getbinval(tuple, tupdesc, 3, &isnull));
+			bool		replaced = DatumGetBool(SPI_getbinval(tuple, tupdesc, 4, &isnull));
 			char		safe_path[MAXPGPATH];
 			struct stat st;
 			bool		in_current_dir;
@@ -4004,10 +4010,15 @@ report_unmanaged_backups(void)
 			if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
 				continue;
 
-			appendStringInfo(&files, "%s%s (%lld bytes): %s",
-							 count > 0 ? "\n" : "", path, (long long) st.st_size,
-							 in_current_dir ? "database no longer backed up"
-							 : "in an earlier dbblue_backup_directory");
+			appendStringInfo(&files, "%s%s (%lld bytes): ",
+							 count > 0 ? "\n" : "", path, (long long) st.st_size);
+			if (!in_current_dir)
+				appendStringInfoString(&files, "in an earlier dbblue_backup_directory");
+			else if (replaced)
+				appendStringInfo(&files, "from an earlier database named \"%s\"",
+								 dbname);
+			else
+				appendStringInfoString(&files, "database no longer backed up");
 			count++;
 			bytes += st.st_size;
 		}
