@@ -808,6 +808,98 @@ brin_drop_leftover_invalid_indexes(const char *dbname)
 }
 
 /*
+ * brin_report_unowned_tables
+ *		Log, once per run, the tables this worker leaves alone because the
+ *		database owner it runs as may not index them.
+ *
+ * The worker runs as the database owner (see DBBlueBrinWorkerMain()) and so
+ * only considers tables that role may index: its own, or those of a role it
+ * belongs to.  Where a DBA role owns the database and Odoo's role owns the
+ * tables -- a database a DBA created and Odoo filled, ownership changed
+ * afterwards, or a restore run as another role -- that leaves nothing, and
+ * without this message the feature would look broken: no index, and not one
+ * log line saying why.  A database owned by a superuser never logs it.
+ *
+ * Counted from pg_class and pg_attribute, which every role may read, rather
+ * than pg_stats as the candidates are: pg_stats hides the statistics of
+ * tables the current role may not read, and these are exactly such tables.
+ * Their correlation is therefore unknown, so every table with a create_date
+ * column, at least dbblue_brin_min_pages pages and no valid BRIN index on
+ * that column yet counts, and the message says just that.
+ *
+ * Must be called with SPI connected; it replaces SPI_tuptable.
+ */
+static void
+brin_report_unowned_tables(const char *dbname)
+{
+	Oid			argtypes[1] = {INT4OID};
+	Datum		args[1] = {Int32GetDatum(dbblue_brin_min_pages)};
+	uint64		nowners;
+	uint64		total = 0;
+	char	   *first_owner = NULL;
+	char	   *dbowner;
+	StringInfoData owners;
+
+	if (SPI_execute_with_args(
+							  "SELECT pg_catalog.pg_get_userbyid(c.relowner), count(*) "
+							  "FROM pg_catalog.pg_class c "
+							  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+							  "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+							  "WHERE a.attname = 'create_date' AND NOT a.attisdropped "
+							  "  AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+							  "  AND c.relkind IN ('r', 'm') "
+							  "  AND c.relpersistence <> 't' "
+							  "  AND c.relpages >= $1 "
+							  "  AND NOT pg_catalog.pg_has_role(c.relowner, 'USAGE') "
+							  "  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i "
+							  "                  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid "
+							  "                  JOIN pg_catalog.pg_am am ON am.oid = ic.relam "
+							  "                  WHERE i.indrelid = c.oid AND i.indisvalid "
+							  "                    AND am.amname = 'brin' "
+							  "                    AND a.attnum = ANY (i.indkey)) "
+							  "GROUP BY c.relowner "
+							  "ORDER BY count(*) DESC, 1",
+							  1, argtypes, args, NULL, true, 0) != SPI_OK_SELECT)
+		return;
+
+	nowners = SPI_processed;
+	if (nowners == 0)
+		return;
+
+	initStringInfo(&owners);
+	for (uint64 r = 0; r < nowners; r++)
+	{
+		char	   *owner = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 1);
+		char	   *count = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 2);
+
+		if (owner == NULL || count == NULL)
+			continue;
+		if (first_owner == NULL)
+			first_owner = owner;
+		total += strtou64(count, NULL, 10);
+		appendStringInfo(&owners, "%s\"%s\" (%s)", owners.len > 0 ? ", " : "",
+						 owner, count);
+	}
+	if (total == 0)
+		return;
+
+	dbowner = GetUserNameFromId(GetUserId(), false);
+
+	ereport(LOG,
+			(errmsg_plural("dbblue BRIN: skipped %llu table in database \"%s\" that the database owner \"%s\" cannot index",
+						   "dbblue BRIN: skipped %llu tables in database \"%s\" that the database owner \"%s\" cannot index",
+						   (unsigned long) total,
+						   (unsigned long long) total, dbname, dbowner),
+			 errdetail("The worker runs as the database owner, so it indexes only tables owned by that role or by a role it belongs to. Skipped, by owner: %s; each has a create_date column, at least %d pages and no BRIN index on it.",
+					   owners.data, dbblue_brin_min_pages),
+			 (nowners == 1) ?
+			 errhint("Make \"%s\" the owner of the database with ALTER DATABASE ... OWNER TO, or grant role \"%s\" to \"%s\".",
+					 first_owner, first_owner, dbowner) :
+			 errhint("Make the tables' owner the owner of the database with ALTER DATABASE ... OWNER TO, or grant that role to \"%s\".",
+					 dbowner)));
+}
+
+/*
  * Run one scan cycle: find eligible create_date columns and create BRIN
  * indexes.  Each index creation runs in its own transaction to avoid
  * holding locks across the whole cycle.
@@ -912,6 +1004,13 @@ run_brin_scan(const char *dbname)
 		ncandidates++;
 	}
 	MemoryContextSwitchTo(oldctx);
+
+	/*
+	 * Say why tables the database owner may not index are left alone; the
+	 * candidate query above never sees them.  The candidates are already
+	 * copied, so replacing SPI_tuptable is fine.
+	 */
+	brin_report_unowned_tables(dbname);
 
 	SPI_finish();
 	PopActiveSnapshot();
