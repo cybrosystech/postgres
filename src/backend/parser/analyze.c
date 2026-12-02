@@ -49,6 +49,7 @@
 #include "parser/parse_target.h"
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -464,11 +465,14 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * past the parse-time check -- rewriting keeps the user's WHERE clause but
  * re-points it at the view's own scan, leaving the delete target unfiltered.
  *
- * Queries containing sublinks are exempted.  pull_varnos() does not look
- * inside an unflattened SubLink, so a correlated "WHERE EXISTS (SELECT ...
- * WHERE s.id = t.id)" would look like it never mentions t and be refused
- * although it restricts perfectly well.  Rule rewriting produces a plain
- * join rather than a sublink, so the case this exists for is still caught.
+ * A restriction that itself contains a subquery is accepted without this
+ * test, as documented: what a subquery selects cannot be judged in advance.
+ * Only a subquery in the restriction counts, not one elsewhere in the
+ * statement -- testing query->hasSubLinks here instead let a subquery in the
+ * SET list or RETURNING switch the test off, so "UPDATE t SET v = (SELECT
+ * ...) FROM s WHERE s.id = 1", which forgets to join s to t and changes every
+ * row of t, got through while the same statement without the subquery was
+ * refused.
  */
 static bool
 qual_reaches_result_rel(Query *query, Node *qual)
@@ -477,7 +481,7 @@ qual_reaches_result_rel(Query *query, Node *qual)
 
 	if (qual == NULL)
 		return false;
-	if (query->hasSubLinks)
+	if (checkExprHasSubLink(qual))
 		return true;			/* cannot tell; assume it does */
 	if (query->resultRelation <= 0)
 		return true;

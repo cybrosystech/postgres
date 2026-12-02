@@ -273,6 +273,31 @@ SELECT dsu_sqlstate('UPDATE dsu_acct SET bal = 0') AS no_where,
 
 RESET dbblue_safe_mode_truncate;
 RESET dbblue_safe_mode;
+-- ---------- A subquery elsewhere does not hide an unrestricted target ----------
+-- Only a subquery in the WHERE clause itself is accepted without checking that
+-- the clause refers to the table being changed; one in the SET list or in
+-- RETURNING is not, so a forgotten join is still caught.
+CREATE TABLE dsu_src (id int, x int);
+INSERT INTO dsu_src VALUES (1, 1);
+SET dbblue_safe_mode = on;
+UPDATE dsu_acct SET bal = (SELECT 7) FROM dsu_src WHERE dsu_src.id = 1;
+ERROR:  UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+DELETE FROM dsu_acct WHERE now() > '2000-01-01' RETURNING (SELECT 1);
+ERROR:  DELETE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+-- a subquery in the WHERE clause is still accepted, and so is a proper join
+UPDATE dsu_acct SET bal = bal
+  WHERE EXISTS (SELECT 1 FROM dsu_src WHERE dsu_src.id = dsu_acct.id);
+UPDATE dsu_acct SET bal = (SELECT 7) FROM dsu_src WHERE dsu_acct.id = dsu_src.id;
+RESET dbblue_safe_mode;
+SELECT id, bal FROM dsu_acct ORDER BY id;
+ id | bal 
+----+-----
+  1 |   7
+  2 | 999
+  3 | 300
+(3 rows)
+
+DROP TABLE dsu_src;
 -- cleanup
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();
