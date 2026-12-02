@@ -331,34 +331,39 @@ dbblue_check_advisor_enabled(bool *newval, void **extra, GucSource source)
 
 /*
  * dbblue_check_advisor_database
- *		GUC check hook for dbblue_auto_index_suggestion_database.
+ *		GUC check hook for the obsolete dbblue_auto_index_suggestion_database.
  *
- * Now that this is reloadable, pointing it at a database that does not
- * exist puts the worker into a connect-FATAL/restart loop rather than
- * simply doing nothing, so warn as soon as the name is set -- whether or
- * not the advisor happens to be enabled at that moment.  Warning only
- * while the feature is on would miss the ordinary way this is configured,
- * which is to set the database first and switch the feature on afterwards:
- * neither step would say anything.
+ * The setting no longer selects anything: the index advisor is now enabled
+ * per database with dbblue_auto_index_suggestion_enabled.  It is retained
+ * only so that a postgresql.conf written for the single-database advisor
+ * still parses -- an unrecognized parameter there is a startup FATAL -- and
+ * a leftover value is ignored rather than honoured as a restriction.
  *
- * The name is deliberately not rejected, for the same reason
- * dbblue_check_advisor_enabled only warns.  A check hook cannot be
- * authoritative here: at server start it runs in the postmaster, which has
- * no catalog access, so a bad name in postgresql.conf is accepted
- * regardless and erroring out in a backend would only make the two paths
- * disagree.  Nor can the check stay true -- DROP DATABASE can invalidate an
- * already-accepted setting at any time -- which is why the worker treats a
- * missing database as a retryable condition at connect time rather than
- * trusting this.  Rejecting would also break the legitimate ordering of
- * configuring the setting before creating the database.
+ * Warn instead, so a stale value is visible, but not rejected: erroring out
+ * would turn an obsolete line in a config file into a failure to start.
+ *
+ * On a reload every process re-reads the configuration file and runs this
+ * hook, so warning in each would log one line per process.  As guc.c does
+ * for problems in the file, only the postmaster warns then; other processes
+ * log it at DEBUG3.  ALTER SYSTEM also validates with PGC_S_FILE, and sets
+ * AlterSystemValidating while it does, so its user is still warned.  This is
+ * the same rule as dbblue_check_brin_database(), and like it not based on
+ * IsTransactionState(): a backend in the middle of a transaction, as Odoo's
+ * connections are between the statements of a request, handles a reload
+ * inside one.
  */
 bool
 dbblue_check_advisor_database(char **newval, void **extra, GucSource source)
 {
+	int			elevel = WARNING;
+
 	if (*newval == NULL || **newval == '\0')
 		return true;
 
-	ereport(WARNING,
+	if (source == PGC_S_FILE && IsUnderPostmaster && !AlterSystemValidating)
+		elevel = DEBUG3;
+
+	ereport(elevel,
 			(errmsg("dbblue_auto_index_suggestion_database is obsolete and is ignored"),
 			 errdetail("The index advisor is now enabled per database."),
 			 errhint("Use ALTER DATABASE %s SET dbblue_auto_index_suggestion_enabled = on instead, and remove dbblue_auto_index_suggestion_database.",
