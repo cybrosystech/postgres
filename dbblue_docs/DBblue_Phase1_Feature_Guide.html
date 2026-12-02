@@ -522,7 +522,7 @@ SET dbblue_default_builtin_locale = off;   <span class="c">-- opt out for this s
   <div class="cols">
     <div>
       <h4>What it does</h4>
-      <p>A built-in worker takes a backup (pg_dump, custom format) of each database you list, once per interval (daily by default), and keeps the newest seven. Each backup, and each failure, is recorded in a table with its file, size and any error; a run that another session stops (for example Odoo dropping the database) or that is skipped (backup folder missing) is only logged.</p>
+      <p>A built-in worker takes a backup (pg_dump, custom format) of each database you list, once per interval (daily by default), and keeps the newest seven. Each backup, and each failure, is recorded in a table with its file, size and any error; a run that another session stops (for example Odoo dropping the database) or that is skipped (backup folder missing) is only logged. If five runs in a row are stopped, for example by an integration that keeps altering a table, the log warns that the database is not being backed up.</p>
     </div>
     <div>
       <h4>Highlights</h4>

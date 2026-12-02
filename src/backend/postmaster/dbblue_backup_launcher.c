@@ -128,6 +128,12 @@ int			dbblue_backup_min_free_space = 2048;	/* MB; 0 disables */
  */
 #define DBBLUE_BACKUP_TIMEOUT_WARN_AFTER	5
 
+/*
+ * After this many backups in a row of one database that other sessions
+ * stopped, warn that it is not being backed up; see BackupStopState.
+ */
+#define DBBLUE_BACKUP_STOPS_WARN_AFTER		5
+
 /* stop_reason of a dump stopped by dbblue_backup_timeout */
 static const char *const timed_out_reason = "stopped: exceeded dbblue_backup_timeout";
 
@@ -293,6 +299,31 @@ typedef struct BackupRetryState
 static HTAB *retry_state = NULL;	/* in TopMemoryContext */
 
 /*
+ * Backups of a database that other sessions stopped, in a row.
+ *
+ * Each such stop is rightly not a failure (see dump_terminated_by_other): an
+ * Odoo Duplicate, Drop or Rename ends every session in the database, the
+ * dump's included, and the next cycle backs it up.  So it is kept out of
+ * BackupRetryState, writes no row to dbblue_backup_history and only logs at
+ * LOG.  But when the stops never end -- an integration or a module altering
+ * one of the database's tables more often than its dump takes -- the
+ * database is not being backed up at all, while the history still shows the
+ * last good backup as the newest and nothing else says so.  So after
+ * DBBLUE_BACKUP_STOPS_WARN_AFTER stops in a row, warn, and again each time
+ * the count doubles.  Any attempt that runs to its end, successful or
+ * failed, ends the run.  Kept apart from retry_state, whose entries make a
+ * database wait out a retry delay: a stop must not.
+ */
+typedef struct BackupStopState
+{
+	char		dbname[NAMEDATALEN];	/* hash key */
+	int			stops;			/* attempts in a row stopped by others */
+	int			next_warn_at;	/* the count to warn at next */
+} BackupStopState;
+
+static HTAB *stop_state = NULL;	/* in TopMemoryContext */
+
+/*
  * Listed databases skipped because they do not exist, or do not accept
  * connections or are templates: what was last warned about each, and when.
  * Each is warned about once, then once a day while it lasts, rather than
@@ -353,6 +384,7 @@ static void warn_if_backup_database_listed(void);
 static int64 retry_delay_secs(int failures);
 static void note_backup_result(const char *dbname, bool ok,
 							   TimestampTz last_backup_at);
+static void note_backup_stopped(const char *dbname, TimestampTz last_backup_at);
 static bool backup_one_database(const char *dbname, int64 last_backup_size);
 static void apply_retention(const char *dbname);
 static void prune_resolved_failures(const char *dbname);
@@ -2140,10 +2172,13 @@ run_backup_cycle(void)
 
 			/*
 			 * Refused for the shutdown, or ended by another session: not a
-			 * failure of this database's backups.
+			 * failure of this database's backups.  The latter is counted,
+			 * though, as a run of them means it is not being backed up.
 			 */
 			if (!server_shutting_down && !dump_terminated_by_other)
 				note_backup_result(cand->dbname, ok, cand->last_backup_at);
+			else if (dump_terminated_by_other)
+				note_backup_stopped(cand->dbname, cand->last_backup_at);
 			dump_terminated_by_other = false;
 		}
 	}
@@ -2302,6 +2337,21 @@ note_backup_result(const char *dbname, bool ok, TimestampTz last_backup_at)
 	BackupRetryState *rs;
 	bool		found;
 
+	/* An attempt that ran to its end ends a run of stopped ones. */
+	if (stop_state != NULL)
+	{
+		BackupStopState *ss = hash_search(stop_state, dbname, HASH_FIND, NULL);
+
+		if (ss != NULL)
+		{
+			if (ok && ss->stops >= DBBLUE_BACKUP_STOPS_WARN_AFTER)
+				ereport(LOG,
+						(errmsg("dbblue backup launcher: backed up database \"%s\" again, after %d attempts stopped by other sessions",
+								dbname, ss->stops)));
+			(void) hash_search(stop_state, dbname, HASH_REMOVE, NULL);
+		}
+	}
+
 	if (ok)
 	{
 		if (retry_state == NULL)
@@ -2363,6 +2413,55 @@ note_backup_result(const char *dbname, bool ok, TimestampTz last_backup_at)
 						   rs->failures, dbname, rs->failures,
 						   (long long) retry_delay_secs(rs->failures)),
 			 errhint("Once the cause is fixed, a configuration reload (SELECT pg_reload_conf()) retries it at the next cycle.")));
+}
+
+/*
+ * note_backup_stopped
+ *		Count a backup of dbname that another session stopped, and warn once
+ *		such stops keep it from being backed up; see BackupStopState.
+ *		last_backup_at is the start of its last successful backup (0 if
+ *		none), for that warning.
+ */
+static void
+note_backup_stopped(const char *dbname, TimestampTz last_backup_at)
+{
+	BackupStopState *ss;
+	bool		found;
+
+	if (stop_state == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = NAMEDATALEN;
+		ctl.entrysize = sizeof(BackupStopState);
+		ctl.hcxt = TopMemoryContext;
+		stop_state = hash_create("dbblue backup stop state", 16, &ctl,
+								 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	}
+
+	ss = hash_search(stop_state, dbname, HASH_ENTER, &found);
+	if (!found)
+	{
+		ss->stops = 0;
+		ss->next_warn_at = DBBLUE_BACKUP_STOPS_WARN_AFTER;
+	}
+	if (ss->stops < INT_MAX)
+		ss->stops++;
+
+	if (ss->stops < ss->next_warn_at)
+		return;
+	ss->next_warn_at = (ss->next_warn_at <= INT_MAX / 2) ?
+		ss->next_warn_at * 2 : INT_MAX;
+
+	ereport(WARNING,
+			(errmsg("dbblue backup launcher: the last %d backup attempts of database \"%s\" were all stopped by other sessions; %s",
+					ss->stops, dbname,
+					last_backup_at != 0 ?
+					psprintf("its newest backup is from %s",
+							 timestamptz_to_str(last_backup_at)) :
+					"it has never been backed up"),
+			 errdetail("Each attempt was ended by a session dropping, copying or renaming the database, or altering one of its tables while the dump held it, as a module upgrade or an integration that changes the schema does. Such a stop is not counted as a failed backup and writes no row to dbblue.dbblue_backup_history, so nothing else reports it."),
+			 errhint("Find what keeps altering the database's tables or ending its sessions, and let a backup run to its end in between. This is logged again each time the count doubles.")));
 }
 
 /*
