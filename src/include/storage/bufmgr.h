@@ -414,10 +414,8 @@ typedef struct SoftPinTarget
 extern void SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets,
 						bool apply);
 
-/* Odoo pinner: pool-pressure helpers consulted by clock-sweep */
+/* Odoo pinner: pool-pressure helper consulted by clock-sweep */
 extern void ComputePoolPressure(bool *under_pressure, bool *critical_pressure);
-extern bool BufferPoolUnderPressure(void);
-extern bool BufferPoolCriticalPressure(void);
 
 
 /* inline functions */

@@ -9229,39 +9229,6 @@ RecountSoftPinnedBuffers(void)
 }
 
 /*
- * BufferPoolUnderPressure — true when fewer than 5% of buffers are
- * freely evictable (refcount==0 and not soft-pinned). Thin wrapper over
- * ComputePoolPressure for callers that only need one flag.
- *
- * Hot-path callers should use ComputePoolPressure directly so both
- * flags come from a single walk.
- */
-bool
-BufferPoolUnderPressure(void)
-{
-	bool		under;
-	bool		critical;
-
-	ComputePoolPressure(&under, &critical);
-	return under;
-}
-
-/*
- * BufferPoolCriticalPressure — true when fewer than 2% of buffers are
- * freely evictable. The last-resort threshold where even Tier 1
- * (metadata) soft pins must yield. Thin wrapper over ComputePoolPressure.
- */
-bool
-BufferPoolCriticalPressure(void)
-{
-	bool		under;
-	bool		critical;
-
-	ComputePoolPressure(&under, &critical);
-	return critical;
-}
-
-/*
  * SoftPinWalk — find, in ONE pass over shared_buffers, every resident buffer
  * that belongs to any of the given relation files, and either count them or
  * stamp them.
@@ -9275,6 +9242,12 @@ BufferPoolCriticalPressure(void)
  *   apply == true : set soft_pin_tier = targets[i].tier on every valid buffer
  *                   of the file (all forks), or clear it when tier is
  *                   SOFT_PIN_TIER_NONE; nbuffers receives the number touched.
+ *
+ * Applying to all forks means a pinned table's free space map and visibility
+ * map pages are pinned along with its main fork.  This is intended: they are
+ * tiny (about 1 and 1/8 pages per 32,000 table pages) and are touched by every
+ * insert and index-only scan.  They are not counted by the count pass, so they
+ * are not charged to dbblue_max_pin_size_percent.
  *
  * The tag is read without the header lock to reject non-matching buffers
  * cheaply, then re-checked under the lock before anything is changed.
