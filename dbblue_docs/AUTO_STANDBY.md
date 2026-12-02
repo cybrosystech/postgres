@@ -428,6 +428,38 @@ deletes data it cannot prove is its own.
 
   DBblue's own backups are `pg_dump` files restored with `pg_restore`, which does not
   affect the standby.
+- **A frozen standby holds the primary up.** A standby that stops or crashes is no
+  problem. One whose processes are still there but do nothing is: for example after
+  `kill -STOP`, with a debugger (`gdb`, `strace`) attached to one of them, or with
+  `dbblue_standby_directory` on a separate mount (an NFS share, a network or cloud
+  volume) that stops answering. Its connection stays open, the primary's WAL sender
+  blocks writing to it, and the WAL its slot holds back keeps growing. Once that passes
+  `max_slot_wal_keep_size` (initdb's auto-tune sets one), the checkpoint that must drop
+  the slot waits for that WAL sender for good. Signs:
+  - `CHECKPOINT` does not return, and the log shows
+    `terminating process … to release replication slot "dbblue_standby"` with nothing
+    after it;
+  - `pg_wal` keeps growing;
+  - the worker logs that the standby is behind and that it is restarting it, then
+    `pg_ctl stop failed`, again and again: a frozen standby cannot act on a stop;
+  - stopping the primary does not finish.
+
+  With no slot limit (`-1`), checkpoints go on, but `pg_wal` grows until the standby
+  answers again or the disk is full. The worker does not kill the standby itself. To
+  release the primary, resume the standby's processes or end them. It is only a read
+  copy: it loses nothing, and runs crash recovery when the worker starts it again.
+
+  ```
+  PID=$(head -1 <standby directory>/postmaster.pid)
+  kill -CONT $PID $(pgrep -P $PID)    # paused with kill -STOP: resume it
+                                      # (with a debugger attached: detach it)
+  kill -KILL $(pgrep -P $PID) $PID    # otherwise: end it
+  ```
+
+  Ending the standby's processes, the walreceiver among them, closes the connection and
+  frees the primary at once. A process waiting on a disk that does not answer ends only
+  once the disk does. Keep the standby on a reliable local disk, and don't leave a
+  debugger attached to a standby process.
 - **Standby log with `logging_collector` off.** The standby's log is normally kept like
   the primary's: in the same `log_directory` with the collector on (as
   `dbblue-createcluster` sets it), or next to the primary's log file when the primary
