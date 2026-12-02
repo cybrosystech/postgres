@@ -463,6 +463,15 @@ extern int	set_config_with_handle(const char *name, config_handle *handle,
 								   int elevel, bool is_reload);
 extern config_handle *get_config_handle(const char *name);
 extern void AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt);
+
+/*
+ * True only while ALTER SYSTEM validates the value it is about to write.
+ * Check hooks see PGC_S_FILE then, just as when a reload re-reads the
+ * configuration file in every process; this tells the two apart, for a hook
+ * that should warn the user of ALTER SYSTEM but not every backend on a
+ * reload.
+ */
+extern PGDLLIMPORT bool AlterSystemValidating;
 extern char *GetConfigOptionByName(const char *name, const char **varname,
 								   bool missing_ok);
 
