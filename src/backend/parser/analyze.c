@@ -502,7 +502,8 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * A statement stored in a rule action or a BEGIN ATOMIC body is never parsed
  * again when it runs, so no parse-time check sees it.  The rewriter therefore
  * also calls this, with before_view_expansion, on a statement whose target is
- * an automatically updatable view, just before it merges the view's WHERE.
+ * a view, before it merges an automatically updatable view's WHERE or splits
+ * an INSTEAD OF trigger view into a scanned copy and a target copy.
  */
 /*
  * qual_reaches_result_rel
@@ -543,11 +544,12 @@ qual_reaches_result_rel(Query *query, Node *qual, bool before_view_expansion)
 	 * not still be the view.  For such a view the rewriter duplicates its RTE
 	 * -- one copy is scanned (and carries the WHERE), the other is the target
 	 * -- so the qual never mentions the target RTE and this test would always
-	 * fail.  The trigger only fires for the WHERE-selected rows and the
-	 * parse-time check already verified that WHERE restricts, so accept it.
+	 * fail.  The trigger only fires for the WHERE-selected rows, and the
+	 * rewriter already checked, before making the copies, that the WHERE
+	 * restricts and names the view, so accept it.
 	 *
-	 * Before the rewriter expands an automatically updatable view nothing has
-	 * been duplicated, so there the qual must name the view like any table.
+	 * That earlier check is the before_view_expansion one: nothing has been
+	 * duplicated yet, so there the qual must name the view like any table.
 	 */
 	if (!before_view_expansion &&
 		rt_fetch(query->resultRelation, query->rtable)->relkind == RELKIND_VIEW)

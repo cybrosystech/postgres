@@ -4320,6 +4320,19 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		}
 
 		/*
+		 * dbblue: check a statement on a view while the view is still its
+		 * target, once in the query.  Expanding an automatically updatable
+		 * view merges the view's WHERE in, so "UPDATE view SET ..." with no
+		 * WHERE of its own looks restricted; an INSTEAD OF trigger view is
+		 * later split into a scanned copy and a target copy, and the WHERE no
+		 * longer names the target, so a forgotten join cannot be told apart.
+		 * A stored statement (a rule action, a BEGIN ATOMIC body) is never
+		 * parse-checked at all.
+		 */
+		if (!instead && rt_entry_relation->rd_rel->relkind == RELKIND_VIEW)
+			dbblue_safe_mode_check_rewritten(parsetree, true);
+
+		/*
 		 * If there was no unqualified INSTEAD rule, and the target relation
 		 * is a view without any INSTEAD OF triggers, see if the view can be
 		 * automatically updated.  If so, we perform the necessary query
@@ -4349,14 +4362,6 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 										 parsetree->commandType,
 										 parsetree->mergeActionList,
 										 gettext_noop("Views with conditional DO INSTEAD rules are not automatically updatable."));
-
-			/*
-			 * dbblue: check the statement while its target is still the view.
-			 * Once the view's WHERE is merged in, "UPDATE view SET ..." with
-			 * no WHERE of its own looks restricted, and a stored statement (a
-			 * rule action, a BEGIN ATOMIC body) is never parse-checked.
-			 */
-			dbblue_safe_mode_check_rewritten(parsetree, true);
 
 			/*
 			 * Attempt to rewrite the query to automatically update the view.

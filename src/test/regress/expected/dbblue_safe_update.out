@@ -3,8 +3,8 @@
 -- every row.  Two fixes are exercised here:
 --
 --   Bug 1: an UPDATE on an INSTEAD OF trigger view WITH a real WHERE is allowed
---          (it used to be wrongly refused), while a no-WHERE one is still
---          refused.
+--          (it used to be wrongly refused), while a no-WHERE one, or one whose
+--          WHERE never names the view (a forgotten join), is still refused.
 --   Bug 2: a DO INSTEAD rule that rewrites a restricted statement into a
 --          whole-table change is refused even after AutoPrepare caches the
 --          plan (the post-rewrite guard used to be skipped once cached).
@@ -20,6 +20,8 @@ CREATE FUNCTION dsu_vacct_upd() RETURNS trigger LANGUAGE plpgsql AS
   $$ BEGIN UPDATE dsu_acct SET bal = NEW.bal WHERE id = OLD.id; RETURN NEW; END $$;
 CREATE TRIGGER dsu_vacct_io INSTEAD OF UPDATE ON dsu_vacct
   FOR EACH ROW EXECUTE FUNCTION dsu_vacct_upd();
+CREATE TABLE dsu_branch (id int);
+INSERT INTO dsu_branch VALUES (1);
 SET dbblue_safe_mode = on;
 -- restricted view update: ALLOWED (Bug 1 fix), changes only id = 2
 UPDATE dsu_vacct SET bal = 999 WHERE id = 2;
@@ -34,6 +36,14 @@ SELECT id, bal FROM dsu_acct ORDER BY id;
 -- no-WHERE view update: still REFUSED
 UPDATE dsu_vacct SET bal = 0;
 ERROR:  UPDATE requires a WHERE clause because dbblue_safe_mode is enabled
+-- forgotten join through the view: REFUSED, as on the table itself; the
+-- trigger would fire for every row of the view
+UPDATE dsu_vacct SET bal = 0 FROM dsu_branch b WHERE b.id = 1;
+ERROR:  UPDATE would change every row of "dsu_vacct" because dbblue_safe_mode is enabled
+UPDATE dsu_acct SET bal = 0 FROM dsu_branch b WHERE b.id = 1;
+ERROR:  UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+-- joined to the view's rows: ALLOWED
+UPDATE dsu_vacct SET bal = bal FROM dsu_branch b WHERE b.id = dsu_vacct.id;
 -- plain table: WHERE allowed, no-WHERE refused, always-true refused
 UPDATE dsu_acct SET bal = 111 WHERE id = 1;
 UPDATE dsu_acct SET bal = 0;
@@ -559,4 +569,5 @@ DROP VIEW dsu_vt;
 DROP TABLE dsu_t;
 DROP VIEW dsu_vacct;
 DROP TABLE dsu_acct;
+DROP TABLE dsu_branch;
 DROP FUNCTION dsu_vacct_upd();
