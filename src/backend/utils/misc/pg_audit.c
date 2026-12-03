@@ -2018,6 +2018,101 @@ audit_exclude_reset(void)
 }
 
 /*
+ * Trim blanks around one dotted component, [*start, *end).
+ */
+static void
+audit_component_trim(const char **start, const char **end)
+{
+   while (*start < *end && (**start == ' ' || **start == '\t'))
+       (*start)++;
+   while (*end > *start && ((*end)[-1] == ' ' || (*end)[-1] == '\t'))
+       (*end)--;
+}
+
+/*
+ * Split the entry of dbblue_audit_exclude_columns at *pp -- up to the next
+ * comma outside double quotes -- into its dotted components, and move *pp
+ * past it and its comma.  The first three components are returned in comp
+ * and compend.  Returns how many components there are (more than three for
+ * an entry with too many), or 0 for an empty or blank entry, which is
+ * ignored.  *unterminated is set if a double quote is left open.
+ *
+ * Shared by the check hook and the parser, so that what is accepted is
+ * exactly what is parsed.
+ */
+static int
+audit_exclude_split(const char **pp, const char *comp[3],
+                   const char *compend[3], bool *unterminated)
+{
+   const char *p = *pp;
+   bool        inquote = false;
+   bool        blank = true;
+   int         ncomp = 1;
+
+   comp[0] = p;
+   for (; *p != '\0' && (inquote || *p != ','); p++)
+   {
+       if (*p != ' ' && *p != '\t')
+           blank = false;
+       if (*p == '"')
+           inquote = !inquote;
+       else if (*p == '.' && !inquote)
+       {
+           if (ncomp < 3)
+           {
+               compend[ncomp - 1] = p;
+               comp[ncomp] = p + 1;
+           }
+           ncomp++;
+       }
+   }
+   if (ncomp <= 3)
+       compend[ncomp - 1] = p;
+
+   *unterminated = inquote;
+   *pp = (*p == ',') ? p + 1 : p;
+
+   return blank ? 0 : ncomp;
+}
+
+/*
+ * Why an entry split by audit_exclude_split() can never match a column, or
+ * NULL if it is valid.  A bare column name is valid: it applies to every
+ * audited table, as "*.column" does.  It used to be skipped without a word,
+ * so 'password' looked accepted while every password went into the log in
+ * plain text, readable by any role that can connect; for the setting whose
+ * job is keeping secrets out of the log, an entry that silently does
+ * nothing is the worst outcome.  So it now does what it plainly means, and
+ * an entry that cannot mean anything is refused when the setting is changed.
+ */
+static const char *
+audit_exclude_entry_problem(int ncomp, const char *comp[3],
+                           const char *compend[3], bool unterminated)
+{
+   int         i;
+
+   if (unterminated)
+       return "has an unterminated double quote";
+   if (ncomp > 3)
+       return "has more than three dotted parts";
+
+   for (i = 0; i < ncomp; i++)
+   {
+       const char *a = comp[i];
+       const char *b = compend[i];
+
+       audit_component_trim(&a, &b);
+       if (a >= b || (b - a == 2 && a[0] == '"' && a[1] == '"'))
+           return "has an empty part";
+
+       /* "*" stands for the table only, never the schema or the column */
+       if (b - a == 1 && *a == '*' && !(ncomp >= 2 && i == ncomp - 2))
+           return "uses * other than in place of the table";
+   }
+   return NULL;
+}
+
+/*
  * Rebuild the parsed list if the setting has changed since last time.
  */
 static void
@@ -2048,75 +2143,80 @@ audit_exclude_refresh(void)
    p = dbblue_audit_exclude_columns;
    while (*p != '\0')
    {
-       const char *item_start = p;
-       const char *dots[8];
-       int         ndots = 0;
-       bool        inquote = false;
        const char *comp[3];
        const char *compend[3];
+       bool        unterminated;
        int         ncomp;
-       int         i;
+       AuditExcludeEntry *e;
 
-       /* find the end of this comma-separated item, respecting quotes */
-       while (*p != '\0' && (inquote || *p != ','))
-       {
-           if (*p == '"')
-               inquote = !inquote;
-           else if (*p == '.' && !inquote && ndots < 8)
-               dots[ndots++] = p;
-           p++;
-       }
+       ncomp = audit_exclude_split(&p, comp, compend, &unterminated);
 
-       /* split into at most three components on the recorded dots */
-       ncomp = ndots + 1;
-       if (ncomp > 3)
-       {
-           /* too many parts to be a valid entry; skip it */
-           if (*p == ',')
-               p++;
+       /* blank; or invalid, which the check hook refuses beforehand */
+       if (ncomp == 0 ||
+           audit_exclude_entry_problem(ncomp, comp, compend,
+                                       unterminated) != NULL)
            continue;
-       }
-       comp[0] = item_start;
-       for (i = 0; i < ndots; i++)
+
+       e = &exclude_entries[exclude_nentries++];
+       if (ncomp == 1)
        {
-           compend[i] = dots[i];
-           comp[i + 1] = dots[i] + 1;
+           /* a bare column name: every audited table, as "*.column" */
+           e->schema = NULL;
+           e->table = MemoryContextStrdup(TopMemoryContext, "*");
+           e->column = audit_fold_component(comp[0], compend[0]);
        }
-       compend[ncomp - 1] = p;
-
-       if (ncomp >= 2)
+       else if (ncomp == 2)
        {
-           AuditExcludeEntry *e = &exclude_entries[exclude_nentries];
-           char       *a = audit_fold_component(comp[0], compend[0]);
-           char       *b = audit_fold_component(comp[1], compend[1]);
-           char       *c = (ncomp == 3)
-               ? audit_fold_component(comp[2], compend[2]) : NULL;
-
-           if (ncomp == 2 && a && b)
-           {
-               e->schema = NULL;
-               e->table = a;
-               e->column = b;
-               exclude_nentries++;
-           }
-           else if (ncomp == 3 && a && b && c)
-           {
-               e->schema = a;
-               e->table = b;
-               e->column = c;
-               exclude_nentries++;
-           }
-           else
-           {
-               if (a) pfree(a);
-               if (b) pfree(b);
-               if (c) pfree(c);
-           }
+           e->schema = NULL;
+           e->table = audit_fold_component(comp[0], compend[0]);
+           e->column = audit_fold_component(comp[1], compend[1]);
        }
-
-       if (*p == ',')
-           p++;
+       else
+       {
+           e->schema = audit_fold_component(comp[0], compend[0]);
+           e->table = audit_fold_component(comp[1], compend[1]);
+           e->column = audit_fold_component(comp[2], compend[2]);
+       }
    }
+}
+
+/*
+ * GUC check hook for dbblue_audit_exclude_columns: refuse an entry that
+ * could never match a column (see audit_exclude_entry_problem()), naming
+ * it, instead of accepting it and redacting nothing.
+ */
+bool
+dbblue_check_audit_exclude_columns(char **newval, void **extra,
+                                  GucSource source)
+{
+   const char *p = (*newval != NULL) ? *newval : "";
+
+   while (*p != '\0')
+   {
+       const char *item = p;
+       const char *comp[3];
+       const char *compend[3];
+       bool        unterminated;
+       int         ncomp;
+       const char *problem;
+
+       ncomp = audit_exclude_split(&p, comp, compend, &unterminated);
+       if (ncomp == 0)
+           continue;
+       problem = audit_exclude_entry_problem(ncomp, comp, compend,
+                                             unterminated);
+       if (problem != NULL)
+       {
+           const char *a = item;
+           const char *b = (p > item && p[-1] == ',' && !unterminated) ? p - 1 : p;
+
+           audit_component_trim(&a, &b);
+           GUC_check_errdetail("Entry \"%.*s\" %s.", (int) (b - a), a, problem);
+           GUC_check_errhint("Write each entry as column, table.column, schema.table.column or *.column; a bare column name applies to every audited table.");
+           return false;
+       }
+   }
+   return true;
 }
 
 /* GUC assign hook: the parsed list is stale as soon as the text changes. */
@@ -2131,8 +2231,9 @@ dbblue_assign_audit_exclude_columns(const char *newval, void *extra)
  *
  * True when this column's value must not be written to the audit log.
  *
- * dbblue_audit_exclude_columns holds entries of the form "table.column",
- * "schema.table.column" or "*.column".  A "*" table matches every audited
+ * dbblue_audit_exclude_columns holds entries of the form "column",
+ * "table.column", "schema.table.column" or "*.column"; a bare "column" is
+ * parsed as "*.column".  A "*" table matches every audited
  * table, which is how a column name that is sensitive everywhere (say
  * "password") is redacted in one entry.
  * ---------------------------------------------------------------- */

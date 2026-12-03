@@ -9110,15 +9110,18 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
       <listitem>
        <para>
         Columns whose values are masked in the audit log: a comma-separated
-        list of <literal><replaceable>table</replaceable>.<replaceable>column</replaceable></literal>,
+        list of <literal><replaceable>column</replaceable></literal>,
+        <literal><replaceable>table</replaceable>.<replaceable>column</replaceable></literal>,
         <literal><replaceable>schema</replaceable>.<replaceable>table</replaceable>.<replaceable>column</replaceable></literal>
-        or <literal>*.<replaceable>column</replaceable></literal> entries,
-        where <literal>*</literal> matches every table.  A masked column still
-        appears in <structfield>old_data</structfield> and
+        or <literal>*.<replaceable>column</replaceable></literal> entries.  A
+        bare column name, such as <literal>password</literal>, applies to
+        every audited table, as <literal>*.password</literal> does.  A masked
+        column still appears in <structfield>old_data</structfield> and
         <structfield>new_data</structfield>, with the value
         <literal>***</literal>, the same before and after a change.  An entry
-        with only a column name, such as <literal>password</literal>, matches
-        nothing: write <literal>*.password</literal>.
+        that can never match a column, such as one with more than three
+        parts, an empty part, or <literal>*</literal> other than in place of
+        the table, is refused when the setting is changed.
        </para>
        <para>
         Use it for passwords and personal identifiers, and for very large

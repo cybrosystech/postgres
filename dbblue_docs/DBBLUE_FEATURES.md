@@ -269,8 +269,8 @@ changed row, in the same transaction, with the old and new row as `jsonb` and, o
 Odoo tables, the Odoo user behind the change. Rows are written as the bootstrap
 superuser, so no role can forge, change or delete them; any role that can connect
 can read them, so mask passwords and personal data with
-`dbblue_audit_exclude_columns` (`*.password`, not a bare `password`, which matches
-nothing). Nothing is recorded until a table is listed. `dbblue_audit_retention`
+`dbblue_audit_exclude_columns` (a bare name such as `password` masks that column
+in every audited table). Nothing is recorded until a table is listed. `dbblue_audit_retention`
 removes old rows on a timer. Restores, per-database settings and performance: see
 the audit section of [DBblue_Phase1_Feature_Guide.html](DBblue_Phase1_Feature_Guide.html);
 every setting is described in `config.sgml`.

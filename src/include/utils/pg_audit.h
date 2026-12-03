@@ -34,6 +34,8 @@ extern bool  dbblue_audit_require_write;
 extern bool  dbblue_check_audit_operations(char **newval, void **extra,
                                            GucSource source);
 extern void  dbblue_assign_audit_operations(const char *newval, void *extra);
+extern bool  dbblue_check_audit_exclude_columns(char **newval, void **extra,
+                                                GucSource source);
 extern void  dbblue_assign_audit_exclude_columns(const char *newval, void *extra);
 extern void  dbblue_assign_audit_database(const char *newval, void *extra);
 extern bool  dbblue_check_audit_retention(char **newval, void **extra,
