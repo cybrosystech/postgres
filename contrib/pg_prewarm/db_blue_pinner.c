@@ -191,6 +191,33 @@ static PinnedRel *pinned_building = NULL;
 static int  pinned_building_n = 0;
 static int  pinned_building_cap = 0;
 
+/*
+ * Tables skipped because they did not fit the budget.  Their state does not
+ * change from one cycle to the next, so each is logged once when it becomes
+ * over budget and once when it stops being so, not on every cycle.
+ * "over_last" is the previous successful cycle's set, "over_now" this
+ * cycle's.
+ */
+typedef struct OverBudgetSet
+{
+    int     n;
+    char    names[MAX_PIN_ENTRIES][PIN_NAME_LEN];
+} OverBudgetSet;
+
+static OverBudgetSet over_last;
+static OverBudgetSet over_now;
+
+static bool
+OverBudgetContains(const OverBudgetSet *set, const char *name)
+{
+    int     i;
+
+    for (i = 0; i < set->n; i++)
+        if (strcmp(set->names[i], name) == 0)
+            return true;
+    return false;
+}
+
 /* =========================================================================
  * INTERNAL HELPERS
  * =========================================================================
@@ -566,6 +593,7 @@ PinnerRunCycle(void)
 
     elog(DEBUG1, "db_blue pinner: starting cycle");
     pinned_building_n = 0;
+    over_now.n = 0;
 
     /* ---- Calculate byte budget ---- */
     budget_bytes = (int64) NBuffers * BLCKSZ *
@@ -635,12 +663,15 @@ PinnerRunCycle(void)
         /* Check budget */
         if (used_bytes + e->table_size > budget_bytes)
         {
-            elog(LOG,
-                 "db_blue pinner: budget reached at \"%s\" "
-                 "(used %ldMB of %ldMB budget)",
+            /* Log at LOG only the first time; later cycles are DEBUG1. */
+            elog(OverBudgetContains(&over_last, e->table_name) ? DEBUG1 : LOG,
+                 "db_blue pinner: \"%s\" (%ldMB) is not pinned: it does not "
+                 "fit the budget (used %ldMB of %ldMB)",
                  e->table_name,
+                 (long) (e->table_size / (1024 * 1024)),
                  (long) (used_bytes   / (1024 * 1024)),
                  (long) (budget_bytes / (1024 * 1024)));
+            strlcpy(over_now.names[over_now.n++], e->table_name, PIN_NAME_LEN);
             continue;
         }
 
@@ -680,6 +711,15 @@ cycle_end:
 
     /* correct any drift in the shared count of soft-pinned buffers */
     RecountSoftPinnedBuffers();
+
+    /* tell the operator about tables that are no longer over budget */
+    for (i = 0; i < over_last.n; i++)
+        if (!OverBudgetContains(&over_now, over_last.names[i]))
+            elog(LOG,
+                 "db_blue pinner: \"%s\" is no longer over budget (it is now "
+                 "pinned, or no longer listed or skipped)",
+                 over_last.names[i]);
+    memcpy(&over_last, &over_now, sizeof(OverBudgetSet));
 
     SPI_finish();
     PopActiveSnapshot();
