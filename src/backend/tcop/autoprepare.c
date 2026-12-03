@@ -1858,6 +1858,41 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 	return true;
 }
 
+/*
+ * AutoprepareReportClamp
+ *		Log once, at postmaster startup, when the safe ceiling is below
+ *		dbblue_autoprepare_limit, so the limit actually in force is visible.
+ *
+ * aprep_effective_limit() clamps the limit to the ceiling without a word,
+ * because the check hook cannot reject the compiled-in default.  On a small
+ * host or one with a high max_connections the default of 256 is therefore
+ * cut down silently.  The ceiling depends only on settings fixed at server
+ * start (RAM, shared_buffers, max_connections), so one message from the
+ * postmaster, after shared memory is sized, is enough.  Nothing is logged
+ * when the limit fits or when system memory cannot be determined.
+ */
+void
+AutoprepareReportClamp(void)
+{
+	int64		total_ram;
+	double		shared_buffers_bytes;
+	int			safe_limit;
+
+	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
+	if (total_ram <= 0 || autoprepare_limit <= safe_limit)
+		return;
+
+	ereport(LOG,
+			(errmsg("\"dbblue_autoprepare_limit\" (%d) is capped to %d cached shapes per backend on this server",
+					autoprepare_limit, safe_limit),
+			 errdetail("The cap is 10%% of the RAM beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
+					   (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+					   MaxConnections,
+					   APREP_ASSUMED_BYTES_PER_SHAPE / 1024),
+			 errhint("Reduce \"max_connections\" to raise the cap, or set \"dbblue_autoprepare_limit\" to %d or less to silence this message.",
+					 safe_limit)));
+}
+
 /* ----------------------------------------------------------------
  *		introspection
  *

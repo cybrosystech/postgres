@@ -78,6 +78,12 @@ extern void HandleAutoprepareResetInterrupt(void);
 extern void AutoprepareRegisterGUCs(void);
 
 /*
+ * Called once from the postmaster after shared memory is sized: logs when
+ * dbblue_autoprepare_limit is being capped by the safe ceiling.
+ */
+extern void AutoprepareReportClamp(void);
+
+/*
  * dbblue_log_autoprepare_shapes(pid) support: the signal handler only sets
  * LogAutoprepareShapesPending; ProcessInterrupts() then does the logging.
  */
