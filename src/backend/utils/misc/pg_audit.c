@@ -688,6 +688,15 @@ dbblue_audit_retention_is_active(void)
  * every thirty seconds while a seven-year one is not swept more than
  * every five minutes.
  *
+ * Known limitation: the time of the last request is kept per backend and
+ * starts at zero, so the first audited write of every new connection asks
+ * for a sweep, and each pooled connection asks once per cadence.  A sweep
+ * worker lives a few milliseconds and exits at once if another sweep of
+ * the database is running, so this costs little with Odoo's pooled
+ * connections; a tool that opens a new connection for every write starts
+ * one worker per connection.  One timestamp per database in shared memory
+ * would avoid it.
+ *
  * The sweep itself runs in a background worker that this only starts
  * (DbblueAuditRequestPrune()), never in this backend's transaction: it used
  * to DELETE up to DBBLUE_AUDIT_PRUNE_BATCH rows here, slowing the Odoo
