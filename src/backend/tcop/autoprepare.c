@@ -168,8 +168,10 @@ typedef struct AutoprepareEntry
 	uint32		normal_plans;
 	double		reuse_plan_total_ms;	/* GetCachedPlan() on every reuse */
 	uint32		reuse_plans;
-	double		check_total_ms;	/* autoprepare's own shape check on every
-								 * reuse (re-parameterize, equal(), extract) */
+	double		check_total_ms;	/* autoprepare's own shape check (re-
+								 * parameterize, equal(), extract), summed over
+								 * the first APREP_USELESS_MIN_REUSES reuses
+								 * only: clock reads are not free */
 	uint64		retry_at;		/* declined as useless: aprep_clock at which
 								 * to try the shape again; 0 = never */
 	double		reuse;			/* decaying reuse count, as of last_used */
@@ -1383,8 +1385,8 @@ AutoprepareNoteReuseTime(double plan_ms)
  *	  planning run, so there is no saving at all, and the check is overhead.
  *	  This is the exact signal; it is what happens when the generic plan is
  *	  estimated much costlier than the custom ones.
- *	- The measured average cost of a reuse (GetCachedPlan() plus the check)
- *	  reaches the fastest normal planning time seen (plan_ms).  This also
+ *	- The measured average cost of a reuse (GetCachedPlan() plus the check,
+ *	  which is timed over the first reuses only) reaches the fastest normal planning time seen (plan_ms).  This also
  *	  catches shapes so cheap to plan that the check alone costs as much as
  *	  planning.  plan_ms is a minimum over the first sightings, which are often
  *	  cold, so this test alone is too lenient to find the first case.
@@ -1408,9 +1410,10 @@ aprep_reuse_saves_nothing(AutoprepareEntry *entry)
 	if (total > 0 && custom * 10 >= total * 9)
 		return true;
 
+	/* check_total_ms covers the first APREP_USELESS_MIN_REUSES reuses */
 	if (entry->plan_ms > 0 &&
-		(entry->reuse_plan_total_ms + entry->check_total_ms) /
-		entry->reuse_plans >= entry->plan_ms)
+		entry->reuse_plan_total_ms / entry->reuse_plans +
+		entry->check_total_ms / APREP_USELESS_MIN_REUSES >= entry->plan_ms)
 		return true;
 
 	return false;
@@ -1651,6 +1654,7 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		int			inparams = 0;
 		instr_time	check_start;
 		instr_time	check_time;
+		bool		time_check;
 
 		entry->seen_count++;
 
@@ -1668,7 +1672,16 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 			return APREP_MISS;
 		}
 
-		INSTR_TIME_SET_CURRENT(check_start);
+		/*
+		 * Time the shape check only while the entry is being judged (its first
+		 * APREP_USELESS_MIN_REUSES reuses): two clock reads cost more than
+		 * 1us each on some machines, too much to add to every cached
+		 * statement for good.
+		 */
+		time_check = (entry->reuse_plans < APREP_USELESS_MIN_REUSES);
+		INSTR_TIME_SET_ZERO(check_start);
+		if (time_check)
+			INSTR_TIME_SET_CURRENT(check_start);
 
 		/*
 		 * Comprehensive collision guard.  Our hash key is Query->queryId (the
@@ -1728,9 +1741,12 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 			return APREP_MISS;	/* divergence -> plan normally */
 		}
 
-		INSTR_TIME_SET_CURRENT(check_time);
-		INSTR_TIME_SUBTRACT(check_time, check_start);
-		entry->check_total_ms += INSTR_TIME_GET_MILLISEC(check_time);
+		if (time_check)
+		{
+			INSTR_TIME_SET_CURRENT(check_time);
+			INSTR_TIME_SUBTRACT(check_time, check_start);
+			entry->check_total_ms += INSTR_TIME_GET_MILLISEC(check_time);
+		}
 
 		*plansource_out = entry->plansource;
 		*boundParams_out = boundParams;

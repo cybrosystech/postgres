@@ -34,6 +34,7 @@
  */
 #include "postgres.h"
 
+#include <math.h>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -47,6 +48,7 @@
 #include "catalog/storage_xlog.h"
 #include "common/hashfn.h"
 #include "executor/instrument.h"
+#include "funcapi.h"
 #include "lib/binaryheap.h"
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
@@ -71,6 +73,8 @@
 #include "utils/hsearch.h"
 #include "utils/memdebug.h"
 #include "utils/ps_status.h"
+#include "utils/relfilenumbermap.h"
+#include "utils/tuplestore.h"
 #include "utils/varlena.h"
 #include "utils/rel.h"
 #include "utils/resowner.h"
@@ -9350,4 +9354,107 @@ ClearAllSoftPins(void)
 		SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
 		UnlockBufHdr(buf);
 	}
+}
+
+/*
+ * dbblue_pinned_buffers() -- SQL-callable report of soft-pinned buffers.
+ *
+ * Returns one row per (database, relfilenode, tier) with the number of
+ * shared buffers currently soft-pinned for it.  For relations of the current
+ * database, relid is the regclass of the relation, so the pin status of a
+ * table can be read directly; it is NULL for other databases or when the
+ * filenode cannot be mapped (e.g. a relation dropped since).  Indexes show
+ * up as their own rows, as the pinner pins each index separately.  size_mb
+ * is buffers * BLCKSZ in megabytes, rounded to two decimals.
+ *
+ * Reads the buffer pool without a consistent snapshot, so counts are
+ * approximate while pinning or eviction is going on.
+ */
+typedef struct PinnedBufKey
+{
+	Oid			dbOid;
+	Oid			spcOid;
+	RelFileNumber relNumber;
+	uint32		tier;
+} PinnedBufKey;
+
+typedef struct PinnedBufEntry
+{
+	PinnedBufKey key;			/* hash key */
+	int64		buffers;
+} PinnedBufEntry;
+
+PG_FUNCTION_INFO_V1(dbblue_pinned_buffers);
+
+Datum
+dbblue_pinned_buffers(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	HASHCTL		ctl;
+	HTAB	   *counts;
+	HASH_SEQ_STATUS seq;
+	PinnedBufEntry *ent;
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	ctl.keysize = sizeof(PinnedBufKey);
+	ctl.entrysize = sizeof(PinnedBufEntry);
+	ctl.hcxt = CurrentMemoryContext;
+	counts = hash_create("dbblue pinned buffers", 256, &ctl,
+						 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	for (int i = 0; i < NBuffers; i++)
+	{
+		BufferDesc *buf = GetBufferDescriptor(i);
+		PinnedBufKey key;
+		bool		found;
+
+		/* unlocked pre-check keeps the common (unpinned) case cheap */
+		if (pg_atomic_read_u32(&buf->soft_pin_tier) == SOFT_PIN_TIER_NONE)
+			continue;
+
+		(void) LockBufHdr(buf);
+		memset(&key, 0, sizeof(key));
+		key.tier = pg_atomic_read_u32(&buf->soft_pin_tier);
+		key.dbOid = buf->tag.dbOid;
+		key.spcOid = buf->tag.spcOid;
+		key.relNumber = buf->tag.relNumber;
+		UnlockBufHdr(buf);
+
+		if (key.tier == SOFT_PIN_TIER_NONE)
+			continue;
+
+		ent = (PinnedBufEntry *) hash_search(counts, &key, HASH_ENTER, &found);
+		if (!found)
+			ent->buffers = 0;
+		ent->buffers++;
+	}
+
+	hash_seq_init(&seq, counts);
+	while ((ent = (PinnedBufEntry *) hash_seq_search(&seq)) != NULL)
+	{
+		Datum		values[6];
+		bool		nulls[6] = {false};
+		Oid			relid = InvalidOid;
+
+		if (ent->key.dbOid == MyDatabaseId)
+			relid = RelidByRelfilenumber(ent->key.spcOid, ent->key.relNumber);
+
+		values[0] = ObjectIdGetDatum(ent->key.dbOid);
+		values[1] = ObjectIdGetDatum(ent->key.relNumber);
+		if (OidIsValid(relid))
+			values[2] = ObjectIdGetDatum(relid);
+		else
+			nulls[2] = true;
+		values[3] = Int32GetDatum((int32) ent->key.tier);
+		values[4] = Int64GetDatum(ent->buffers);
+		/* buffers are BLCKSZ pages; report the memory they use, in MB */
+		values[5] = Float8GetDatum(floor((double) ent->buffers * BLCKSZ /
+										 (1024.0 * 1024.0) * 100.0 + 0.5) / 100.0);
+
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+
+	hash_destroy(counts);
+	return (Datum) 0;
 }
