@@ -312,6 +312,15 @@ repack_setup_logical_decoding(Oid relid, ProcNumber leader)
 	 * since the steering backend holds only ShareUpdateExclusiveLock on it.
 	 * PROC_IS_DBBLUE_REPACK is set at that worker's start and never cleared,
 	 * so it may be read without a lock.
+	 *
+	 * Known limitation: that wait has no limit.  A write transaction left
+	 * open in any database -- BEGIN; UPDATE ... in psql or pgAdmin, never
+	 * committed -- holds it until it ends, and meanwhile our slot keeps all
+	 * WAL written since it was created, autovacuum skips the table, and the
+	 * launcher, which repacks one database at a time, repacks no other.
+	 * Odoo's own transactions are short, so this needs a session left open
+	 * by hand; the guide shows how to find it in pg_stat_activity
+	 * (backend_xid IS NOT NULL).  Read-only transactions are not waited for.
 	 */
 	if (GetPGProcByNumber(leader)->statusFlags &
 		PROC_IS_DBBLUE_REPACK)
