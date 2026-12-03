@@ -498,6 +498,11 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * with no WHERE would look restricted and be allowed -- which would quietly
  * weaken the guard for the ordinary case it exists to catch.  The parse-time
  * check still refuses that, and this one only adds refusals.
+ *
+ * A statement stored in a rule action or a BEGIN ATOMIC body is never parsed
+ * again when it runs, so no parse-time check sees it.  The rewriter therefore
+ * also calls this, with before_view_expansion, on a statement whose target is
+ * an automatically updatable view, just before it merges the view's WHERE.
  */
 /*
  * qual_reaches_result_rel
@@ -520,7 +525,7 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * refused.
  */
 static bool
-qual_reaches_result_rel(Query *query, Node *qual)
+qual_reaches_result_rel(Query *query, Node *qual, bool before_view_expansion)
 {
 	Bitmapset  *varnos;
 
@@ -540,8 +545,12 @@ qual_reaches_result_rel(Query *query, Node *qual)
 	 * -- so the qual never mentions the target RTE and this test would always
 	 * fail.  The trigger only fires for the WHERE-selected rows and the
 	 * parse-time check already verified that WHERE restricts, so accept it.
+	 *
+	 * Before the rewriter expands an automatically updatable view nothing has
+	 * been duplicated, so there the qual must name the view like any table.
 	 */
-	if (rt_fetch(query->resultRelation, query->rtable)->relkind == RELKIND_VIEW)
+	if (!before_view_expansion &&
+		rt_fetch(query->resultRelation, query->rtable)->relkind == RELKIND_VIEW)
 		return true;
 
 	varnos = pull_varnos(NULL, qual);
@@ -605,7 +614,7 @@ dbblue_safe_mode_reject_unreached(Query *query, const char *cmd,
 }
 
 void
-dbblue_safe_mode_check_rewritten(Query *query)
+dbblue_safe_mode_check_rewritten(Query *query, bool before_view_expansion)
 {
 	ListCell   *lc_cte;
 
@@ -628,7 +637,8 @@ dbblue_safe_mode_check_rewritten(Query *query)
 		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc_cte);
 
 		if (IsA(cte->ctequery, Query))
-			dbblue_safe_mode_check_rewritten((Query *) cte->ctequery);
+			dbblue_safe_mode_check_rewritten((Query *) cte->ctequery,
+											 before_view_expansion);
 	}
 
 	switch (query->commandType)
@@ -648,7 +658,7 @@ dbblue_safe_mode_check_rewritten(Query *query)
 
 				dbblue_safe_mode_check(relid, cmd, "WHERE clause", qual);
 
-				if (!qual_reaches_result_rel(query, qual))
+				if (!qual_reaches_result_rel(query, qual, before_view_expansion))
 					dbblue_safe_mode_reject_unreached(query, cmd, "WHERE clause");
 			}
 			break;
@@ -690,7 +700,8 @@ dbblue_safe_mode_check_rewritten(Query *query)
 										   "MERGE ... THEN UPDATE",
 										   "condition", reach);
 
-					if (!qual_reaches_result_rel(query, reach))
+					if (!qual_reaches_result_rel(query, reach,
+												 before_view_expansion))
 						dbblue_safe_mode_reject_unreached(query,
 														  action->commandType == CMD_DELETE ?
 														  "MERGE ... THEN DELETE" :

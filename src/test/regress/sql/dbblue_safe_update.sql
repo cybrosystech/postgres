@@ -147,6 +147,32 @@ CREATE FUNCTION dsu_broken() RETURNS void LANGUAGE sql
 UPDATE dsu_s SET v = 1;
 RESET dbblue_safe_mode;
 
+-- ---------- A view's own WHERE is not the statement's ----------
+-- A stored statement on a view is checked before the view's WHERE clause is
+-- merged into it, which would make it look restricted: a function body or a
+-- rule action that changes every row the view shows is refused like a typed
+-- statement.
+SET dbblue_safe_mode = on;
+CREATE TABLE dsu_p (id int, active bool);
+INSERT INTO dsu_p SELECT g, true FROM generate_series(1, 4) g;
+CREATE VIEW dsu_p_active AS SELECT * FROM dsu_p WHERE active;
+CREATE FUNCTION dsu_p_archive_all() RETURNS void LANGUAGE sql
+  BEGIN ATOMIC UPDATE dsu_p_active SET active = false; END;
+CREATE FUNCTION dsu_p_archive(p int) RETURNS void LANGUAGE sql
+  BEGIN ATOMIC UPDATE dsu_p_active SET active = false WHERE id = p; END;
+CREATE TABLE dsu_p_req (id int, p_id int);
+INSERT INTO dsu_p_req VALUES (1, 2);
+CREATE VIEW dsu_p_req_v AS SELECT * FROM dsu_p_req;
+CREATE RULE dsu_p_req_del AS ON DELETE TO dsu_p_req_v DO INSTEAD
+  UPDATE dsu_p_active SET active = false;
+SELECT dsu_p_archive_all();	-- refused
+DELETE FROM dsu_p_req_v WHERE id = 1;	-- the rule's action: refused
+UPDATE dsu_p_active SET active = false FROM dsu_p_req r WHERE r.id = 1;	-- refused
+SELECT dsu_p_archive(1);	-- restricted: runs
+UPDATE dsu_p_active SET active = false WHERE id = 3;	-- runs
+SELECT id, active FROM dsu_p ORDER BY id;
+RESET dbblue_safe_mode;
+
 -- ---------- TRUNCATE ----------
 -- Outside safe mode unless dbblue_safe_mode_truncate is on, like MySQL's safe
 -- updates.  Even then a table without data may be truncated: nothing is lost,
@@ -354,6 +380,9 @@ RESET dbblue_safe_mode;
 SELECT count(*) AS rows_left FROM dsu_acct;
 
 -- cleanup
+DROP FUNCTION dsu_p_archive_all(), dsu_p_archive(int);
+DROP VIEW dsu_p_req_v, dsu_p_active;
+DROP TABLE dsu_p_req, dsu_p;
 DROP VIEW dsu_vs;
 DROP FUNCTION dsu_atomic(), dsu_string();
 DROP TABLE dsu_s;

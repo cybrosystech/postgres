@@ -4351,6 +4351,14 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 										 gettext_noop("Views with conditional DO INSTEAD rules are not automatically updatable."));
 
 			/*
+			 * dbblue: check the statement while its target is still the view.
+			 * Once the view's WHERE is merged in, "UPDATE view SET ..." with
+			 * no WHERE of its own looks restricted, and a stored statement (a
+			 * rule action, a BEGIN ATOMIC body) is never parse-checked.
+			 */
+			dbblue_safe_mode_check_rewritten(parsetree, true);
+
+			/*
 			 * Attempt to rewrite the query to automatically update the view.
 			 * This throws an error if the view can't be automatically
 			 * updated.
@@ -4781,7 +4789,7 @@ QueryRewrite(Query *parsetree)
 	if (dbblue_safe_mode)
 	{
 		foreach(l, results)
-			dbblue_safe_mode_check_rewritten(lfirst_node(Query, l));
+			dbblue_safe_mode_check_rewritten(lfirst_node(Query, l), false);
 	}
 
 	return results;

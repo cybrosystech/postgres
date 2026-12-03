@@ -39,7 +39,8 @@ extern PGDLLIMPORT int dbblue_safe_mode_storing;
 extern bool dbblue_safe_mode_ignores_relation(Oid relid);
 extern void dbblue_safe_mode_check(Oid relid, const char *cmd,
 								   const char *restriction, Node *qual);
-extern void dbblue_safe_mode_check_rewritten(Query *query);
+extern void dbblue_safe_mode_check_rewritten(Query *query,
+											 bool before_view_expansion);
 
 
 extern Query *parse_analyze_fixedparams(RawStmt *parseTree, const char *sourceText,
