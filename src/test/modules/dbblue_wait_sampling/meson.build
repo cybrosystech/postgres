@@ -16,6 +16,7 @@ tests += {
       't/005_disable_reenable.pl',
       't/006_stale_queryid.pl',
       't/007_table_privileges.pl',
+      't/008_retention.pl',
     ],
   },
 }

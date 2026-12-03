@@ -81,6 +81,27 @@ char	   *dbblue_wait_sampling_database = NULL;
 /* After a caught error, wait this long before retrying the SPI work. */
 #define DBBLUE_WS_ERROR_BACKOFF_MS		5000
 
+/*
+ * Retention deletes in batches, each in its own transaction, so that a large
+ * backlog never becomes one long transaction or blocks sampling for long.
+ * One invocation of run_retention() runs at most DBBLUE_WS_RETENTION_MAX_BATCHES
+ * batches per table; if that cap is reached the sweep is continued
+ * DBBLUE_WS_RETENTION_CONTINUE_MS later, between sampling passes, rather than
+ * waiting for the next regular sweep.  A failed sweep is retried after
+ * DBBLUE_WS_RETENTION_RETRY_MS.
+ */
+#define DBBLUE_WS_RETENTION_BATCH_ROWS		10000
+#define DBBLUE_WS_RETENTION_MAX_BATCHES		20
+#define DBBLUE_WS_RETENTION_CONTINUE_MS		1000
+#define DBBLUE_WS_RETENTION_RETRY_MS		(60 * 1000)
+
+typedef enum WsRetentionResult
+{
+	WS_RETENTION_DONE,			/* nothing (more) to delete for now */
+	WS_RETENTION_MORE,			/* batch cap reached; backlog may remain */
+	WS_RETENTION_FAILED			/* ERROR caught and recovered from */
+} WsRetentionResult;
+
 /* Per-proc-slot tracked wait interval, kept in process-private memory */
 typedef struct
 {
@@ -121,7 +142,7 @@ static void ws_verify_self_owned_table(const char *relname);
 static void probe_waits(void);
 static void flush_history(void);
 static void flush_profile(void);
-static void run_retention(void);
+static WsRetentionResult run_retention(void);
 static HTAB *make_profile_hash(void);
 static void ws_register_wait_event(void);
 
@@ -213,8 +234,9 @@ WaitSamplerMain(Datum main_arg)
 				next_sample,
 				next_flush,
 				next_profile,
-				next_retention,
 				retry_after = 0;	/* after an error, don't retry SPI before this */
+	volatile TimestampTz next_retention;	/* assigned in the loop, read after
+											 * the sigsetjmp recovery below */
 	volatile bool connected = false;	/* attached to the sampling database yet? */
 	sigjmp_buf	local_sigjmp_buf;
 
@@ -347,7 +369,42 @@ WaitSamplerMain(Datum main_arg)
 					next_sample = now;
 					next_flush = now + dbblue_wait_sampling_flush_interval * INT64CONST(1000);
 					next_profile = now + dbblue_wait_sampling_profile_period * INT64CONST(1000);
-					next_retention = now + DBBLUE_WS_RETENTION_SWEEP_MS * INT64CONST(1000);
+
+					/*
+					 * next_retention is deliberately not touched here.  This
+					 * block runs again after every caught ERROR (the handler
+					 * clears schema_ready), so resetting it would postpone
+					 * retention by a full sweep interval each time.
+					 */
+				}
+
+				/*
+				 * Retention runs before sampling so that a persistent ERROR in
+				 * probe_waits() or the flushes, which jumps straight to the
+				 * recovery handler, cannot starve it.  run_retention() recovers
+				 * from its own errors, so a failure here never reaches the
+				 * handler and never discards the in-memory sampling state.
+				 */
+				if (now >= next_retention)
+				{
+					switch (run_retention())
+					{
+						case WS_RETENTION_DONE:
+							next_retention = GetCurrentTimestamp() +
+								DBBLUE_WS_RETENTION_SWEEP_MS * INT64CONST(1000);
+							break;
+						case WS_RETENTION_MORE:
+							next_retention = GetCurrentTimestamp() +
+								DBBLUE_WS_RETENTION_CONTINUE_MS * INT64CONST(1000);
+							break;
+						case WS_RETENTION_FAILED:
+							next_retention = GetCurrentTimestamp() +
+								DBBLUE_WS_RETENTION_RETRY_MS * INT64CONST(1000);
+							break;
+					}
+
+					/* The sweep may have taken a while; don't use a stale clock. */
+					now = GetCurrentTimestamp();
 				}
 
 				if (now >= next_sample)
@@ -366,12 +423,6 @@ WaitSamplerMain(Datum main_arg)
 				{
 					flush_profile();
 					next_profile = now + dbblue_wait_sampling_profile_period * INT64CONST(1000);
-				}
-
-				if (now >= next_retention)
-				{
-					run_retention();
-					next_retention = now + DBBLUE_WS_RETENTION_SWEEP_MS * INT64CONST(1000);
 				}
 
 				sleep_ms = dbblue_wait_sampling_period;
@@ -959,29 +1010,151 @@ flush_profile(void)
 /*
  * Drop wait_history / wait_profile rows older than
  * dbblue_wait_sampling_history_retention.
+ *
+ * Each table is trimmed in batches of DBBLUE_WS_RETENTION_BATCH_ROWS, every
+ * batch in its own transaction, against a single cutoff computed once per
+ * call.  The candidate rows are picked through the start_ts / snapshot_ts
+ * index (ORDER BY ... LIMIT) and then deleted by ctid.  For wait_history the
+ * extra "start_ts < cutoff" is redundant with "end_ts < cutoff" (start_ts <=
+ * end_ts) and changes which rows qualify not at all; it only gives the planner
+ * an indexable condition, since end_ts has no index (and must not get one: it
+ * would make every flush of an open interval a non-HOT update).  A row whose
+ * interval began before the cutoff but is still open or ended after it is kept.
+ *
+ * Errors are caught here and reported as WS_RETENTION_FAILED rather than
+ * propagating to the worker's outer recovery handler, which would throw away
+ * the in-memory sampling state.  Each batch is a top-level transaction, so
+ * AbortOutOfAnyTransaction() is sufficient to put the backend back into a
+ * known idle state: AbortTransaction() releases LWLocks and buffer locks,
+ * clears the wait event, and (through AtEOXact_SPI) discards the SPI
+ * connection; CleanupTransaction() releases the snapshots and resource
+ * owner.  What is left to do by hand is the same as in the outer handler.
  */
-static void
-run_retention(void)
+static const char *const ws_retention_history_sql =
+	"DELETE FROM dbblue_catalog.wait_history "
+	"WHERE ctid = ANY (ARRAY(SELECT ctid FROM dbblue_catalog.wait_history "
+	"WHERE start_ts < $1 AND end_ts < $1 "
+	"ORDER BY start_ts LIMIT " CppAsString2(DBBLUE_WS_RETENTION_BATCH_ROWS) "))";
+
+static const char *const ws_retention_profile_sql =
+	"DELETE FROM dbblue_catalog.wait_profile "
+	"WHERE ctid = ANY (ARRAY(SELECT ctid FROM dbblue_catalog.wait_profile "
+	"WHERE snapshot_ts < $1 "
+	"ORDER BY snapshot_ts LIMIT " CppAsString2(DBBLUE_WS_RETENTION_BATCH_ROWS) "))";
+
+/*
+ * Run one delete batch in its own transaction and return the number of rows
+ * deleted.  Raises ERROR on failure; the caller recovers.
+ */
+static uint64
+retention_delete_batch(const char *sql, TimestampTz cutoff)
 {
-	Oid			argtype = INT4OID;
-	Datum		value = Int32GetDatum(dbblue_wait_sampling_history_retention);
+	Oid			argtype = TIMESTAMPTZOID;
+	Datum		value = TimestampTzGetDatum(cutoff);
+	uint64		deleted;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
+	pgstat_report_activity(STATE_RUNNING, "dbblue wait sampler: retention");
 
-	if (SPI_execute_with_args("DELETE FROM dbblue_catalog.wait_history "
-							  "WHERE end_ts < (now() - make_interval(mins => $1))",
-							  1, &argtype, &value, NULL, false, 0) != SPI_OK_DELETE)
-		elog(WARNING, "dbblue wait sampler: failed to delete old wait_history rows");
+	/* Lets tests raise an ERROR inside the retention transaction. */
+	INJECTION_POINT("dbblue-wait-sampler-retention", NULL);
 
-	if (SPI_execute_with_args("DELETE FROM dbblue_catalog.wait_profile "
-							  "WHERE snapshot_ts < (now() - make_interval(mins => $1))",
-							  1, &argtype, &value, NULL, false, 0) != SPI_OK_DELETE)
-		elog(WARNING, "dbblue wait sampler: failed to delete old wait_profile rows");
+	if (SPI_execute_with_args(sql, 1, &argtype, &value, NULL, false, 0) != SPI_OK_DELETE)
+		elog(ERROR, "dbblue wait sampler: retention delete failed");
+	deleted = SPI_processed;
 
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
+	pgstat_report_activity(STATE_IDLE, NULL);
+
+	return deleted;
+}
+
+static WsRetentionResult
+run_retention(void)
+{
+	/* One cutoff for the whole sweep: both tables, every batch. */
+	const TimestampTz cutoff =
+		TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+									-((int64) dbblue_wait_sampling_history_retention * 60 * 1000));
+	const char *const sqls[2] = {ws_retention_history_sql, ws_retention_profile_sql};
+
+	/*
+	 * These are assigned inside PG_TRY and read after PG_CATCH, so they must
+	 * be volatile: a non-volatile local modified after setjmp() is
+	 * indeterminate after longjmp().
+	 */
+	volatile WsRetentionResult result = WS_RETENTION_DONE;
+	volatile uint64 rows[2] = {0, 0};
+	volatile int nbatches = 0;
+
+	PG_TRY();
+	{
+		int			t;
+
+		for (t = 0; t < 2; t++)
+		{
+			int			b;
+
+			for (b = 0; b < DBBLUE_WS_RETENTION_MAX_BATCHES; b++)
+			{
+				uint64		n;
+
+				/* Between transactions: a safe place to honour SIGTERM. */
+				CHECK_FOR_INTERRUPTS();
+
+				n = retention_delete_batch(sqls[t], cutoff);
+				rows[t] += n;
+				nbatches++;
+
+				if (n < DBBLUE_WS_RETENTION_BATCH_ROWS)
+					break;
+			}
+
+			/* Every batch was full: there may be more; continue soon. */
+			if (b == DBBLUE_WS_RETENTION_MAX_BATCHES)
+				result = WS_RETENTION_MORE;
+		}
+	}
+	PG_CATCH();
+	{
+		HOLD_INTERRUPTS();
+
+		EmitErrorReport();
+		AbortOutOfAnyTransaction();
+
+		/*
+		 * AbortTransaction() already did this if a transaction was open; an
+		 * ERROR outside one (e.g. in StartTransactionCommand) would not have.
+		 */
+		LWLockReleaseAll();
+
+		MemoryContextSwitchTo(TopMemoryContext);
+		FlushErrorState();
+
+		pgstat_report_activity(STATE_IDLE, NULL);
+		RESUME_INTERRUPTS();
+
+		result = WS_RETENTION_FAILED;
+	}
+	PG_END_TRY();
+
+	if (rows[0] + rows[1] > 0)
+		ereport(LOG,
+				(errmsg("dbblue wait sampler: retention removed " UINT64_FORMAT " wait_history and "
+						UINT64_FORMAT " wait_profile rows in %d batches%s",
+						rows[0], rows[1], nbatches,
+						result == WS_RETENTION_FAILED ? " before failing" :
+						result == WS_RETENTION_MORE ? ", more remain" : "")));
+
+	if (result == WS_RETENTION_FAILED)
+		ereport(LOG,
+				(errmsg("dbblue wait sampler: retention failed, will retry in %d seconds",
+						DBBLUE_WS_RETENTION_RETRY_MS / 1000)));
+
+	return result;
 }
