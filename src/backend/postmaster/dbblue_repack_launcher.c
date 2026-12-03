@@ -112,6 +112,7 @@
 #include "storage/bufpage.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
@@ -183,6 +184,14 @@ typedef struct RepackTableSpec
 #define DBBLUE_REPACK_RETRY_DELAY_S		3600
 #define DBBLUE_REPACK_BUSY_XACT_S		30
 
+/*
+ * The worker's lock_timeout, and how much longer than deadlock_timeout it
+ * waits for its first locks, on the table and its TOAST; see
+ * repack_one_table().
+ */
+#define DBBLUE_REPACK_LOCK_TIMEOUT			"500ms"
+#define DBBLUE_REPACK_FIRST_LOCK_MARGIN_MS	2000
+
 typedef struct RepackCandidate
 {
 	char	   *schema;
@@ -226,6 +235,7 @@ static bool repack_one_table(const char *schema, const char *table,
 static void record_repack_failure(const char *schema, const char *table,
 								  Oid relid, double bloat_ratio);
 static bool table_busy(Oid relid, const char *schema, const char *table);
+static bool repack_lock_has_waiters(Relation rel);
 static bool repack_has_disk_room(Oid relid, double bloat_ratio,
 								 const char *schema, const char *table);
 static void record_repack_history(const char *schema, const char *table,
@@ -892,8 +902,11 @@ DbblueRepackWorkerMain(Datum main_arg)
 	 * swap freezes the table for Odoo.  And below deadlock_timeout (1s by
 	 * default), so that in a deadlock with, say, odoo -u, the REPACK gives up
 	 * before the other session's deadlock check can pick it as the victim.
+	 * The first locks, on the table and its TOAST, wait longer, so that an
+	 * autovacuum holding one is cancelled; see repack_one_table().
 	 */
-	SetConfigOption("lock_timeout", "500ms", PGC_SUSET, PGC_S_SESSION);
+	SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+					PGC_SUSET, PGC_S_SESSION);
 
 	/*
 	 * This is where the feature is actually switched on or off.
@@ -1574,6 +1587,33 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 	 */
 	volatile bool repacked = false;
 
+	/* Set once the first locks are held; see below. */
+	volatile bool first_locks_held = false;
+	int			first_lock_timeout;
+	char		buf[32];
+
+	/*
+	 * An autovacuum holding the table or its TOAST is cancelled for us by
+	 * PostgreSQL itself, but only once we have waited deadlock_timeout (see
+	 * ProcSleep() in proc.c), and our lock_timeout is shorter than that: the
+	 * repack gave up instead, was counted as failed and waited an hour.  That
+	 * is the usual case after a big cleanup, which is what both a repack and
+	 * autovacuum react to.  So wait a little longer than deadlock_timeout for
+	 * these first locks; Odoo's reads and writes do not conflict with
+	 * ShareUpdateExclusiveLock, so they are not held up.  Then the short
+	 * lock_timeout is back for the swap.
+	 *
+	 * A session that queued for the table meanwhile, such as odoo -u's ALTER
+	 * TABLE, must not then wait for the repack: REPACK waits for every
+	 * transaction with an XID to end before it copies, so that would be a
+	 * deadlock, and the other session, checking first, would be its victim.
+	 * So the repack gives way to any such session once it has the locks.
+	 */
+	first_lock_timeout = (int) Min((int64) DeadlockTimeout +
+								   DBBLUE_REPACK_FIRST_LOCK_MARGIN_MS,
+								   (int64) INT_MAX);
+	snprintf(buf, sizeof(buf), "%d", first_lock_timeout);
+
 	StartTransactionCommand();
 
 	PG_TRY();
@@ -1589,9 +1629,17 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 		 * ShareUpdateExclusiveLock, not AccessExclusiveLock: this is the
 		 * lock level REPACK (CONCURRENTLY) itself uses for the bulk of its
 		 * work (see RepackLockLevel() in repack.c), since we always
-		 * request CLUOPT_CONCURRENT below.
+		 * request CLUOPT_CONCURRENT below.  cluster_rel() locks the TOAST
+		 * the same way; taking it here first lets it wait as long.
 		 */
+		SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_SESSION);
 		rel = try_relation_open(relid, ShareUpdateExclusiveLock);
+		if (rel != NULL && OidIsValid(rel->rd_rel->reltoastrelid))
+			LockRelationOid(rel->rd_rel->reltoastrelid,
+							ShareUpdateExclusiveLock);
+		SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+						PGC_SUSET, PGC_S_SESSION);
+		first_locks_held = true;
 
 		if (rel == NULL)
 			ereport(LOG,
@@ -1604,6 +1652,14 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 			ereport(LOG,
 					(errmsg("dbblue repack launcher: skipping \"%s.%s\": not a plain table or materialized view",
 							schema, table)));
+		}
+		else if (repack_lock_has_waiters(rel))
+		{
+			relation_close(rel, ShareUpdateExclusiveLock);
+			ereport(LOG,
+					(errmsg("dbblue repack launcher: postponing \"%s.%s\": another session is waiting for a lock on it",
+							schema, table),
+					 errdetail("It will be tried again at the next check.")));
 		}
 		else
 		{
@@ -1682,9 +1738,17 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 			analyze_params.options = VACOPT_ANALYZE;
 			analyze_params.log_analyze_min_duration = -1;
 
+			/*
+			 * Autovacuum, which was cancelled for the repack, often comes
+			 * straight back to the table: wait for it as for the first
+			 * locks, so it is cancelled rather than this ANALYZE.
+			 */
+			SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_SESSION);
 			PushActiveSnapshot(GetTransactionSnapshot());
 			analyze_rel(relid, NULL, &analyze_params, NIL, false, NULL);
 			PopActiveSnapshot();
+			SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+							PGC_SUSET, PGC_S_SESSION);
 
 			success = true;
 		}
@@ -1704,12 +1768,27 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 		FlushErrorState();
 		AbortOutOfAnyTransaction();
 		MemoryContextSwitchTo(launcher_cxt);
+		SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+						PGC_SUSET, PGC_S_SESSION);
 
 		if (repacked)
 			ereport(WARNING,
 					(errmsg("dbblue repack launcher: post-repack ANALYZE of \"%s.%s\" failed: %s",
 							schema, table, edata->message),
 					 errdetail("The repack itself committed; statistics will be refreshed by the next autovacuum analyze.")));
+		else if (!first_locks_held &&
+				 edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		{
+			/*
+			 * Nothing was started, so this is not a failure: the table is
+			 * simply tried again at the next check.  An autovacuum that
+			 * prevents wraparound, which is never cancelled, ends here.
+			 */
+			ereport(LOG,
+					(errmsg("dbblue repack launcher: postponing \"%s.%s\": another process held a lock on it for more than %d ms",
+							schema, table, first_lock_timeout),
+					 errdetail("It will be tried again at the next check.")));
+		}
 		else
 		{
 			if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
@@ -1733,6 +1812,24 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	return success;
+}
+
+/*
+ * repack_lock_has_waiters
+ *		Is another session waiting for a lock that conflicts with our
+ *		ShareUpdateExclusiveLock on the table or its TOAST?  Both are held.
+ */
+static bool
+repack_lock_has_waiters(Relation rel)
+{
+	LOCKTAG		tag;
+
+	if (LockHasWaitersRelation(rel, ShareUpdateExclusiveLock))
+		return true;
+	if (!OidIsValid(rel->rd_rel->reltoastrelid))
+		return false;
+	SET_LOCKTAG_RELATION(tag, MyDatabaseId, rel->rd_rel->reltoastrelid);
+	return LockHasWaiters(&tag, ShareUpdateExclusiveLock, false);
 }
 
 /*
