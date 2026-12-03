@@ -370,9 +370,9 @@ check_dbblue_pinner_database(char **newval, void **extra, GucSource source)
 
 	return true;
 }
-int			DBBluePinner_check_interval = 0;
+int			DBBluePinner_check_interval = 30;
 int			DBBluePinner_max_pin_percent = 35;
-int			DBBluePinner_min_access_count = 100;
+int			DBBluePinner_min_access_count = 0;
 
 /* local state for LockBufferForCleanup */
 static BufferDesc *PinCountWaitBuf = NULL;
