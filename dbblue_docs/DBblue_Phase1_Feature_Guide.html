@@ -661,7 +661,7 @@ WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
   </div>
   <div class="use">
     <h4>How to use it</h4>
-<pre>ALTER ROLE analyst SET dbblue_safe_mode = on;
+<pre>ALTER ROLE analyst SET dbblue_safe_mode = on;            <span class="c">-- as a superuser; applies from the next login</span>
 ALTER ROLE analyst SET dbblue_safe_mode_truncate = on;   <span class="c">-- optional</span>
 
 DELETE FROM res_partner;
@@ -671,7 +671,7 @@ UPDATE res_partner p SET phone = i.phone
   FROM partner_import i WHERE i.partner_id = 42;   <span class="c">-- forgot: AND p.id = i.partner_id</span>
 <span class="o">ERROR:  UPDATE would change every row of "res_partner" because dbblue_safe_mode is enabled</span></pre>
   </div>
-  <p class="note"><b>Good to know:</b> it guards against mistakes; it is not a security control, and a condition that matches every row without being obviously true still passes. Don't enable it for the Odoo application's own role: Odoo deliberately runs some whole-table updates, for example when it neutralizes a copied database.</p>
+  <p class="note"><b>Good to know:</b> a session that is already open, such as a pgAdmin window left logged in, keeps running without safe mode until it reconnects; check with <code>SHOW dbblue_safe_mode</code> in that session. It guards against mistakes; it is not a security control, and a condition that matches every row without being obviously true still passes. Don't enable it for the Odoo application's own role: Odoo deliberately runs some whole-table updates, for example when it neutralizes a copied database.</p>
 </section>
 
 <!-- ===================== GROUP 3 ===================== -->
