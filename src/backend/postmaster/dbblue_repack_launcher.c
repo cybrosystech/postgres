@@ -17,6 +17,9 @@
  * from pg_stats.  This catches physical file-size bloat that VACUUM
  * already reclaimed into free space but never shrank on disk -- unlike
  * autovacuum's dead-tuple ratio, which would never flag such a table.
+ * The table's TOAST relation is counted in the same ratio (see
+ * load_bloat_candidates()), since REPACK rewrites it too and that is where
+ * the long values of HTML- and text-heavy tables live.
  * Last-repack-time is persisted in public.dbblue_repack_history, keyed by
  * (schema_name, table_name) rather than relid, so cooldown tracking
  * survives a DROP+CREATE of the same logical table, not just a rename.
@@ -84,6 +87,7 @@
 #endif
 
 #include "access/heapam.h"
+#include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
@@ -1193,6 +1197,33 @@ load_bloat_candidates(List *specs)
 			pgstat_report_activity(STATE_IDLE, NULL);
 			return NIL;
 	}
+	/*
+	 * The TOAST relation's size, and how many live chunks it holds (columns
+	 * 10 and 11).  The chunk count is the larger of pg_class.reltuples, set
+	 * by the TOAST's last VACUUM, and the statistics' n_live_tup, which also
+	 * follows inserts and deletes since then.  Either alone can read far too
+	 * low, which would make a healthy TOAST look bloated: n_live_tup is 0
+	 * after a crash or pg_stat_reset(), and read 0 with 12,000 live chunks
+	 * right after a DELETE and a VACUUM run together; reltuples misses the
+	 * chunks inserted since the last VACUUM, such as a mass mailing not yet
+	 * sent.  Taking the larger only errs towards not repacking: after a mass
+	 * delete the repack waits until autovacuum has vacuumed the TOAST.  A
+	 * TOAST never vacuumed (reltuples -1) gives NULL and is left out, as it
+	 * always used to be.
+	 */
+#define TOAST_COLUMNS \
+	"       COALESCE((SELECT pg_catalog.pg_relation_size(c3.reltoastrelid)" \
+	"                 FROM pg_catalog.pg_class c3" \
+	"                 WHERE c3.oid = r.relid AND c3.reltoastrelid <> 0), 0) /" \
+	"        current_setting('block_size')::bigint AS toast_pages," \
+	"       (SELECT GREATEST(t3.reltuples::float8," \
+	"                        COALESCE(ts.n_live_tup, 0)::float8)::bigint" \
+	"          FROM pg_catalog.pg_class c3" \
+	"          JOIN pg_catalog.pg_class t3 ON t3.oid = c3.reltoastrelid" \
+	"          LEFT JOIN pg_catalog.pg_stat_all_tables ts ON ts.relid = t3.oid" \
+	"         WHERE c3.oid = r.relid AND t3.reltuples >= 0)" \
+	"           AS toast_live_chunks"
+
 	ret = SPI_execute_with_args(have_history ?
 							   "WITH named AS ("
 							   "  SELECT w.nspname, w.relname, c.oid AS relid, c.relkind"
@@ -1229,7 +1260,8 @@ load_bloat_candidates(List *specs)
 							   "       COALESCE((SELECT o.option_value::int"
 							   "                 FROM pg_catalog.pg_class c2,"
 							   "                      pg_catalog.pg_options_to_table(c2.reloptions) o"
-							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100)"
+							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100),"
+							   TOAST_COLUMNS
 							   " FROM resolved r"
 							   " LEFT JOIN pg_stat_user_tables t ON t.relid = r.relid"
 							   " LEFT JOIN public.dbblue_repack_history h"
@@ -1271,10 +1303,12 @@ load_bloat_candidates(List *specs)
 							   "       COALESCE((SELECT o.option_value::int"
 							   "                 FROM pg_catalog.pg_class c2,"
 							   "                      pg_catalog.pg_options_to_table(c2.reloptions) o"
-							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100)"
+							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100),"
+							   TOAST_COLUMNS
 							   " FROM resolved r"
 							   " LEFT JOIN pg_stat_user_tables t ON t.relid = r.relid",
 							   2, argtypes, values, NULL, false, 0);
+#undef TOAST_COLUMNS
 
 	if (ret != SPI_OK_SELECT)
 		ereport(WARNING,
@@ -1317,6 +1351,9 @@ load_bloat_candidates(List *specs)
 				int64		n_live_tup;
 				int64		sum_width;
 				int32		fillfactor;
+				int64		toast_pages;
+				int64		toast_live_chunks;
+				bool		toast_known;
 
 				d = SPI_getbinval(tuple, tupdesc, 4, &isnull);
 				relpages = isnull ? 0 : DatumGetInt32(d);
@@ -1330,8 +1367,21 @@ load_bloat_candidates(List *specs)
 				cand->last_failed_at = isnull ? 0 : DatumGetTimestampTz(d);
 				d = SPI_getbinval(tuple, tupdesc, 9, &isnull);
 				fillfactor = isnull ? 100 : DatumGetInt32(d);
+				d = SPI_getbinval(tuple, tupdesc, 10, &isnull);
+				toast_pages = isnull ? 0 : DatumGetInt64(d);
+				d = SPI_getbinval(tuple, tupdesc, 11, &isnull);
+				toast_live_chunks = isnull ? 0 : DatumGetInt64(d);
+				toast_known = !isnull;
 
-				if (relpages >= DBBLUE_REPACK_MIN_RELPAGES && n_live_tup > 0)
+				/*
+				 * Without a trusted chunk count the TOAST is left out of the
+				 * ratio, size and all, rather than counted as all bloat.
+				 */
+				if (!toast_known)
+					toast_pages = 0;
+
+				if (relpages + toast_pages >= DBBLUE_REPACK_MIN_RELPAGES &&
+					n_live_tup > 0)
 				{
 					double		avg_row_width = (sum_width > 0) ?
 						(double) sum_width : DBBLUE_REPACK_FALLBACK_AVG_ROW_WIDTH;
@@ -1350,13 +1400,34 @@ load_bloat_candidates(List *specs)
 					double		rows_per_page = usable_bytes /
 						(avg_row_width + DBBLUE_REPACK_TUPLE_OVERHEAD);
 					int64		ideal_pages;
+					int64		ideal_toast_pages;
 
 					if (rows_per_page < 1.0)
 						rows_per_page = 1.0;
 
 					ideal_pages = (int64) ceil((double) n_live_tup / rows_per_page);
-					if (ideal_pages > 0)
-						cand->bloat_ratio = (double) relpages / (double) ideal_pages;
+
+					/*
+					 * Long values -- mail bodies, HTML fields, attachment
+					 * text -- live in the TOAST relation, which REPACK
+					 * rewrites with the table.  Measuring the main table
+					 * alone, a table whose waste was all there (593 MB of
+					 * TOAST, 68% free, after Odoo's mail was cleaned up)
+					 * measured 1.09 and was never repacked; and the
+					 * fillfactor map keeps the main table compact while
+					 * the TOAST grows.  A full page holds
+					 * EXTERN_TUPLES_PER_PAGE chunks; a value's last chunk
+					 * is usually shorter, so more fit, and this errs
+					 * towards not repacking.  pg_stats cannot help here:
+					 * a value stored in TOAST counts in avg_width only as
+					 * the pointer left in the main table.
+					 */
+					ideal_toast_pages = (int64) ceil((double) toast_live_chunks /
+													 EXTERN_TUPLES_PER_PAGE);
+
+					if (ideal_pages + ideal_toast_pages > 0)
+						cand->bloat_ratio = (double) (relpages + toast_pages) /
+							(double) (ideal_pages + ideal_toast_pages);
 				}
 			}
 
