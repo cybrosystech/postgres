@@ -27,12 +27,15 @@ CREATE TABLE res_partner (id int PRIMARY KEY, name text);
 CREATE TABLE res_users (id int PRIMARY KEY, partner_id int);
 INSERT INTO res_partner VALUES (7, 'Audit Tester');
 INSERT INTO res_users VALUES (7, 7);
-CREATE TABLE dap_t (id int PRIMARY KEY, v int, create_uid int, write_uid int);
+CREATE TABLE dap_t (id int PRIMARY KEY, v int, create_uid int, write_uid int,
+                    write_date timestamp);
 GRANT ALL ON dap_t TO regress_dap_user;
 INSERT INTO dap_t VALUES (1, 10, 7, 7);
 SET dbblue_audit_tables = 'public.dap_t';
--- (1) Benign: the audited UPDATE records the resolved actor name.
-UPDATE dap_t SET v = 20 WHERE id = 1;
+-- (1) Benign: the audited UPDATE records the resolved actor name.  It stamps
+-- write_uid and write_date as Odoo's ORM does; see dbblue_audit_actor.
+UPDATE dap_t SET v = 20, write_uid = 7, write_date = now() AT TIME ZONE 'UTC'
+  WHERE id = 1;
 SELECT dml_op, odoo_changed_by
   FROM dbblue.dbblue_audit_log WHERE rel_name = 'dap_t' ORDER BY id;
  dml_op | odoo_changed_by 
