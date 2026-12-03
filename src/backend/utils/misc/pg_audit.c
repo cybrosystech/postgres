@@ -2666,6 +2666,56 @@ audit_get_int_attr(HeapTuple tup, TupleDesc tupdesc, const char *attname,
 }
 
 /* ----------------------------------------------------------------
+ * audit_row_stamped_now
+ *
+ * True when the row's write_date is this transaction's start time.  That is
+ * what Odoo's ORM writes there, with write_uid, on every create and write,
+ * recomputed fields included: cr.now(), the transaction's now() in UTC, in
+ * a timestamp without time zone.  Odoo code that changes rows with plain
+ * SQL, such as the partner merge wizard, sets neither, so write_uid then
+ * still names whoever last edited the row through the ORM, not the user
+ * acting now.  Comparing with the old row's write_date instead would also
+ * reject a legitimate second write of a row in one transaction, such as a
+ * create followed by a recompute, where both carry the same timestamp.  No
+ * write_date column, or a NULL, counts as not stamped.
+ * ---------------------------------------------------------------- */
+static bool
+audit_row_stamped_now(HeapTuple tup, TupleDesc tupdesc)
+{
+   int         i;
+
+   if (tup == NULL || tupdesc == NULL)
+       return false;
+
+   for (i = 0; i < tupdesc->natts; i++)
+   {
+       Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+       Datum       value;
+       bool        isnull;
+
+       if (att->attisdropped)
+           continue;
+       if (strcmp(NameStr(att->attname), "write_date") != 0)
+           continue;
+       if (att->atttypid != TIMESTAMPOID)
+           return false;
+
+       value = heap_getattr(tup, i + 1, tupdesc, &isnull);
+       if (isnull)
+           return false;
+
+       /*
+        * A timestamp holding UTC wall-clock time has the same internal
+        * value as the timestamptz of that instant.
+        */
+       return DatumGetTimestamp(value) ==
+           (Timestamp) GetCurrentTransactionStartTimestamp();
+   }
+
+   return false;
+}
+
+/* ----------------------------------------------------------------
  * odoo_schema_is_present
  *
  * One probe for the tables and columns the join needs (see
@@ -2967,11 +3017,19 @@ audit_write_row(const char *table_name, const char *operation,
     * database is not told who deletes, so that is left empty; the last
     * editor remains visible in old_data.  create_uid is still recorded: it
     * is true whatever the operation.
+    *
+    * Nor for an INSERT or UPDATE that did not stamp the row, which is how
+    * Odoo code using plain SQL changes it: the partner merge wizard moved
+    * Alice's merge onto sale orders that the audit then said Bob changed.
+    * Only a row whose write_date is this transaction's carries the acting
+    * user's write_uid (audit_row_stamped_now()); otherwise the Odoo user is
+    * left empty, as for a DELETE, and the row's write_uid stays in the data.
     */
    have_create_uid = audit_get_int_attr(actor_tuple, tupdesc, "create_uid",
                                         &create_uid);
    have_write_uid = strcmp(operation, "DELETE") != 0 &&
-       audit_get_int_attr(actor_tuple, tupdesc, "write_uid", &write_uid);
+       audit_get_int_attr(actor_tuple, tupdesc, "write_uid", &write_uid) &&
+       audit_row_stamped_now(actor_tuple, tupdesc);
 
    /*
     * Resolve the Odoo actor names here, BEFORE elevating -- so the lookup
