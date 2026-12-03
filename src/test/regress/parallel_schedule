@@ -170,6 +170,11 @@ test: dbblue_audit_owner
 # plus a dropped dbblue schema; run alone.
 test: dbblue_audit_crosspart
 
+# DBblue: dbblue_audit_exclude_columns masks a bare column name in every
+# audited table, keeps the qualified forms, and refuses entries that can never
+# match.  Self-contained, dae_ objects plus a dropped dbblue schema; run alone.
+test: dbblue_audit_exclude
+
 # DBblue: fillfactor map is validated by a check hook (malformed value rejected
 # at SET), and applied to a matching CREATE TABLE.  Self-contained, dff_ objects.
 test: dbblue_fillfactor
