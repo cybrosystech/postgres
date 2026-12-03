@@ -49,6 +49,20 @@ RESET enable_seqscan;
 INSERT INTO rpk_index VALUES (1001, 'new');
 SELECT count(*) FROM rpk_index;
 DROP TABLE rpk_index;
+-- Verify that REPACK (CONCURRENTLY) can rebuild an exclusion constraint index
+-- using parallel workers
+SET max_parallel_maintenance_workers = 2;
+CREATE TABLE rpk_excl (
+	id int PRIMARY KEY,
+	a int,
+	EXCLUDE USING btree (a WITH =)
+) WITH (parallel_workers = 2);
+INSERT INTO rpk_excl VALUES (1, 10), (2, 20);
+REPACK (CONCURRENTLY) rpk_excl;
+SELECT id, a FROM rpk_excl ORDER BY id;
+INSERT INTO rpk_excl VALUES (3, 10);
+DROP TABLE rpk_excl;
+RESET max_parallel_maintenance_workers;
 
 -- Verify handling of !indisready indexes
 CREATE TABLE repack_conc_invidx (i int PRIMARY KEY, j int);
