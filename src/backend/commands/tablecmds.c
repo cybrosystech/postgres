@@ -375,7 +375,7 @@ typedef enum addFkConstraintSides
 	((child_is_partition) ? DEPENDENCY_AUTO : DEPENDENCY_NORMAL)
 
 static void truncate_check_rel(Oid relid, Form_pg_class reltuple);
-static void dbblue_safe_mode_check_truncate(List *rels);
+static void dbblue_safe_mode_check_truncate(Relation rel);
 static void truncate_check_perms(Oid relid, Form_pg_class reltuple);
 static void truncate_check_activity(Relation rel);
 static void RangeVarCallbackForTruncate(const RangeVar *relation,
@@ -2014,8 +2014,15 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
  */
 /*
  * dbblue_safe_mode_check_truncate
- *		Refuse a TRUNCATE that would remove rows, when dbblue_safe_mode and
- *		dbblue_safe_mode_truncate are both on.
+ *		Refuse a TRUNCATE that would remove rows from rel, when dbblue_safe_mode
+ *		and dbblue_safe_mode_truncate are both on.
+ *
+ * Called on each table as soon as it is opened, as the stock checks are, so a
+ * refused TRUNCATE stops at the first table with data.  Checking only once
+ * every table was locked made TRUNCATE res_partner CASCADE, sure to be
+ * refused, first take an exclusive lock on each of the 53 Odoo tables that
+ * reference res_partner, waiting for any busy one while Odoo was blocked on
+ * those already locked, and end in a lock timeout rather than the refusal.
  *
  * TRUNCATE is outside safe mode unless dbblue_safe_mode_truncate is on, like
  * MySQL's safe updates: safe mode catches a forgotten WHERE clause, and a
@@ -2027,43 +2034,36 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
  * as having data even if every row was deleted.
  */
 static void
-dbblue_safe_mode_check_truncate(List *rels)
+dbblue_safe_mode_check_truncate(Relation rel)
 {
-	ListCell   *cell;
-
 	if (!dbblue_safe_mode || !dbblue_safe_mode_truncate)
 		return;
 
-	foreach(cell, rels)
-	{
-		Relation	rel = (Relation) lfirst(cell);
+	/* A partitioned table stores no rows; its partitions are checked too. */
+	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		return;
 
-		/* A partitioned table stores no rows; its partitions are listed too. */
-		if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
-			continue;
+	/*
+	 * Nor is a temporary table guarded; see
+	 * dbblue_safe_mode_ignores_relation().
+	 */
+	if (dbblue_safe_mode_ignores_relation(RelationGetRelid(rel)))
+		return;
 
-		/*
-		 * Nor is a temporary table guarded; see
-		 * dbblue_safe_mode_ignores_relation().
-		 */
-		if (dbblue_safe_mode_ignores_relation(RelationGetRelid(rel)))
-			continue;
+	/*
+	 * Nothing to lose in a table without pages.  A foreign table's data
+	 * cannot be inspected here, so it counts as having data.
+	 */
+	if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind) &&
+		RelationGetNumberOfBlocks(rel) == 0)
+		return;
 
-		/*
-		 * Nothing to lose in a table without pages.  A foreign table's data
-		 * cannot be inspected here, so it counts as having data.
-		 */
-		if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind) &&
-			RelationGetNumberOfBlocks(rel) == 0)
-			continue;
-
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("TRUNCATE of table \"%s\" is not allowed because dbblue_safe_mode_truncate is enabled",
-					   RelationGetRelationName(rel)),
-				errdetail("The table contains data, and TRUNCATE removes every row."),
-				errhint("Use DELETE with a WHERE clause selecting the rows to remove, or ask a superuser to turn dbblue_safe_mode_truncate off."));
-	}
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("TRUNCATE of table \"%s\" is not allowed because dbblue_safe_mode_truncate is enabled",
+				   RelationGetRelationName(rel)),
+			errdetail("The table contains data, and TRUNCATE removes every row."),
+			errhint("Use DELETE with a WHERE clause selecting the rows to remove, or ask a superuser to turn dbblue_safe_mode_truncate off."));
 }
 
 void
@@ -2101,6 +2101,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 		 * but other checks with the now-opened Relation remain.
 		 */
 		truncate_check_activity(rel);
+		dbblue_safe_mode_check_truncate(rel);
 
 		rels = lappend(rels, rel);
 		relids = lappend_oid(relids, myrelid);
@@ -2149,6 +2150,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 				 */
 				truncate_check_rel(RelationGetRelid(rel), rel->rd_rel);
 				truncate_check_activity(rel);
+				dbblue_safe_mode_check_truncate(rel);
 
 				rels = lappend(rels, rel);
 				relids = lappend_oid(relids, childrelid);
@@ -2240,6 +2242,16 @@ ExecuteTruncateGuts(List *explicit_rels,
 				truncate_check_rel(relid, rel->rd_rel);
 				truncate_check_perms(relid, rel->rd_rel);
 				truncate_check_activity(rel);
+
+				/*
+				 * dbblue: safe mode's TRUNCATE guard, here as each table is
+				 * opened, as ExecuteTruncate() does for the tables named.
+				 * Not for a TRUNCATE replayed by logical replication
+				 * (check_safe_mode is false there): the publisher already
+				 * ran it.
+				 */
+				if (check_safe_mode)
+					dbblue_safe_mode_check_truncate(rel);
 				rels = lappend(rels, rel);
 				relids = lappend_oid(relids, relid);
 
@@ -2249,15 +2261,6 @@ ExecuteTruncateGuts(List *explicit_rels,
 			}
 		}
 	}
-
-	/*
-	 * dbblue: safe mode's TRUNCATE guard, on every table being truncated --
-	 * partitions and inheritance children, and those CASCADE just pulled in.
-	 * Not for a TRUNCATE replayed by logical replication (check_safe_mode is
-	 * false there): the publisher already ran it.
-	 */
-	if (check_safe_mode)
-		dbblue_safe_mode_check_truncate(rels);
 
 	/*
 	 * Check foreign key references.  In CASCADE mode, this should be

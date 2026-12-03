@@ -176,6 +176,12 @@ TRUNCATE dsu_tr_ref CASCADE;	-- empty, but cascades to dsu_tr_fk: refused
 SELECT (SELECT count(*) FROM dsu_tr) AS tr,
        (SELECT count(*) FROM dsu_tr_parent) AS parent,
        (SELECT count(*) FROM dsu_tr_fk) AS fk;
+-- A named table with data is refused before CASCADE opens, and exclusively
+-- locks, the tables that reference it: no "truncate cascades" notice.
+INSERT INTO dsu_tr_ref VALUES (1);
+SET client_min_messages = notice;
+TRUNCATE dsu_tr_ref CASCADE;	-- has data: refused at once
+SET client_min_messages = warning;
 
 -- it only acts together with dbblue_safe_mode
 SET dbblue_safe_mode = off;
