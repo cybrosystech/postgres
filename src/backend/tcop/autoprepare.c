@@ -168,6 +168,10 @@ typedef struct AutoprepareEntry
 	uint32		normal_plans;
 	double		reuse_plan_total_ms;	/* GetCachedPlan() on every reuse */
 	uint32		reuse_plans;
+	double		check_total_ms;	/* autoprepare's own shape check on every
+								 * reuse (re-parameterize, equal(), extract) */
+	uint64		retry_at;		/* declined as useless: aprep_clock at which
+								 * to try the shape again; 0 = never */
 	double		reuse;			/* decaying reuse count, as of last_used */
 	uint64		last_used;		/* aprep_clock at the last reuse */
 	uint64		first_seen;		/* aprep_clock when the entry was created */
@@ -213,6 +217,9 @@ static int	aprep_num_fixed = 0;
 static Size aprep_total_bytes = 0;
 static uint64 aprep_memory_evictions = 0;
 
+/* Promoted shapes given up because reusing the plan saved nothing. */
+static uint64 aprep_useless_demotions = 0;
+
 /*
  * Statement clock: +1 per statement consulted.  Reuse counts decay by half
  * every APREP_REUSE_HALF_LIFE ticks, so a plan that was hot long ago loses to
@@ -240,6 +247,24 @@ static uint64 aprep_clock = 0;
  * generic plan, could be evicted before it gets the chance.
  */
 #define APREP_SCORE_MATURE_HITS	5
+
+/*
+ * A promoted shape whose plancache keeps choosing a custom plan saves no
+ * planning (each reuse re-plans) yet still pays autoprepare's own shape check
+ * on every statement.  After this many reuses -- the plancache's 5 forced
+ * custom plans plus a margin -- AutoprepareConsult() compares the measured
+ * cost of a reuse with a normal planning run and gives the shape up if reuse
+ * is no cheaper; see aprep_reuse_saves_nothing().
+ */
+#define APREP_USELESS_MIN_REUSES	20
+
+/*
+ * A shape given up that way is tried again after this many statements, since
+ * data growth or fresh statistics can make the generic plan worth using
+ * later.  The retry costs APREP_USELESS_MIN_REUSES slightly slower statements
+ * for a shape that is still stuck, once per this many statements.
+ */
+#define APREP_USELESS_RETRY_STATEMENTS	100000
 
 /* Sighting-count sketch; see aprep_sketch_add(). */
 #define APREP_SKETCH_ROWS		4
@@ -1346,6 +1371,52 @@ AutoprepareNoteReuseTime(double plan_ms)
 }
 
 
+/*
+ * aprep_reuse_saves_nothing
+ *		Does reusing this entry's plan save no planning time?
+ *
+ * Reuse costs GetCachedPlan() plus autoprepare's own shape check.  Two
+ * signs say it is not worth that:
+ *
+ *	- The plancache has built a custom plan for nearly every reuse
+ *	  (num_custom_plans against num_generic_plans).  A custom plan is a full
+ *	  planning run, so there is no saving at all, and the check is overhead.
+ *	  This is the exact signal; it is what happens when the generic plan is
+ *	  estimated much costlier than the custom ones.
+ *	- The measured average cost of a reuse (GetCachedPlan() plus the check)
+ *	  reaches the fastest normal planning time seen (plan_ms).  This also
+ *	  catches shapes so cheap to plan that the check alone costs as much as
+ *	  planning.  plan_ms is a minimum over the first sightings, which are often
+ *	  cold, so this test alone is too lenient to find the first case.
+ *
+ * Judged only once a shape has been reused APREP_USELESS_MIN_REUSES times:
+ * the plancache always builds custom plans for the first 5 reuses, whatever
+ * the costs.
+ */
+static bool
+aprep_reuse_saves_nothing(AutoprepareEntry *entry)
+{
+	CachedPlanSource *ps = entry->plansource;
+	int64		custom;
+	int64		total;
+
+	if (entry->reuse_plans < APREP_USELESS_MIN_REUSES || ps == NULL)
+		return false;
+
+	custom = ps->num_custom_plans;
+	total = custom + ps->num_generic_plans;
+	if (total > 0 && custom * 10 >= total * 9)
+		return true;
+
+	if (entry->plan_ms > 0 &&
+		(entry->reuse_plan_total_ms + entry->check_total_ms) /
+		entry->reuse_plans >= entry->plan_ms)
+		return true;
+
+	return false;
+}
+
+
 /* ----------------------------------------------------------------
  *		main entry point
  * ---------------------------------------------------------------- */
@@ -1558,6 +1629,8 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		entry->normal_plans = 0;
 		entry->reuse_plan_total_ms = 0;
 		entry->reuse_plans = 0;
+		entry->check_total_ms = 0;
+		entry->retry_at = 0;
 		entry->build_ms = 0;
 		entry->reuse = 0;
 		entry->last_used = aprep_clock;
@@ -1576,8 +1649,26 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		Query	   *ipquery;
 		Oid		   *itypes = NULL;
 		int			inparams = 0;
+		instr_time	check_start;
+		instr_time	check_time;
 
 		entry->seen_count++;
+
+		/*
+		 * Reusing this plan has cost no less than planning afresh: give the
+		 * shape up (it stays as a declined marker) and plan this statement
+		 * normally.  Safe here: no entry is in use.
+		 */
+		if (aprep_reuse_saves_nothing(entry))
+		{
+			aprep_useless_demotions++;
+			aprep_demote_to_declined(entry);
+			entry->retry_at = aprep_clock + APREP_USELESS_RETRY_STATEMENTS;
+			aprep_note_fp = fp;		/* planned normally: time it */
+			return APREP_MISS;
+		}
+
+		INSTR_TIME_SET_CURRENT(check_start);
 
 		/*
 		 * Comprehensive collision guard.  Our hash key is Query->queryId (the
@@ -1637,6 +1728,10 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 			return APREP_MISS;	/* divergence -> plan normally */
 		}
 
+		INSTR_TIME_SET_CURRENT(check_time);
+		INSTR_TIME_SUBTRACT(check_time, check_start);
+		entry->check_total_ms += INSTR_TIME_GET_MILLISEC(check_time);
+
 		*plansource_out = entry->plansource;
 		*boundParams_out = boundParams;
 		aprep_hits++;
@@ -1648,6 +1743,17 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 	/* ---- known-uncacheable shape: never re-attempt the build ---- */
 	if (entry->declined)
 	{
+		/*
+		 * Given up as useless long enough ago: forget the marker and look the
+		 * statement up again.  Its earlier sightings are still in the sketch,
+		 * so it is promoted again at once if it qualifies, and judged afresh.
+		 */
+		if (entry->retry_at != 0 && aprep_clock >= entry->retry_at)
+		{
+			aprep_remove_entry(entry);
+			return AutoprepareConsult(analyzed_query, query_string,
+									  plansource_out, boundParams_out);
+		}
 		aprep_note_reuse(entry);	/* a build attempt saved */
 		aprep_note_fp = fp;		/* planned normally: time it */
 		return APREP_MISS;
@@ -1961,6 +2067,7 @@ typedef struct AprepMsgSummary
 	uint64		cached_bytes;	/* memory held by all cached plans */
 	uint64		memory_evictions;	/* entries dropped for the memory budget */
 	uint64		stale_dropped;	/* entries dropped: their table changed */
+	uint64		useless_demotions;	/* given up: reuse saved no planning */
 } AprepMsgSummary;
 
 typedef struct AprepMsgShape
@@ -2111,6 +2218,7 @@ aprep_fill_summary(AprepMsgSummary *s)
 	s->cached_bytes = aprep_total_bytes;
 	s->memory_evictions = aprep_memory_evictions;
 	s->stale_dropped = aprep_stale_dropped;
+	s->useless_demotions = aprep_useless_demotions;
 
 	if (autoprepare_table == NULL)
 		return;
@@ -2851,7 +2959,7 @@ ProcessLogAutoprepareShapesInterrupt(void)
 						s.enabled ? "on" : "off",
 						(long long) s.promoted, (long long) s.tracking,
 						(long long) s.declined),
-				 errdetail("At most %d promoted or declined entries.  Since backend start: %llu hits, %llu reuse fallbacks, %llu promotions, %llu declines, %llu tracking entries evicted, %llu cached entries evicted, %llu statements not tracked because the limit was reached.",
+				 errdetail("At most %d promoted or declined entries.  Since backend start: %llu hits, %llu reuse fallbacks, %llu promotions, %llu declines, %llu tracking entries evicted, %llu cached entries evicted, %llu statements not tracked because the limit was reached, %llu shapes given up because reusing the plan saved no planning.",
 						   s.fixed_cap,
 						   (unsigned long long) s.hits,
 						   (unsigned long long) s.fallbacks,
@@ -2859,7 +2967,8 @@ ProcessLogAutoprepareShapesInterrupt(void)
 						   (unsigned long long) s.declines,
 						   (unsigned long long) s.tracking_evictions,
 						   (unsigned long long) s.fixed_evictions,
-						   (unsigned long long) s.rejected_full)));
+						   (unsigned long long) s.rejected_full,
+						   (unsigned long long) s.useless_demotions)));
 
 		if (autoprepare_table != NULL)
 		{
