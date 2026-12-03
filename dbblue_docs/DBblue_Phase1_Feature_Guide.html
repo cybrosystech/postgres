@@ -780,7 +780,7 @@ SELECT table_name, last_repack_at, round(last_bloat_ratio::numeric, 2) AS bloat_
        repack_count
 FROM public.dbblue_repack_history ORDER BY last_repack_at DESC NULLS LAST;</pre>
   </div>
-  <p class="note"><b>Good to know:</b> only the tables you list are repacked, and each needs a primary key. Write names as in SQL: unquoted names are folded to lower case, so double-quote a name with capital letters. While it runs, a repack needs extra disk space about the size of the table's live data and indexes. Bloat is measured on the table's main data only, not on its indexes or on the TOAST data where long values such as HTML are kept. The history table is created in a database at its first repack, so the query above reports that it does not exist until then.</p>
+  <p class="note"><b>Good to know:</b> only the tables you list are repacked, and each needs a primary key. Write names as in SQL: unquoted names are folded to lower case, so double-quote a name with capital letters. While it runs, a repack needs extra disk space about the size of the table's live data and indexes. Bloat is measured on the table's main data only, not on its indexes or on the TOAST data where long values such as HTML are kept. The history table is created in a database at its first repack, so the query above reports that it does not exist until then. If a database is dropped, for example from Odoo's database manager, while a repack runs in another database, the log can show one <code>FATAL: database <i>N</i> does not exist</code> from a <code>dbblue repack worker</code>, where N is the dropped database's OID. It is harmless: nothing else is affected, and later checks leave that database out.</p>
 </section>
 
 <section class="feature">

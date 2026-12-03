@@ -550,6 +550,14 @@ repack_wait_for_worker(BackgroundWorkerHandle *handle, const RepackDatabase *db)
  * The worker decides for itself whether the feature is on there, so this
  * is called for every database repack_get_database_list() returned, not
  * only ones known to be enabled.
+ *
+ * Known limitation: the list is read once per cycle, and a cycle can take
+ * minutes while a repack runs in an earlier database.  A database dropped
+ * meanwhile is still visited: its worker fails to connect, with "FATAL:
+ * database N does not exist", which BGW_NEVER_RESTART turns into a single
+ * logged failure rather than a restart loop, and the next cycle's list
+ * leaves it out.  Re-checking pg_database just before starting each worker
+ * would avoid the message.
  */
 static void
 repack_scan_one_database(const RepackDatabase *db)
