@@ -758,7 +758,7 @@ WHERE indexname LIKE '%create_date_brin_idx';</pre>
   <div class="cols">
     <div>
       <h4>What it does</h4>
-      <p>VACUUM frees space inside a table but seldom shrinks the files, and VACUUM FULL locks the table for the whole rewrite. For the tables you list, DBblue measures bloat every 5 minutes. When a table is 1.5 times larger than its live data needs, it rewrites it with <code>REPACK (CONCURRENTLY)</code> while your application keeps reading and writing.</p>
+      <p>VACUUM frees space inside a table but seldom shrinks the files, and VACUUM FULL locks the table for the whole rewrite. For the tables you list, DBblue measures bloat every 5 minutes. When a table's main data is 1.5 times larger than its live rows need, it rewrites it with <code>REPACK (CONCURRENTLY)</code> while your application keeps reading and writing.</p>
     </div>
     <div>
       <h4>Highlights</h4>
@@ -780,7 +780,7 @@ SELECT table_name, last_repack_at, round(last_bloat_ratio::numeric, 2) AS bloat_
        repack_count
 FROM public.dbblue_repack_history ORDER BY last_repack_at DESC NULLS LAST;</pre>
   </div>
-  <p class="note"><b>Good to know:</b> only the tables you list are repacked, and each needs a primary key. While it runs, a repack needs extra disk space about the size of the table's live data and indexes.</p>
+  <p class="note"><b>Good to know:</b> only the tables you list are repacked, and each needs a primary key. Write names as in SQL: unquoted names are folded to lower case, so double-quote a name with capital letters. While it runs, a repack needs extra disk space about the size of the table's live data and indexes. Bloat is measured on the table's main data only, not on its indexes or on the TOAST data where long values such as HTML are kept. The history table is created in a database at its first repack, so the query above reports that it does not exist until then.</p>
 </section>
 
 <section class="feature">

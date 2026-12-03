@@ -10372,6 +10372,138 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
        </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-dbblue-repack-enabled" xreflabel="dbblue_repack_enabled">
+      <term><varname>dbblue_repack_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s automatic repack in a
+        database.  A background launcher wakes up every
+        <xref linkend="guc-dbblue-repack-naptime"/> and, in each database
+        where this is on, measures the bloat of the tables listed in
+        <xref linkend="guc-dbblue-repack-tables"/>.  A table whose bloat
+        exceeds <xref linkend="guc-dbblue-repack-threshold"/>, and that was
+        not repacked within <xref linkend="guc-dbblue-repack-min-interval"/>,
+        is rewritten with
+        <link linkend="sql-repack"><command>REPACK (CONCURRENTLY)</command></link>,
+        so the application can go on reading and writing it.  Each repack is
+        recorded in the table <literal>public.dbblue_repack_history</literal>
+        of that database, which is created at its first repack, not before.
+       </para>
+       <para>
+        Usually set per database, with <literal>ALTER DATABASE
+        <replaceable>name</replaceable> SET dbblue_repack_enabled = on</literal>,
+        which takes effect at the next check without a reload; a value set in
+        <filename>postgresql.conf</filename> or with
+        <command>ALTER SYSTEM</command> applies to databases that have no
+        setting of their own.  The default is <literal>off</literal>.  Only
+        superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-tables" xreflabel="dbblue_repack_tables">
+      <term><varname>dbblue_repack_tables</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_tables</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        A comma-separated list of the tables automatic repack considers, each
+        written as <literal><replaceable>schema</replaceable>.<replaceable>table</replaceable></literal>.
+        Names follow SQL rules: an unquoted name is folded to lower case, and
+        a name with upper-case letters or special characters must be
+        double-quoted, as in <literal>"Sales"."Orders"</literal>.  A
+        partitioned table stands for all of its partitions, which are
+        repacked one at a time.  The default is empty, so nothing is
+        repacked.  Only superusers and users with the appropriate
+        <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-threshold" xreflabel="dbblue_repack_threshold">
+      <term><varname>dbblue_repack_threshold</varname> (<type>floating point</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_threshold</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The bloat ratio at which a listed table is repacked: the table's size
+        on disk divided by an estimate of the size its live rows need, made
+        from the planner statistics (row count and average row width) and
+        the table's fillfactor.  <literal>1.0</literal> means no bloat; the
+        default, <literal>1.5</literal>, repacks a table once it is half as
+        large again as it needs to be.  Only the main table is measured, not
+        its indexes or its TOAST data, where long values such as HTML are
+        kept.  The estimate needs current statistics, which autovacuum
+        normally keeps up to date.  Only superusers and users with the
+        appropriate <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-min-interval" xreflabel="dbblue_repack_min_interval">
+      <term><varname>dbblue_repack_min_interval</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_min_interval</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The least time between two repacks of the same table, even if it
+        still looks bloated.  If this value is specified without units, it
+        is taken as seconds.  The default is one day
+        (<literal>1d</literal>).  Only superusers and users with the
+        appropriate <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-naptime" xreflabel="dbblue_repack_naptime">
+      <term><varname>dbblue_repack_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often automatic repack checks the listed tables.  If this value
+        is specified without units, it is taken as seconds.  The default is
+        five minutes (<literal>5min</literal>).  This parameter can only be
+        set in the <filename>postgresql.conf</filename> file or on the server
+        command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-database" xreflabel="dbblue_repack_database">
+      <term><varname>dbblue_repack_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Restricts automatic repack to one database.  When empty, the
+        default, every database where
+        <xref linkend="guc-dbblue-repack-enabled"/> is on is considered; when
+        set to a database name, only that database is, whatever the others'
+        <varname>dbblue_repack_enabled</varname> says.  Naming a database that
+        does not exist gives a warning, and nothing is repacked until it
+        exists.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command
+        line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
 

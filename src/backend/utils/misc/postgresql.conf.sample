@@ -819,6 +819,15 @@
 #autovacuum_vacuum_cost_limit = -1      # default vacuum cost limit for
                                         # autovacuum, -1 means use
                                         # vacuum_cost_limit
+#dbblue_repack_enabled = off            # rewrite bloated listed tables with
+                                        # REPACK (CONCURRENTLY); usually set
+                                        # per database with ALTER DATABASE
+#dbblue_repack_tables = ''              # comma-separated schema.table names
+#dbblue_repack_threshold = 1.5          # bloat ratio that triggers a repack
+#dbblue_repack_min_interval = 1d        # least time between two repacks of
+                                        # the same table
+#dbblue_repack_naptime = 5min           # time between bloat checks
+#dbblue_repack_database = ''            # '' = every database, or only this one
 
 # - Cost-Based Vacuum Delay -
 
