@@ -11460,10 +11460,12 @@ HINT:  Add a WHERE clause selecting the rows to change, or ask a superuser to tu
        <para>
         A <literal>WHERE</literal> clause that refers to the table's columns is
         accepted, as in <literal>UPDATE t SET ... FROM s WHERE t.id =
-        s.id</literal>, and so is any <literal>WHERE</literal> clause containing
-        a subquery, whose result cannot be judged in advance.  So a restriction
-        that matches every row without reducing to a constant is not detected,
-        such as <literal>WHERE (SELECT 1) = 1</literal> or
+        s.id</literal>, also when the reference is inside a subquery, as in
+        <literal>WHERE EXISTS (SELECT 1 FROM s WHERE s.t_id = t.id)</literal>.
+        A subquery that never mentions the table does not count, so
+        <literal>WHERE s.batch = (SELECT max(batch) FROM s)</literal> with the
+        join to <literal>t</literal> forgotten is refused.  A restriction that
+        refers to the table but matches every row is not detected, such as
         <literal>WHERE id IS NOT NULL</literal> on a column that is never null.
        </para>
 

@@ -137,8 +137,10 @@ dbblue_safe_mode_ignores_relation(Oid relid)
  *
  * That fold is necessarily incomplete: whether an arbitrary predicate matches
  * every row cannot be decided without running it, so anything that does not
- * reduce to a constant is allowed through -- "WHERE (SELECT 1) = 1" still
- * gets past.  This is a guard against changing every row by accident, not a
+ * reduce to a constant is allowed through here.  The check after rewriting
+ * also requires the restriction to mention the table (qual_reaches_result_rel),
+ * but "WHERE id IS NOT NULL" on a column that is never null still gets past.
+ * This is a guard against changing every row by accident, not a
  * sandbox against someone determined to do it deliberately; for that, do not
  * grant the privilege in the first place.
  *
@@ -516,14 +518,13 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * past the parse-time check -- rewriting keeps the user's WHERE clause but
  * re-points it at the view's own scan, leaving the delete target unfiltered.
  *
- * A restriction that itself contains a subquery is accepted without this
- * test, as documented: what a subquery selects cannot be judged in advance.
- * Only a subquery in the restriction counts, not one elsewhere in the
- * statement -- testing query->hasSubLinks here instead let a subquery in the
- * SET list or RETURNING switch the test off, so "UPDATE t SET v = (SELECT
- * ...) FROM s WHERE s.id = 1", which forgets to join s to t and changes every
- * row of t, got through while the same statement without the subquery was
- * refused.
+ * A subquery is no exception.  pull_varnos() also collects the target
+ * columns a subquery in the restriction refers to, so a correlated "EXISTS
+ * (SELECT 1 FROM s WHERE s.t_id = t.id)" counts; a subquery that never
+ * mentions the target narrows nothing, so "UPDATE t ... FROM s WHERE s.batch
+ * = (SELECT max(batch) FROM s)", which forgets to join s to t and changes
+ * every row of t, is refused like the same statement without the subquery.
+ * A subquery in the SET list or RETURNING makes no difference either.
  */
 static bool
 qual_reaches_result_rel(Query *query, Node *qual, bool before_view_expansion)
@@ -532,8 +533,6 @@ qual_reaches_result_rel(Query *query, Node *qual, bool before_view_expansion)
 
 	if (qual == NULL)
 		return false;
-	if (checkExprHasSubLink(qual))
-		return true;			/* cannot tell; assume it does */
 	if (query->resultRelation <= 0)
 		return true;
 

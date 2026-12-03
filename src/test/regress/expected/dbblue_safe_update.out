@@ -331,10 +331,10 @@ SELECT dsu_sqlstate('UPDATE dsu_acct SET bal = 0') AS no_where,
 
 RESET dbblue_safe_mode_truncate;
 RESET dbblue_safe_mode;
--- ---------- A subquery elsewhere does not hide an unrestricted target ----------
--- Only a subquery in the WHERE clause itself is accepted without checking that
--- the clause refers to the table being changed; one in the SET list or in
--- RETURNING is not, so a forgotten join is still caught.
+-- ---------- A subquery does not hide an unrestricted target ----------
+-- The WHERE clause must refer to the table being changed whether or not it,
+-- the SET list or RETURNING contains a subquery, so a forgotten join is still
+-- caught.  A reference to the table inside a subquery counts.
 CREATE TABLE dsu_src (id int, x int);
 INSERT INTO dsu_src VALUES (1, 1);
 SET dbblue_safe_mode = on;
@@ -342,9 +342,20 @@ UPDATE dsu_acct SET bal = (SELECT 7) FROM dsu_src WHERE dsu_src.id = 1;
 ERROR:  UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
 DELETE FROM dsu_acct WHERE now() > '2000-01-01' RETURNING (SELECT 1);
 ERROR:  DELETE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
--- a subquery in the WHERE clause is still accepted, and so is a proper join
+-- a forgotten join whose WHERE has a subquery, and a WHERE that is only one
+UPDATE dsu_acct SET bal = 0 FROM dsu_src
+  WHERE dsu_src.x = (SELECT max(x) FROM dsu_src);
+ERROR:  UPDATE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+DELETE FROM dsu_acct WHERE (SELECT 1) = 1;
+ERROR:  DELETE would change every row of "dsu_acct" because dbblue_safe_mode is enabled
+-- a rule that changes the whole table, reached with a subquery in the WHERE
+UPDATE dsu_vt SET flag = true WHERE id IN (SELECT 3);
+ERROR:  UPDATE would change every row of "dsu_t" because dbblue_safe_mode is enabled
+-- a subquery that refers to the table, or is compared with one of its
+-- columns, is accepted, and so is a proper join
 UPDATE dsu_acct SET bal = bal
   WHERE EXISTS (SELECT 1 FROM dsu_src WHERE dsu_src.id = dsu_acct.id);
+DELETE FROM dsu_acct WHERE id IN (SELECT id FROM dsu_src WHERE x = 99);
 UPDATE dsu_acct SET bal = (SELECT 7) FROM dsu_src WHERE dsu_acct.id = dsu_src.id;
 RESET dbblue_safe_mode;
 SELECT id, bal FROM dsu_acct ORDER BY id;
