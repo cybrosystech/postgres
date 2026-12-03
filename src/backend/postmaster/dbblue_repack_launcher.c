@@ -1253,7 +1253,8 @@ load_bloat_candidates(List *specs)
 							   "       (pg_relation_size(r.relid) /"
 							   "        current_setting('block_size')::bigint)::int AS relpages,"
 							   "       COALESCE(t.n_live_tup, 0) AS n_live_tup,"
-							   "       COALESCE((SELECT SUM(s.avg_width) FROM pg_stats s"
+							   "       COALESCE((SELECT ceil(SUM(s.avg_width * (1 - s.null_frac)))::bigint"
+							   "                 FROM pg_stats s"
 							   "                 WHERE s.schemaname = r.nspname"
 							   "                   AND s.tablename = r.relname), 0) AS sum_width,"
 							   "       h.last_repack_at, h.last_failed_at,"
@@ -1295,7 +1296,8 @@ load_bloat_candidates(List *specs)
 							   "       (pg_relation_size(r.relid) /"
 							   "        current_setting('block_size')::bigint)::int AS relpages,"
 							   "       COALESCE(t.n_live_tup, 0) AS n_live_tup,"
-							   "       COALESCE((SELECT SUM(s.avg_width) FROM pg_stats s"
+							   "       COALESCE((SELECT ceil(SUM(s.avg_width * (1 - s.null_frac)))::bigint"
+							   "                 FROM pg_stats s"
 							   "                 WHERE s.schemaname = r.nspname"
 							   "                   AND s.tablename = r.relname), 0) AS sum_width,"
 							   "       NULL::timestamptz AS last_repack_at,"
@@ -1383,6 +1385,20 @@ load_bloat_candidates(List *specs)
 				if (relpages + toast_pages >= DBBLUE_REPACK_MIN_RELPAGES &&
 					n_live_tup > 0)
 				{
+					/*
+					 * sum_width weights each column's pg_stats avg_width,
+					 * which is the width of its non-null values only, by
+					 * the share of rows that fill it; a NULL takes no
+					 * space in the row.  Unweighted, Odoo's wide, mostly
+					 * empty tables looked far bigger per row than they
+					 * are: a freshly packed res_partner measured 0.74 and
+					 * ir_model_fields 0.39, so twice its packed size
+					 * res_partner still measured 1.48 and was not
+					 * repacked.  Weighted, packed Odoo tables measure
+					 * 1.06 to 1.18; what is left over is per-row
+					 * overhead the estimate does not count (the null
+					 * bitmap, alignment padding).
+					 */
 					double		avg_row_width = (sum_width > 0) ?
 						(double) sum_width : DBBLUE_REPACK_FALLBACK_AVG_ROW_WIDTH;
 					/*

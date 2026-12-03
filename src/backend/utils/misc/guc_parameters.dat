@@ -1146,7 +1146,7 @@
 
 { name => 'dbblue_repack_threshold', type => 'real', context => 'PGC_SUSET', group => 'VACUUM_AUTOVACUUM',
   short_desc => 'Physical bloat ratio that triggers a REPACK.',
-  long_desc => 'Ratio of a table\'s actual pages to an estimated ideal page count derived from n_live_tup, average row width and fillfactor. The table\'s TOAST relation is counted too, its ideal size estimated from its live chunk count once it has been vacuumed. 1.0 means no bloat; 2.0 means the table occupies roughly twice as many pages as an ideally packed copy would need.',
+  long_desc => 'Ratio of a table\'s actual pages to an estimated ideal page count derived from n_live_tup, average row width (each column counted only where it is not null) and fillfactor. The table\'s TOAST relation is counted too, its ideal size estimated from its live chunk count once it has been vacuumed. 1.0 means no bloat; 2.0 means the table occupies roughly twice as many pages as an ideally packed copy would need.',
   variable => 'dbblue_repack_threshold',
   boot_val => '1.5',
   min => '1.01',

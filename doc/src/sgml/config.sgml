@@ -10437,14 +10437,18 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
        <para>
         The bloat ratio at which a listed table is repacked: the table's size
         on disk divided by an estimate of the size its live rows need, made
-        from the planner statistics (row count and average row width) and
-        the table's fillfactor.  The table's TOAST data, where long values
-        such as HTML are kept, is counted in the same ratio, its need
-        estimated from its number of live chunks; until its first vacuum it
-        is left out.  Indexes are not measured.
-        <literal>1.0</literal> means no bloat; the default,
-        <literal>1.5</literal>, repacks a table once it is half as large
-        again as it needs to be.  The estimate needs current statistics,
+        from the planner statistics (row count, and each column's average
+        width counted only in the rows where it is not null) and the table's
+        fillfactor.  The table's TOAST data, where long values such as HTML
+        are kept, is counted in the same ratio, its need estimated from its
+        number of live chunks; until its first vacuum it is left out.
+        Indexes are not measured.  <literal>1.0</literal> means no bloat;
+        the default, <literal>1.5</literal>, repacks a table once it is half
+        as large again as it needs to be.  The estimate leaves out some
+        per-row overhead, so a freshly packed table measures a little over
+        <literal>1.0</literal>, up to about <literal>1.2</literal>; a
+        threshold that low would repack tables that are not bloated.  The
+        estimate needs current statistics,
         which autovacuum normally keeps up to date.  Only superusers and
         users with the appropriate <literal>SET</literal> privilege can
         change this setting.
