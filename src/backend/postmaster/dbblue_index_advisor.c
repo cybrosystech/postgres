@@ -2514,9 +2514,22 @@ advisor_load_workload(void)
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: reading pg_stat_statements");
 
+	/*
+	 * Leave out statements run by a superuser, unless that superuser owns the
+	 * database.  Planning runs code (the planner folds immutable functions),
+	 * and each statement is planned as the role that ran it, but under the
+	 * database's search_path and with the function bodies of today, not those
+	 * it ran with: for another superuser's statement, that runs the database
+	 * owner's code as superuser.  A superuser that owns the database, such as
+	 * Odoo connecting as a superuser "odoo", already controls that
+	 * search_path and that code, so planning its statements runs nothing it
+	 * does not run itself.
+	 */
 	sql = psprintf("SELECT queryid, calls, total_exec_time, query, userid "
 				   "FROM %s.pg_stat_statements "
 				   "WHERE dbid = %u AND toplevel "
+				   "AND (userid NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolsuper) "
+				   "     OR userid = (SELECT datdba FROM pg_catalog.pg_database WHERE oid = dbid)) "
 				   "AND queryid IS NOT NULL AND calls >= %d "
 				   "ORDER BY total_exec_time DESC "
 				   "LIMIT %d",

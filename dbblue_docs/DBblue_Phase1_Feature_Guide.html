@@ -713,7 +713,7 @@ SELECT table_name, index_columns, round(cost_reduction * 100) AS pct_cheaper,
 FROM public.dbblue_index_suggestions
 ORDER BY estimated_benefit DESC LIMIT 10;</pre>
   </div>
-  <p class="note"><b>Good to know:</b> a query is considered once it has run 100 times. Costs are planner estimates, so test an index before relying on it. Only B-tree indexes are suggested, and indexes on partitioned tables can't be built concurrently, so run those in a maintenance window.</p>
+  <p class="note"><b>Good to know:</b> a query is considered once it has run 100 times. Queries run by a superuser are analysed only if that superuser owns the database, so test with the role Odoo connects as, not postgres. Costs are planner estimates, so test an index before relying on it. Only B-tree indexes are suggested, and indexes on partitioned tables can't be built concurrently, so run those in a maintenance window.</p>
 </section>
 
 <section class="feature">
