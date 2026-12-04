@@ -125,6 +125,13 @@
 /* room for a schema-qualified name: schema.table */
 #define PIN_NAME_LEN    (2 * NAMEDATALEN)
 
+/* one index whose cache coverage is measured in the same pass as the heaps */
+typedef struct IndexProbe
+{
+    int     owner;          /* index into entries[] */
+    int32   relpages;       /* the index's pg_class.relpages */
+} IndexProbe;
+
 typedef struct PinEntry
 {
     char    table_name[PIN_NAME_LEN];   /* [schema.]table */
@@ -135,7 +142,8 @@ typedef struct PinEntry
     int64   access_count;   /* seq_scan + idx_scan */
     int     list_pos;       /* position in dbblue_pinned_tables */
     int32   relpages;       /* pg_class.relpages */
-    float4  cache_ratio;    /* fraction currently in shared_buffers */
+    float4  cache_ratio;    /* fraction of the heap in shared_buffers */
+    bool    idx_cold;       /* tier 1: some index is under 80% cached */
     uint8   tier;           /* SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2 */
 } PinEntry;
 
@@ -159,7 +167,10 @@ static void  SortEntriesByAccessCount(PinEntry *entries, int nentries);
 static int32 GetRelPages(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
 static int64 GetRelAccessCount(Oid relid);
-static void  PrewarmRelationIntoBuffers(PinEntry *entry);
+static void  PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap);
+static void  AppendIndexProbes(PinEntry *e, int owner, int nentries,
+                               SoftPinTarget **ct, struct IndexProbe **pr,
+                               int *nprobes, int *probecap);
 static void  RecordIndexPins(PinEntry *entry);
 static uint8 ParseTierSuffix(char *table_name);
 static void  PinnerHandleSignals(void);
@@ -625,19 +636,41 @@ PinnerRunCycle(void)
      * cache for all tables (was one pg_buffercache query per table). ----
      */
     {
-        SoftPinTarget *ct = palloc(nentries * sizeof(SoftPinTarget));
+        int         probecap = 16;
+        int         nprobes = 0;
+        SoftPinTarget *ct = palloc((nentries + probecap) *
+                                   sizeof(SoftPinTarget));
+        IndexProbe *probes = palloc(probecap * sizeof(IndexProbe));
 
         for (i = 0; i < nentries; i++)
         {
             ct[i].spcOid = entries[i].relspcOid;
             ct[i].relNumber = entries[i].relfileOid;
             ct[i].tier = SOFT_PIN_TIER_NONE;
+            entries[i].idx_cold = false;
         }
-        SoftPinWalk(MyDatabaseId, ct, nentries, false);
+
+        /*
+         * Tier 1 tables also have their indexes prewarmed, so measure those
+         * too.  A rewrite (VACUUM FULL, CLUSTER, REINDEX) gives the indexes
+         * new files that are not loaded through shared_buffers; the heap
+         * ratio alone can still say "cached" while the indexes are cold.
+         */
+        for (i = 0; i < nentries; i++)
+            if (entries[i].tier == SOFT_PIN_TIER_1)
+                AppendIndexProbes(&entries[i], i, nentries,
+                                  &ct, &probes, &nprobes, &probecap);
+
+        SoftPinWalk(MyDatabaseId, ct, nentries + nprobes, false);
         for (i = 0; i < nentries; i++)
             entries[i].cache_ratio = (float4) ct[i].nbuffers /
                                      (float4) Max(entries[i].relpages, 1);
+        for (i = 0; i < nprobes; i++)
+            if ((float4) ct[nentries + i].nbuffers /
+                (float4) Max(probes[i].relpages, 1) < 0.80f)
+                entries[probes[i].owner].idx_cold = true;
         pfree(ct);
+        pfree(probes);
     }
 
     /* ---- Sort: tier 1 first, then the order given in the list ---- */
@@ -675,7 +708,7 @@ PinnerRunCycle(void)
             continue;
         }
 
-        /* Prewarm if cache ratio is below 80% */
+        /* Prewarm if the heap is under 80% cached */
         if (e->cache_ratio < 0.80f)
         {
             elog(LOG,
@@ -686,7 +719,17 @@ PinnerRunCycle(void)
                  (long) (e->table_size / (1024 * 1024)),
                  e->tier);
 
-            PrewarmRelationIntoBuffers(e);
+            PrewarmRelationIntoBuffers(e, true);
+        }
+        else if (e->idx_cold)
+        {
+            /* heap is fine but an index is cold (e.g. rebuilt): reload them */
+            elog(LOG,
+                 "db_blue pinner: prewarming indexes of \"%s\" "
+                 "(heap %.0f%% cached, an index is under 80%%, tier %d)",
+                 e->table_name, e->cache_ratio * 100.0, e->tier);
+
+            PrewarmRelationIntoBuffers(e, false);
         }
         else
         {
@@ -1028,7 +1071,7 @@ SortEntriesByAccessCount(PinEntry *entries, int nentries)
  * the table only (indexes will warm naturally through query access).
  */
 static void
-PrewarmRelationIntoBuffers(PinEntry *entry)
+PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
 {
     MemoryContext   oldcontext = CurrentMemoryContext;
     ResourceOwner   oldowner = CurrentResourceOwner;
@@ -1049,6 +1092,7 @@ PrewarmRelationIntoBuffers(PinEntry *entry)
          * are lowercased when parsed as text, which broke quoted/mixed-case
          * names and could pick a different schema's table.
          */
+        if (do_heap)
         {
             static const char *query =
                 "SELECT pg_prewarm($1::oid::regclass, 'buffer', 'main')";
@@ -1102,6 +1146,63 @@ PrewarmRelationIntoBuffers(PinEntry *entry)
              entry->table_name);
     }
     PG_END_TRY();
+}
+
+/*
+ * AppendIndexProbes — add the table's indexes to the cache-coverage walk.
+ * ct[] has nentries heap slots followed by one slot per index probe; both
+ * arrays grow as needed.  Must be called inside a transaction with SPI.
+ */
+static void
+AppendIndexProbes(PinEntry *e, int owner, int nentries,
+                  SoftPinTarget **ct, IndexProbe **pr,
+                  int *nprobes, int *probecap)
+{
+    static const char *q =
+        "SELECT c.relfilenode, c.reltablespace, c.relpages "
+        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE i.indrelid = $1";
+    Datum       args[1];
+    Oid         argtypes[1] = { OIDOID };
+
+    args[0] = ObjectIdGetDatum(e->relid);
+    if (SPI_execute_with_args(q, 1, argtypes, args, NULL, true, 0) !=
+        SPI_OK_SELECT)
+        return;
+
+    for (uint64 k = 0; k < SPI_processed; k++)
+    {
+        bool        isnull;
+        Oid         fileoid;
+        Oid         spc;
+        int32       pages;
+        HeapTuple   tup = SPI_tuptable->vals[k];
+        TupleDesc   td = SPI_tuptable->tupdesc;
+
+        fileoid = DatumGetObjectId(SPI_getbinval(tup, td, 1, &isnull));
+        if (isnull || !OidIsValid(fileoid))
+            continue;
+        spc = DatumGetObjectId(SPI_getbinval(tup, td, 2, &isnull));
+        if (isnull || !OidIsValid(spc))
+            spc = MyDatabaseTableSpace;
+        pages = DatumGetInt32(SPI_getbinval(tup, td, 3, &isnull));
+        if (isnull)
+            pages = 0;
+
+        if (*nprobes >= *probecap)
+        {
+            *probecap *= 2;
+            *ct = repalloc(*ct, (nentries + *probecap) *
+                           sizeof(SoftPinTarget));
+            *pr = repalloc(*pr, *probecap * sizeof(IndexProbe));
+        }
+        (*ct)[nentries + *nprobes].spcOid = spc;
+        (*ct)[nentries + *nprobes].relNumber = fileoid;
+        (*ct)[nentries + *nprobes].tier = SOFT_PIN_TIER_NONE;
+        (*pr)[*nprobes].owner = owner;
+        (*pr)[*nprobes].relpages = pages;
+        (*nprobes)++;
+    }
 }
 
 /* =========================================================================
