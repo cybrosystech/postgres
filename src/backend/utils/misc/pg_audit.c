@@ -2737,13 +2737,13 @@ odoo_schema_is_present(void)
        return odoo_schema_present == 1;
 
    spi_ret = SPI_execute(
-       "SELECT to_regclass('res_users') IS NOT NULL"
-       "   AND to_regclass('res_partner') IS NOT NULL"
+       "SELECT to_regclass('public.res_users') IS NOT NULL"
+       "   AND to_regclass('public.res_partner') IS NOT NULL"
        "   AND EXISTS (SELECT 1 FROM pg_attribute"
-       "                WHERE attrelid = to_regclass('res_users')"
+       "                WHERE attrelid = to_regclass('public.res_users')"
        "                  AND attname = 'partner_id' AND NOT attisdropped)"
        "   AND EXISTS (SELECT 1 FROM pg_attribute"
-       "                WHERE attrelid = to_regclass('res_partner')"
+       "                WHERE attrelid = to_regclass('public.res_partner')"
        "                  AND attname = 'name' AND NOT attisdropped)"
        /*
         * And that this role may actually read them.  The lookup runs as
@@ -2752,8 +2752,8 @@ odoo_schema_is_present(void)
         * inside the audit path, aborting its own DML rather than merely
         * leaving the actor name unresolved.
         */
-       "   AND has_table_privilege(to_regclass('res_users'), 'SELECT')"
-       "   AND has_table_privilege(to_regclass('res_partner'), 'SELECT')",
+       "   AND has_table_privilege(to_regclass('public.res_users'), 'SELECT')"
+       "   AND has_table_privilege(to_regclass('public.res_partner'), 'SELECT')",
        true, 1);
 
    if (spi_ret != SPI_OK_SELECT || SPI_processed != 1)
@@ -2821,14 +2821,20 @@ odoo_actor_name(int32 uid)
     * Prepared once per backend: only the answers are forgotten at each
     * transaction end, so parsing and planning this for every transaction
     * would make each small one noticeably slower.
+    *
+    * The tables are named with their schema, public, where Odoo keeps them.
+    * This runs while auditing is suspended (audit_in_progress), so a change
+    * made by anything it calls would go unrecorded; unqualified, the
+    * caller's temporary view named res_users would win the lookup and its
+    * functions could change audited rows without a trace.
     */
    if (odoo_actor_plan == NULL)
    {
        Oid         argtype = INT4OID;
        SPIPlanPtr  plan;
 
-       plan = SPI_prepare("SELECT p.name FROM res_users u"
-                          "  JOIN res_partner p ON p.id = u.partner_id"
+       plan = SPI_prepare("SELECT p.name FROM public.res_users u"
+                          "  JOIN public.res_partner p ON p.id = u.partner_id"
                           " WHERE u.id = $1",
                           1, &argtype);
        if (plan == NULL || SPI_keepplan(plan) != 0)
@@ -3034,13 +3040,14 @@ audit_write_row(const char *table_name, const char *operation,
    /*
     * Resolve the Odoo actor names here, BEFORE elevating -- so the lookup
     * runs as the user who issued the statement, not as the bootstrap
-    * superuser.  That lookup reads res_users/res_partner, which are
-    * user-facing tables resolved through the caller's search_path; running it
-    * elevated would let an unprivileged user shadow those names (e.g. via
-    * pg_temp) and have their object's code executed as the superuser.  As
-    * the invoking user it is harmless: it only sees what that user may
-    * already read (odoo_schema_is_present() checks has_table_privilege), and
-    * the worst a planted object can do is mislabel that user's own audit row.
+    * superuser.  That lookup reads public.res_users/public.res_partner, which
+    * are user-facing tables; running it elevated would run any row security
+    * policy on them as the superuser.  As the invoking user it only sees
+    * what that user may already read (odoo_schema_is_present() checks
+    * has_table_privilege).  It still runs while auditing is suspended, which
+    * is why it names its tables with their schema: see odoo_actor_name().
+    * Only the tables' owner, which can also change data unaudited with DDL,
+    * can still put code of its own in it, with a row security policy.
     * The resolved strings live in the backend's actor-name cache, so they
     * remain valid after the SPI session closes and across the elevation.
     */
