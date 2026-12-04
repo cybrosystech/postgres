@@ -74,7 +74,9 @@
  * dbblue_pin_check_interval
  *
  * How often (seconds) the pinner re-checks which tables need re-loading.
- * Set to 0 to disable periodic checks (prewarm on startup only).
+ * Set to 0 to disable periodic checks (prewarm on startup only).  The
+ * worker stays alive while idle, so a reload with a positive value resumes
+ * the cycles.
  *
  * Default: 30. A longer interval (for example 300) means less worker
  * activity; a shorter one makes list changes take effect sooner.
@@ -459,12 +461,36 @@ DBBluePinnerMain(Datum main_arg)
         if (pinner_shutdown_requested)
             break;
 
-        /* If interval is 0, do startup prewarm only */
+        /*
+         * Interval 0 means "no periodic cycles", not "exit": stay alive and
+         * idle, so that setting a positive interval and reloading brings the
+         * pinner back without a server restart.  (A worker that exits with
+         * status 0 is never restarted by the postmaster.)
+         */
         if (DBBluePinner_check_interval == 0)
         {
-            elog(LOG, "db_blue pinner: pin_check_interval=0, "
-                 "startup prewarm complete, exiting");
-            break;
+            elog(LOG, "db_blue pinner: pin_check_interval=0, periodic "
+                 "cycles are off; waiting for a reload that sets a "
+                 "positive interval");
+
+            while (DBBluePinner_check_interval == 0 &&
+                   !pinner_shutdown_requested)
+            {
+                (void) WaitLatch(MyLatch,
+                                 WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
+                                 -1L,
+                                 PG_WAIT_EXTENSION);
+                ResetLatch(MyLatch);
+                PinnerHandleSignals();
+            }
+
+            if (pinner_shutdown_requested)
+                break;
+
+            elog(LOG, "db_blue pinner: pin_check_interval is now %ds, "
+                 "resuming periodic cycles", DBBluePinner_check_interval);
+            PinnerRunCycleSafe();
+            continue;
         }
 
         sleep_ms = DBBluePinner_check_interval * 1000;
