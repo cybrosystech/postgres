@@ -29,9 +29,10 @@
  *	- A shape reaching the threshold while the fixed share is full takes the
  *	  slot of the fixed entry with the lowest value: its recent reuse rate
  *	  (from a count that halves every APREP_REUSE_HALF_LIFE statements)
- *	  times what one reuse saves (planning time for a promoted entry, the build attempt
- *	  for a declined one).  Reuse is compared as a rate, so new plans are
- *	  not crowded out by old ones' long histories.  See aprep_entry_score().
+ *	  times what one reuse saves (planning time for a promoted entry, the
+ *	  build attempt for a declined one).  Reuse is compared as a rate, so new
+ *	  plans are not crowded out by old ones' long histories.  See
+ *	  aprep_entry_score().
  *	All eviction happens inside AutoprepareConsult(), when no entry is in use.
  *
  * Planner settings
@@ -1386,9 +1387,9 @@ AutoprepareNoteReuseTime(double plan_ms)
  *	  This is the exact signal; it is what happens when the generic plan is
  *	  estimated much costlier than the custom ones.
  *	- The measured average cost of a reuse (GetCachedPlan() plus the check,
- *	  which is timed over the first reuses only) reaches the fastest normal planning time seen (plan_ms).  This also
- *	  catches shapes so cheap to plan that the check alone costs as much as
- *	  planning.  plan_ms is a minimum over the first sightings, which are often
+ *	  which is timed over the first reuses only) reaches the fastest normal
+ *	  planning time seen (plan_ms).  This also catches shapes so cheap to
+ *	  plan that the check alone costs as much as planning.  plan_ms is a minimum over the first sightings, which are often
  *	  cold, so this test alone is too lenient to find the first case.
  *
  * Judged only once a shape has been reused APREP_USELESS_MIN_REUSES times:
