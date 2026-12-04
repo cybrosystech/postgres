@@ -1790,8 +1790,11 @@ existing_index_covers(Oid relid, int nkeys, const AttrNumber *keys)
  * advisor_use_query_search_path
  *		Switch search_path to the database's own (advisor_query_search_path)
  *		for parsing or planning a workload query, whose unqualified names need
- *		it.  Returns the GUC nest level to pass to AtEOXact_GUC(true, ...) to
- *		switch back; an error unwinds it with the enclosing subtransaction.
+ *		it.  Returns the GUC nest level to pass to AtEOXact_GUC(false, ...) to
+ *		switch back -- false, as VACUUM and ANALYZE do, so that a set_config()
+ *		run by the query's own code is undone too and cannot change how the
+ *		advisor's own superuser statements resolve.  An error unwinds it with
+ *		the enclosing subtransaction.
  *		The caller runs the query as its own user in a restricted context, so
  *		whatever that path resolves to runs with that user's rights.
  */
@@ -1849,7 +1852,7 @@ advisor_plan_cost(const char *query_text, Oid userid)
 	ret = SPI_execute(sql, false, 0);
 
 	SetUserIdAndSecContext(save_userid, save_sec_context);
-	AtEOXact_GUC(true, nestlevel);
+	AtEOXact_GUC(false, nestlevel);
 
 	if ((ret == SPI_OK_UTILITY || ret == SPI_OK_SELECT) &&
 		SPI_processed > 0 && SPI_tuptable != NULL)
@@ -2216,7 +2219,7 @@ advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
 	if (simplify)
 		text = pg_get_querydef(query, false);
 	SetUserIdAndSecContext(save_userid, save_sec_context);
-	AtEOXact_GUC(true, nestlevel);
+	AtEOXact_GUC(false, nestlevel);
 
 	collect_query_columns(query, &tables);
 	if (simplify)
