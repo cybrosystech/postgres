@@ -3451,6 +3451,23 @@ dbblue_audit_capture_truncate(List *rels)
        tc->rows += audit_count_rows(rel);
    }
 
+   /*
+    * A TRUNCATE that removes no rows destroys nothing, so it is not
+    * recorded.  A parallel pg_restore truncates every table it has just
+    * created before loading it; recording that would make the restore write
+    * to an audit log that is itself still being restored, and fail.
+    */
+   foreach(lc, counts)
+   {
+       AuditTruncateCount *tc = (AuditTruncateCount *) lfirst(lc);
+
+       if (tc->rows == 0)
+       {
+           counts = foreach_delete_current(counts, lc);
+           pfree(tc);
+       }
+   }
+
    if (counts == NIL)
        return;
 

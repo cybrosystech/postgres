@@ -9060,7 +9060,8 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         <literal>delete</literal>, or <literal>all</literal> or
         <literal>none</literal>.  <literal>delete</literal> also records each
         <command>TRUNCATE</command> of an audited table, as one row with the
-        number of rows it removed.  The default is
+        number of rows it removed; a <command>TRUNCATE</command> that removes
+        no rows is not recorded.  The default is
         <literal>update,delete</literal>.
        </para>
        <para>
