@@ -1580,10 +1580,10 @@ WITH RECURSIVE cfg AS (
                     current_setting('dbblue_min_access_count')::bigint)
              AS min_acc
 ), pinned AS (
-    SELECT btrim(regexp_replace(x, ':tier[12]\s*$', '')) AS name
+    SELECT to_regclass(btrim(regexp_replace(x, ':tier[12]\s*$', ''))) AS oid
     FROM unnest(string_to_array(current_setting('dbblue_pinned_tables'), ',')) AS x
 ), cand AS (
-    SELECT n.nspname AS nsp, c.relname AS rel,
+    SELECT c.oid AS relid, n.nspname AS nsp, c.relname AS rel,
            pg_total_relation_size(c.oid) AS total_b,
            pg_relation_size(c.oid) AS heap_b,
            pg_indexes_size(c.oid) AS idx_b,
@@ -1626,7 +1626,7 @@ SELECT r.nsp::name, r.rel::name,
        round((r.total_b - r.heap_b - r.idx_b) / 1048576.0, 2),
        r.acc, r.rd,
        round(100.0 * r.ht / nullif(r.ht + r.rd, 0), 1),
-       r.rel IN (SELECT name FROM pinned),
+       r.relid IN (SELECT oid FROM pinned WHERE oid IS NOT NULL),
        g.fits,
        round(g.used / 1048576.0, 2),
        CASE WHEN g.fits THEN 'fits the budget'
