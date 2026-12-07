@@ -332,6 +332,8 @@ extern int64 pgstat_get_my_plan_id(void);
  */
 extern int	pgstat_fetch_stat_numbackends(void);
 extern PgBackendStatus *pgstat_get_beentry_by_proc_number(ProcNumber procNumber);
+extern bool pgstat_get_live_query_id(ProcNumber procNumber, int pid,
+									 int64 *query_id);
 extern LocalPgBackendStatus *pgstat_get_local_beentry_by_proc_number(ProcNumber procNumber);
 extern LocalPgBackendStatus *pgstat_get_local_beentry_by_index(int idx);
 extern char *pgstat_clip_activity(const char *raw_activity);

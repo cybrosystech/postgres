@@ -776,6 +776,19 @@
                                         # waiting on anything
 
 
+# - DBblue Wait Sampling -
+
+#dbblue_wait_sampling_enabled = off
+#dbblue_wait_sampling_database = 'postgres'     # (change requires restart)
+#dbblue_wait_sampling_period = 10       # wait event sampling period; in milliseconds
+#dbblue_wait_sampling_profile_period = 1000     # profile flush period; in milliseconds
+#dbblue_wait_sampling_flush_interval = 2000     # history flush interval; in milliseconds
+#dbblue_wait_sampling_history_retention = 10080 # in minutes; 10080 is 7 days
+#dbblue_wait_sampling_profile_pid = on  # group profile rows per pid
+#dbblue_wait_sampling_profile_queries = top     # none, top
+#dbblue_wait_sampling_sample_cpu = on   # also sample backends that are not waiting
+
+
 #------------------------------------------------------------------------------
 # VACUUMING
 #------------------------------------------------------------------------------
