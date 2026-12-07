@@ -1339,6 +1339,40 @@ format_kb(int kb)
 }
 
 /*
+ * Read a size given with -c for a setting whose unit is megabytes, such as
+ * max_wal_size: a whole number with no unit or one of kB, MB, GB and TB, as
+ * the server reads it.  Returns megabytes, or 0 for any other form, which is
+ * then left for the server to judge.
+ */
+static int
+parse_size_mb(const char *value)
+{
+	char	   *end;
+	int64		num;
+	int64		mb;
+
+	errno = 0;
+	num = strtoi64(value, &end, 10);
+	if (errno != 0 || end == value || num <= 0 || num > INT_MAX)
+		return 0;
+	while (*end == ' ')
+		end++;
+
+	if (*end == '\0' || strcmp(end, "MB") == 0)
+		mb = num;
+	else if (strcmp(end, "kB") == 0)
+		mb = num / 1024;
+	else if (strcmp(end, "GB") == 0)
+		mb = num * 1024;
+	else if (strcmp(end, "TB") == 0)
+		mb = num * 1024 * 1024;
+	else
+		return 0;
+
+	return (mb > 0 && mb <= INT_MAX) ? (int) mb : 0;
+}
+
+/*
  * Compute auto-tuned settings for the current host and store them in
  * auto_tune_settings.  If the requested shared_buffers exceeds what the
  * kernel will tolerate, fall back to the value already chosen by
@@ -1354,11 +1388,47 @@ apply_auto_tune(void)
 {
 	AutoTuneSettings s;
 	int			desired_buffers;
+	int			tune_connections = n_connections;
+	int			tune_max_wal_mb = 0;
+	_stringlist *gnames,
+			   *gvalues;
 
 	if (!auto_tune_enabled)
 		return;
 
-	s = auto_tune_compute(n_connections);
+	/*
+	 * A max_connections given with -c replaces the probed one when
+	 * postgresql.conf is written, so size work_mem for it, not for the probed
+	 * value; likewise derive min_wal_size and max_slot_wal_keep_size from a
+	 * max_wal_size given with -c.  The last -c wins, as it does in the file.
+	 */
+	for (gnames = extra_guc_names, gvalues = extra_guc_values;
+		 gnames != NULL;
+		 gnames = gnames->next, gvalues = gvalues->next)
+	{
+		char	   *end;
+		long		val;
+
+		if (pg_strcasecmp(gnames->str, "max_wal_size") == 0)
+		{
+			int			mb = parse_size_mb(gvalues->str);
+
+			if (mb > 0)
+				tune_max_wal_mb = mb;
+			continue;
+		}
+
+		if (pg_strcasecmp(gnames->str, "max_connections") != 0)
+			continue;
+		errno = 0;
+		val = strtol(gvalues->str, &end, 10);
+		if (errno == 0 && end != gvalues->str && *end == '\0' &&
+			val > 0 && val <= INT_MAX)
+			tune_connections = (int) val;
+	}
+
+	s = auto_tune_compute(tune_connections, pg_data, wal_segment_size_mb,
+						  tune_max_wal_mb);
 	if (!s.valid)
 	{
 		printf(_("auto-tune: could not detect host specs, using upstream defaults\n"));
@@ -1366,12 +1436,25 @@ apply_auto_tune(void)
 		return;
 	}
 
-	printf(_("auto-tune: detected %lu MB RAM%s, %d CPU(s)%s, storage=%s\n"),
+	printf(_("auto-tune: detected %lu MB RAM%s, %d CPU(s)%s, storage=%s%s%s%s\n"),
 		   (unsigned long) (s.total_ram_bytes / (1024 * 1024)),
 		   s.ram_from_cgroup ? _(" (cgroup limit)") : "",
 		   s.cpu_count,
 		   s.cpu_from_cgroup ? _(" (cgroup limit)") : "",
-		   s.ssd_storage ? "ssd" : "hdd");
+		   s.ssd_storage ? "ssd" : "hdd",
+		   s.storage_device[0] ? " (" : "",
+		   s.storage_device,
+		   s.storage_device[0] ? ")" : "");
+
+	/* /dev/shm only matters when dynamic shared memory lives there. */
+	if (strcmp(dynamic_shared_memory_type, "posix") != 0)
+		s.min_dynamic_shared_memory_mb = 0;
+	if (s.min_dynamic_shared_memory_mb > 0)
+		printf(_("auto-tune: /dev/shm is only %lu MB, too small for parallel queries; "
+				 "reserving \"min_dynamic_shared_memory\" = %dMB "
+				 "(a container's --shm-size raises it)\n"),
+			   (unsigned long) (s.dev_shm_bytes / (1024 * 1024)),
+			   s.min_dynamic_shared_memory_mb);
 
 	/*
 	 * Convert kB → 8 kB pages (BLCKSZ).  Use int64 because shared_buffers
@@ -1506,9 +1589,18 @@ setup_config(void)
 									  default_timezone, false);
 	}
 
-	if (tde_enabled)
-		conflines = replace_guc_value(conflines, "shared_preload_libraries",
-									  "pg_stat_statements,hypopg,pg_tde", false);
+	/*
+	 * dbblue preloads pg_stat_statements and hypopg (the index advisor needs
+	 * both), and pg_tde as well when TDE is enabled.  This is done here, not
+	 * by uncommenting the line in postgresql.conf.sample: the sample must
+	 * list every parameter commented out at its built-in default, which
+	 * src/test/modules/test_misc/t/003_check_guc.pl enforces.
+	 */
+	conflines = replace_guc_value(conflines, "shared_preload_libraries",
+								  tde_enabled ?
+								  "pg_stat_statements,hypopg,pg_tde" :
+								  "pg_stat_statements,hypopg",
+								  false);
 
 	conflines = replace_guc_value(conflines, "dynamic_shared_memory_type",
 								  dynamic_shared_memory_type, false);
@@ -1603,6 +1695,13 @@ setup_config(void)
 									  format_kb(t->work_mem_kb), false);
 		conflines = replace_guc_value(conflines, "maintenance_work_mem",
 									  format_kb(t->maintenance_work_mem_kb), false);
+		if (t->min_dynamic_shared_memory_mb > 0)
+		{
+			snprintf(repltok, sizeof(repltok), "%dMB",
+					 t->min_dynamic_shared_memory_mb);
+			conflines = replace_guc_value(conflines, "min_dynamic_shared_memory",
+										  repltok, false);
+		}
 
 		snprintf(repltok, sizeof(repltok), "%d", t->max_worker_processes);
 		conflines = replace_guc_value(conflines, "max_worker_processes",
@@ -1617,16 +1716,15 @@ setup_config(void)
 		conflines = replace_guc_value(conflines, "max_parallel_maintenance_workers",
 									  repltok, false);
 
-		snprintf(repltok, sizeof(repltok), "%.2f", t->random_page_cost);
+		/* decimal settings come as text; see AutoTuneSettings */
 		conflines = replace_guc_value(conflines, "random_page_cost",
-									  repltok, false);
+									  t->random_page_cost, false);
 		snprintf(repltok, sizeof(repltok), "%d", t->effective_io_concurrency);
 		conflines = replace_guc_value(conflines, "effective_io_concurrency",
 									  repltok, false);
 
-		snprintf(repltok, sizeof(repltok), "%.2f", t->checkpoint_completion_target);
 		conflines = replace_guc_value(conflines, "checkpoint_completion_target",
-									  repltok, false);
+									  t->checkpoint_completion_target, false);
 
 		/*
 		 * Override the WAL sizes computed above by setup_config's earlier

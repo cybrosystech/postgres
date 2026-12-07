@@ -17,6 +17,9 @@
  * from pg_stats.  This catches physical file-size bloat that VACUUM
  * already reclaimed into free space but never shrank on disk -- unlike
  * autovacuum's dead-tuple ratio, which would never flag such a table.
+ * The table's TOAST relation is counted in the same ratio (see
+ * load_bloat_candidates()), since REPACK rewrites it too and that is where
+ * the long values of HTML- and text-heavy tables live.
  * Last-repack-time is persisted in public.dbblue_repack_history, keyed by
  * (schema_name, table_name) rather than relid, so cooldown tracking
  * survives a DROP+CREATE of the same logical table, not just a rename.
@@ -78,21 +81,30 @@
 #include "postgres.h"
 
 #include <math.h>
+#include <sys/stat.h>
+#ifndef WIN32
+#include <sys/statvfs.h>
+#endif
 
 #include "access/heapam.h"
+#include "access/heaptoast.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "catalog/namespace.h"
+#include "nodes/makefuncs.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_tablespace_d.h"
 #include "catalog/pg_type.h"
 #include "commands/repack.h"
 #include "commands/vacuum.h"
 #include "executor/spi.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "nodes/miscnodes.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/dbblue_repack_launcher.h"
@@ -100,10 +112,16 @@
 #include "storage/bufpage.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
+#include "storage/lwlock.h"
+#include "storage/proc.h"
+#include "tcop/tcopprot.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/regproc.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -158,6 +176,22 @@ typedef struct RepackTableSpec
 } RepackTableSpec;
 
 /* One configured table plus what the bloat scan learned about it. */
+/*
+ * A table whose repack failed is not tried again for this long; see
+ * record_repack_failure().  And one that a transaction open this long holds a
+ * lock on is not started; see table_busy().
+ */
+#define DBBLUE_REPACK_RETRY_DELAY_S		3600
+#define DBBLUE_REPACK_BUSY_XACT_S		30
+
+/*
+ * The worker's lock_timeout, and how much longer than deadlock_timeout it
+ * waits for its first locks, on the table and its TOAST; see
+ * repack_one_table().
+ */
+#define DBBLUE_REPACK_LOCK_TIMEOUT			"500ms"
+#define DBBLUE_REPACK_FIRST_LOCK_MARGIN_MS	2000
+
 typedef struct RepackCandidate
 {
 	char	   *schema;
@@ -165,6 +199,7 @@ typedef struct RepackCandidate
 	Oid			relid;			/* InvalidOid if the table does not exist */
 	double		bloat_ratio;	/* 0.0 if too small to estimate meaningfully */
 	TimestampTz last_repack_at; /* 0 if never repacked by this worker */
+	TimestampTz last_failed_at; /* 0 if the last attempt did not fail */
 } RepackCandidate;
 
 /*
@@ -190,11 +225,19 @@ static void repack_wait_for_worker(BackgroundWorkerHandle *handle,
 									const RepackDatabase *db);
 static void repack_scan_one_database(const RepackDatabase *db);
 static bool ensure_schema(void);
+static bool history_table_exists(void);
+static int	history_table_check(LOCKMODE lockmode);
 static List *parse_configured_tables(void);
 static List *load_bloat_candidates(List *specs);
 static void run_repack_cycle(void);
 static bool repack_one_table(const char *schema, const char *table,
 							 Oid relid, double bloat_ratio);
+static void record_repack_failure(const char *schema, const char *table,
+								  Oid relid, double bloat_ratio);
+static bool table_busy(Oid relid, const char *schema, const char *table);
+static bool repack_lock_has_waiters(Relation rel);
+static bool repack_has_disk_room(Oid relid, double bloat_ratio,
+								 const char *schema, const char *table);
 static void record_repack_history(const char *schema, const char *table,
 								  Oid relid, double bloat_ratio);
 
@@ -250,53 +293,80 @@ dbblue_check_repack_database(char **newval, void **extra, GucSource source)
 }
 
 /*
+ * split_repack_tables
+ *		Parse a dbblue_repack_tables value into RepackTableSpecs.  Returns
+ *		false and sets *bad to the offending entry on a syntax error.
+ *
+ * Each entry is a qualified name written as in SQL: unquoted parts are
+ * folded to lower case, quoted ones kept as written, and each part limited
+ * to NAMEDATALEN - 1 bytes on its own, so "public"."Foo" names public.Foo
+ * and a long schema plus a long table both survive.  The list is split at
+ * commas outside double quotes.  Splitting it with SplitIdentifierString()
+ * instead treated each entry as one identifier: "public"."Foo" was a syntax
+ * error, "public.Foo" became public.Foo here but public.foo when resolved,
+ * and a qualified name over 63 bytes was cut short as a whole.
+ */
+static bool
+split_repack_tables(const char *value, List **specs, char **bad)
+{
+	const char *p = value;
+
+	*specs = NIL;
+	*bad = NULL;
+	while (*p != '\0')
+	{
+		const char *start = p;
+		bool		inquote = false;
+		char	   *item;
+		List	   *names;
+		RepackTableSpec *spec;
+		ErrorSaveContext escontext = {T_ErrorSaveContext};
+
+		for (; *p != '\0' && (inquote || *p != ','); p++)
+			if (*p == '"')
+				inquote = !inquote;		/* "" inside quotes toggles twice */
+		item = pnstrdup(start, p - start);
+		if (*p == ',')
+			p++;
+
+		names = stringToQualifiedNameList(item, (Node *) &escontext);
+		if (escontext.error_occurred || list_length(names) != 2)
+		{
+			*bad = item;
+			return false;
+		}
+		spec = palloc_object(RepackTableSpec);
+		spec->schema = strVal(linitial(names));
+		spec->table = strVal(lsecond(names));
+		*specs = lappend(*specs, spec);
+	}
+	return true;
+}
+
+/*
  * dbblue_check_repack_tables
  *		GUC check hook for dbblue_repack_tables.
  *
- * Syntax only: each comma-separated item must be a single unquoted
- * "schema.table" pair.  Resolution to an OID is deliberately deferred to
+ * Syntax only: each comma-separated item must be a schema.table name; see
+ * split_repack_tables().  Resolution to an OID is deliberately deferred to
  * each cycle (parse_configured_tables/load_bloat_candidates), since a
  * table can be dropped or renamed between GUC-set-time and repack-time.
  */
 bool
 dbblue_check_repack_tables(char **newval, void **extra, GucSource source)
 {
-	char	   *rawstring;
-	List	   *elemlist;
-	ListCell   *lc;
-	bool		ok = true;
+	List	   *specs;
+	char	   *bad;
 
 	if (*newval == NULL || **newval == '\0')
 		return true;
 
-	rawstring = pstrdup(*newval);
-
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
+	if (!split_repack_tables(*newval, &specs, &bad))
 	{
-		GUC_check_errdetail("List syntax is invalid.");
-		pfree(rawstring);
-		list_free(elemlist);
+		GUC_check_errdetail("\"%s\" is not a valid schema.table name.", bad);
 		return false;
 	}
-
-	foreach(lc, elemlist)
-	{
-		char	   *item = (char *) lfirst(lc);
-		char	   *dot = strchr(item, '.');
-
-		if (dot == NULL || dot == item || dot[1] == '\0' ||
-			strchr(dot + 1, '.') != NULL)
-		{
-			GUC_check_errdetail("\"%s\" is not a valid schema.table name.",
-								item);
-			ok = false;
-			break;
-		}
-	}
-
-	pfree(rawstring);
-	list_free(elemlist);
-	return ok;
+	return true;
 }
 
 /*
@@ -494,6 +564,14 @@ repack_wait_for_worker(BackgroundWorkerHandle *handle, const RepackDatabase *db)
  * The worker decides for itself whether the feature is on there, so this
  * is called for every database repack_get_database_list() returned, not
  * only ones known to be enabled.
+ *
+ * Known limitation: the list is read once per cycle, and a cycle can take
+ * minutes while a repack runs in an earlier database.  A database dropped
+ * meanwhile is still visited: its worker fails to connect, with "FATAL:
+ * database N does not exist", which BGW_NEVER_RESTART turns into a single
+ * logged failure rather than a restart loop, and the next cycle's list
+ * leaves it out.  Re-checking pg_database just before starting each worker
+ * would avoid the message.
  */
 static void
 repack_scan_one_database(const RepackDatabase *db)
@@ -684,6 +762,14 @@ RepackLauncherMain(Datum main_arg)
 		if (ShutdownRequestPending)
 			break;
 
+		/*
+		 * A reload that arrived during the pass: act on it now.  Its latch
+		 * wake-up was used up while waiting for the worker, so sleeping here
+		 * would leave it pending until the naptime ran out.
+		 */
+		if (ConfigReloadPending)
+			continue;
+
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
 						 sleep_ms,
@@ -724,7 +810,15 @@ DbblueRepackWorkerMain(Datum main_arg)
 	sigjmp_buf	local_sigjmp_buf;
 
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+	/*
+	 * SIGTERM ends the worker at once, as it does a backend, even in the
+	 * middle of a REPACK that can run for hours: a fast shutdown, DROP
+	 * DATABASE and Odoo's Drop, Duplicate and Rename must not wait for it.
+	 * The REPACK rolls back and the table stays as it was; a later cycle
+	 * repacks it.  The database owner may send it too; see
+	 * pg_signal_backend().
+	 */
+	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 
 	/*
@@ -735,6 +829,31 @@ DbblueRepackWorkerMain(Datum main_arg)
 	 * database's values.
 	 */
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+
+	/*
+	 * Yield to anyone we block, as autovacuum does: a session that waits
+	 * deadlock_timeout for a lock this worker holds sends it SIGINT (see
+	 * ProcSleep()), cancelling the REPACK.  Otherwise odoo -u's ALTER TABLE
+	 * would wait for the whole REPACK, and every query on the table would
+	 * queue behind the ALTER.  Set once and never cleared, so deadlock.c may
+	 * read it without a lock.
+	 */
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+	MyProc->statusFlags |= PROC_IS_DBBLUE_REPACK;
+	ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+	LWLockRelease(ProcArrayLock);
+
+	/*
+	 * This worker runs as superuser in a database its owner controls, so pin
+	 * search_path to the system catalogs: otherwise the owner decides how its
+	 * unqualified names resolve -- with ALTER DATABASE ... SET search_path, or
+	 * by planting public.pg_relation_size(oid), an exact match that wins over
+	 * pg_catalog.pg_relation_size(regclass) -- and the next cycle runs that
+	 * code as superuser.  REPACK and ANALYZE run index expressions as the
+	 * table's owner anyway.
+	 */
+	SetConfigOption("search_path", "pg_catalog, pg_temp",
+					PGC_SUSET, PGC_S_SESSION);
 
 	launcher_cxt = AllocSetContextCreate(TopMemoryContext,
 										 "dbblue repack worker",
@@ -774,10 +893,20 @@ DbblueRepackWorkerMain(Datum main_arg)
 	 * table.  Without this, a table stuck behind a long-running
 	 * conflicting lock would stall every later table in this cycle
 	 * indefinitely; on timeout the attempt errors, is caught per-table,
-	 * and is simply retried next cycle.  Unrelated to, and unaffected by,
-	 * the per-database GUCs InitPostgres just merged above.
+	 * and is retried after DBBLUE_REPACK_RETRY_DELAY_S.  Unrelated to, and
+	 * unaffected by, the per-database GUCs InitPostgres just merged above.
+	 *
+	 * Short, because the wait that matters is REPACK (CONCURRENTLY)'s final
+	 * upgrade to AccessExclusiveLock to swap the files: while it waits, every
+	 * new query on the table queues behind it, so this is how long a blocked
+	 * swap freezes the table for Odoo.  And below deadlock_timeout (1s by
+	 * default), so that in a deadlock with, say, odoo -u, the REPACK gives up
+	 * before the other session's deadlock check can pick it as the victim.
+	 * The first locks, on the table and its TOAST, wait longer, so that an
+	 * autovacuum holding one is cancelled; see repack_one_table().
 	 */
-	SetConfigOption("lock_timeout", "5s", PGC_SUSET, PGC_S_SESSION);
+	SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+					PGC_SUSET, PGC_S_SESSION);
 
 	/*
 	 * This is where the feature is actually switched on or off.
@@ -794,7 +923,7 @@ DbblueRepackWorkerMain(Datum main_arg)
 	if (RecoveryInProgress())
 		proc_exit(0);
 
-	if (!ShutdownRequestPending && ensure_schema())
+	if (!ShutdownRequestPending)
 		run_repack_cycle();
 
 	proc_exit(0);
@@ -803,15 +932,18 @@ DbblueRepackWorkerMain(Datum main_arg)
 /*
  * ensure_schema
  *		Create dbblue_repack_history if it doesn't already exist in the
- *		current database.  Run fresh on every worker invocation -- there
- *		is nothing to cache across processes, since each worker is a
- *		fresh one-shot process with no state surviving between cycles --
- *		but cheap, being just a CREATE TABLE IF NOT EXISTS and a GRANT.
+ *		current database.  Called only before the first repack of a cycle,
+ *		not on every visit: creating it in every database, every cycle, put
+ *		it into a database Odoo had just created to restore a backup into,
+ *		and a backup that contained it then failed with "relation already
+ *		exists".  The GRANT runs only when the table is created, since a
+ *		GRANT rewrites the table's pg_class row even when nothing changes.
  */
 static bool
 ensure_schema(void)
 {
 	bool		table_ok;
+	bool		created;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -820,29 +952,31 @@ ensure_schema(void)
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue repack launcher: ensuring schema");
 
+	created = !history_table_exists();
 	table_ok = (SPI_execute(
 							"CREATE TABLE IF NOT EXISTS public.dbblue_repack_history ("
 							"  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
 							"  schema_name text NOT NULL,"
 							"  table_name text NOT NULL,"
 							"  relid oid,"
-							"  last_repack_at timestamptz NOT NULL,"
+							"  last_repack_at timestamptz,"
 							"  last_bloat_ratio double precision,"
 							"  repack_count bigint NOT NULL DEFAULT 1,"
+							"  last_failed_at timestamptz,"
 							"  CONSTRAINT dbblue_repack_history_table_key UNIQUE (schema_name, table_name)"
 							")",
 							false, 0) == SPI_OK_UTILITY);
 
-	if (table_ok)
-	{
-		if (SPI_execute("GRANT SELECT ON public.dbblue_repack_history TO PUBLIC",
-						false, 0) != SPI_OK_UTILITY)
-			ereport(WARNING,
-					(errmsg("dbblue repack launcher: failed to grant select on dbblue_repack_history")));
-	}
-	else
+	if (!table_ok)
 		ereport(WARNING,
 				(errmsg("dbblue repack launcher: failed to create table dbblue_repack_history")));
+	else if (history_table_check(AccessShareLock) != 1)
+		table_ok = false;		/* someone else's table; warned */
+	else if (created &&
+			 SPI_execute("GRANT SELECT ON public.dbblue_repack_history TO PUBLIC",
+						 false, 0) != SPI_OK_UTILITY)
+		ereport(WARNING,
+				(errmsg("dbblue repack launcher: failed to grant select on dbblue_repack_history")));
 
 	SPI_finish();
 	PopActiveSnapshot();
@@ -853,6 +987,92 @@ ensure_schema(void)
 }
 
 /*
+ * history_table_exists
+ *		Does public.dbblue_repack_history exist?  Needs a transaction.
+ */
+static bool
+history_table_exists(void)
+{
+	Oid			nspid = get_namespace_oid("public", true);
+
+	return OidIsValid(nspid) &&
+		OidIsValid(get_relname_relid("dbblue_repack_history", nspid));
+}
+
+/*
+ * history_table_check
+ *		Lock public.dbblue_repack_history in lockmode, until the transaction
+ *		ends, and check that it is safe for this superuser worker to read and
+ *		write.  Returns 0 if it does not exist, 1 if it is an ordinary table
+ *		owned by a superuser with no triggers or rules, and -1, after a
+ *		WARNING, otherwise.  Needs a transaction and an SPI connection.
+ *
+ * The database owner owns schema public, so they can create this table
+ * before the worker does, drop the worker's and put their own in its place,
+ * or own it after a pg_restore --no-owner; their triggers or rules then run
+ * on the worker's writes as superuser, and a view in its place runs its
+ * functions on the worker's reads.  Locking first keeps the table that was
+ * checked from being dropped or replaced before it is used: any lock blocks
+ * DROP and ALTER ... RENAME.  pg_trigger and pg_rewrite are read directly, as
+ * pg_class.relhastriggers and relhasrules mean "has or once had".
+ */
+static int
+history_table_check(LOCKMODE lockmode)
+{
+	Oid			relid;
+	HeapTuple	tup;
+	Form_pg_class rel;
+	const char *problem = NULL;
+	char	   *owner = NULL;
+
+	relid = RangeVarGetRelidExtended(makeRangeVar("public", "dbblue_repack_history", -1),
+									 lockmode, RVR_MISSING_OK, NULL, NULL);
+	if (!OidIsValid(relid))
+		return 0;
+
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tup))
+		return 0;
+	rel = (Form_pg_class) GETSTRUCT(tup);
+	if (rel->relkind != RELKIND_RELATION)
+		problem = "is not an ordinary table";
+	else if (!superuser_arg(rel->relowner))
+	{
+		owner = GetUserNameFromId(rel->relowner, true);
+		problem = "is not owned by a superuser";
+	}
+	ReleaseSysCache(tup);
+
+	if (problem == NULL)
+	{
+		char	   *sql = psprintf("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = %u),"
+								   "       EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class = %u)",
+								   relid, relid);
+		bool		isnull;
+
+		if (SPI_execute(sql, false, 1) != SPI_OK_SELECT || SPI_processed != 1)
+			problem = "could not be checked";
+		else if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+											SPI_tuptable->tupdesc, 1, &isnull)))
+			problem = "has triggers";
+		else if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+											SPI_tuptable->tupdesc, 2, &isnull)))
+			problem = "has rules";
+		pfree(sql);
+	}
+
+	if (problem == NULL)
+		return 1;
+
+	ereport(WARNING,
+			(errmsg("dbblue repack launcher: public.dbblue_repack_history in database \"%s\" %s; not repacking there",
+					get_database_name(MyDatabaseId), problem),
+			 owner ? errdetail("It is owned by \"%s\".", owner) : 0,
+			 errhint("The repack worker reads and writes it as superuser.  Drop it so the worker recreates it, or make it an ordinary table owned by a superuser, with no triggers or rules.")));
+	return -1;
+}
+
+/*
  * parse_configured_tables
  *		Split dbblue_repack_tables into schema/table pairs.  The returned
  *		list and its entries live in launcher_cxt.
@@ -860,38 +1080,23 @@ ensure_schema(void)
 static List *
 parse_configured_tables(void)
 {
-	char	   *rawstring;
-	List	   *elemlist;
+	List	   *specs;
 	List	   *result = NIL;
+	char	   *bad;
 	ListCell   *lc;
 
 	if (dbblue_repack_tables == NULL || dbblue_repack_tables[0] == '\0')
 		return NIL;
 
-	rawstring = pstrdup(dbblue_repack_tables);
-	if (!SplitIdentifierString(rawstring, ',', &elemlist))
-	{
-		pfree(rawstring);
-		list_free(elemlist);
+	/* Malformed entries should have been rejected by the check hook. */
+	if (!split_repack_tables(dbblue_repack_tables, &specs, &bad))
 		return NIL;
-	}
 
-	foreach(lc, elemlist)
+	foreach(lc, specs)
 	{
-		char	   *item = (char *) lfirst(lc);
-		char	   *dot = strchr(item, '.');
-		char	   *schema;
-		char	   *table;
-		RepackTableSpec *spec;
+		RepackTableSpec *spec = (RepackTableSpec *) lfirst(lc);
 		ListCell   *lc2;
 		bool		duplicate = false;
-
-		/* Malformed entries should have been rejected by the check hook. */
-		if (dot == NULL || dot == item || dot[1] == '\0')
-			continue;
-
-		schema = pnstrdup(item, dot - item);
-		table = pstrdup(dot + 1);
 
 		/*
 		 * A repeated entry (e.g. a copy-paste mistake in the GUC) would
@@ -903,24 +1108,16 @@ parse_configured_tables(void)
 		{
 			RepackTableSpec *seen = (RepackTableSpec *) lfirst(lc2);
 
-			if (strcmp(seen->schema, schema) == 0 &&
-				strcmp(seen->table, table) == 0)
+			if (strcmp(seen->schema, spec->schema) == 0 &&
+				strcmp(seen->table, spec->table) == 0)
 			{
 				duplicate = true;
 				break;
 			}
 		}
-		if (duplicate)
-			continue;
-
-		spec = (RepackTableSpec *) palloc(sizeof(RepackTableSpec));
-		spec->schema = schema;
-		spec->table = table;
-		result = lappend(result, spec);
+		if (!duplicate)
+			result = lappend(result, spec);
 	}
-
-	pfree(rawstring);
-	list_free(elemlist);
 	return result;
 }
 
@@ -935,29 +1132,43 @@ load_bloat_candidates(List *specs)
 {
 	List	   *candidates = NIL;
 	int			n = list_length(specs);
-	Datum	   *qualnames;
-	ArrayType  *arr;
-	Oid			argtypes[1] = {TEXTARRAYOID};
-	Datum		values[1];
+	Datum	   *schemas;
+	Datum	   *tables;
+	Oid			argtypes[2] = {TEXTARRAYOID, TEXTARRAYOID};
+	Datum		values[2];
 	int			i;
 	int			ret;
 	uint64		row;
 	ListCell   *lc;
+	bool		have_history;
 
 	if (n == 0)
 		return NIL;
 
-	qualnames = (Datum *) palloc(n * sizeof(Datum));
+	/*
+	 * Schema and table names exactly as parsed, resolved below by name rather
+	 * than joined back into text for to_regclass(), which would parse them a
+	 * second time under different rules.
+	 *
+	 * A partitioned table holds no rows itself -- its size is 0, so its bloat
+	 * ratio was 0 and it was skipped without a word -- and REPACK
+	 * (CONCURRENTLY) refuses it anyway.  So it stands for its leaf partitions,
+	 * found afresh every cycle so that partitions pg_partman adds later are
+	 * included, each measured, cooled down and repacked on its own.  UNION
+	 * drops a partition that is also listed by name.
+	 */
+	schemas = (Datum *) palloc(n * sizeof(Datum));
+	tables = (Datum *) palloc(n * sizeof(Datum));
 	i = 0;
 	foreach(lc, specs)
 	{
 		RepackTableSpec *spec = (RepackTableSpec *) lfirst(lc);
 
-		qualnames[i++] = CStringGetTextDatum(psprintf("%s.%s", spec->schema,
-													  spec->table));
+		schemas[i] = CStringGetTextDatum(spec->schema);
+		tables[i++] = CStringGetTextDatum(spec->table);
 	}
-	arr = construct_array_builtin(qualnames, n, TEXTOID);
-	values[0] = PointerGetDatum(arr);
+	values[0] = PointerGetDatum(construct_array_builtin(schemas, n, TEXTOID));
+	values[1] = PointerGetDatum(construct_array_builtin(tables, n, TEXTOID));
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -966,17 +1177,84 @@ load_bloat_candidates(List *specs)
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue repack launcher: checking table bloat");
 
-	ret = SPI_execute_with_args(
-							   "WITH wanted AS ("
-							   "  SELECT s AS qualname, split_part(s, '.', 1) AS nspname,"
-							   "         split_part(s, '.', 2) AS relname"
-							   "  FROM unnest($1::text[]) AS s"
+	/*
+	 * Without the history table nothing has been repacked here yet, so there
+	 * is no cooldown to read; see ensure_schema().
+	 */
+	switch (history_table_check(AccessShareLock))
+	{
+		case 0:
+			have_history = false;
+			break;
+		case 1:
+			have_history = true;
+
+			/*
+			 * Bring a table created before last_failed_at existed up to
+			 * date, before anything below reads or writes that column.
+			 * It is locked and checked by now.
+			 */
+			if (get_attnum(get_relname_relid("dbblue_repack_history",
+											 get_namespace_oid("public", false)),
+						   "last_failed_at") == InvalidAttrNumber)
+				(void) SPI_execute("ALTER TABLE public.dbblue_repack_history"
+								   " ADD COLUMN last_failed_at timestamptz,"
+								   " ALTER COLUMN last_repack_at DROP NOT NULL",
+								   false, 0);
+			break;
+		default:
+			/* Someone else's table, warned: no cycle in this database. */
+			SPI_finish();
+			PopActiveSnapshot();
+			CommitTransactionCommand();
+			pgstat_report_activity(STATE_IDLE, NULL);
+			return NIL;
+	}
+	/*
+	 * The TOAST relation's size, and how many live chunks it holds (columns
+	 * 10 and 11).  The chunk count is the larger of pg_class.reltuples, set
+	 * by the TOAST's last VACUUM, and the statistics' n_live_tup, which also
+	 * follows inserts and deletes since then.  Either alone can read far too
+	 * low, which would make a healthy TOAST look bloated: n_live_tup is 0
+	 * after a crash or pg_stat_reset(), and read 0 with 12,000 live chunks
+	 * right after a DELETE and a VACUUM run together; reltuples misses the
+	 * chunks inserted since the last VACUUM, such as a mass mailing not yet
+	 * sent.  Taking the larger only errs towards not repacking: after a mass
+	 * delete the repack waits until autovacuum has vacuumed the TOAST.  A
+	 * TOAST never vacuumed (reltuples -1) gives NULL and is left out, as it
+	 * always used to be.
+	 */
+#define TOAST_COLUMNS \
+	"       COALESCE((SELECT pg_catalog.pg_relation_size(c3.reltoastrelid)" \
+	"                 FROM pg_catalog.pg_class c3" \
+	"                 WHERE c3.oid = r.relid AND c3.reltoastrelid <> 0), 0) /" \
+	"        current_setting('block_size')::bigint AS toast_pages," \
+	"       (SELECT GREATEST(t3.reltuples::float8," \
+	"                        COALESCE(ts.n_live_tup, 0)::float8)::bigint" \
+	"          FROM pg_catalog.pg_class c3" \
+	"          JOIN pg_catalog.pg_class t3 ON t3.oid = c3.reltoastrelid" \
+	"          LEFT JOIN pg_catalog.pg_stat_all_tables ts ON ts.relid = t3.oid" \
+	"         WHERE c3.oid = r.relid AND t3.reltuples >= 0)" \
+	"           AS toast_live_chunks"
+
+	ret = SPI_execute_with_args(have_history ?
+							   "WITH named AS ("
+							   "  SELECT w.nspname, w.relname, c.oid AS relid, c.relkind"
+							   "  FROM unnest($1::text[], $2::text[]) AS w(nspname, relname)"
+							   "  LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = w.nspname"
+							   "  LEFT JOIN pg_catalog.pg_class c"
+							   "    ON c.relnamespace = n.oid AND c.relname = w.relname"
 							   "), resolved AS ("
-							   "  SELECT w.qualname, w.nspname, w.relname,"
-							   "         to_regclass(w.qualname)::oid AS relid"
-							   "  FROM wanted w"
+							   "  SELECT nspname, relname, relid FROM named"
+							   "  WHERE relkind IS DISTINCT FROM 'p'"
+							   "  UNION"
+							   "  SELECT pn.nspname, pc.relname, pc.oid"
+							   "  FROM named, pg_catalog.pg_partition_tree(named.relid) t"
+							   "  JOIN pg_catalog.pg_class pc ON pc.oid = t.relid"
+							   "  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace"
+							   "  WHERE named.relkind = 'p' AND t.isleaf AND pc.relkind = 'r'"
 							   ")"
-							   "SELECT r.qualname, r.relid, r.nspname, r.relname,"
+							   "SELECT r.relid, r.nspname, r.relname,"
 							   /*
 							    * pg_class.relpages is a cached statistic that
 							    * only VACUUM/ANALYZE/REPACK refresh; it can
@@ -988,15 +1266,64 @@ load_bloat_candidates(List *specs)
 							   "       (pg_relation_size(r.relid) /"
 							   "        current_setting('block_size')::bigint)::int AS relpages,"
 							   "       COALESCE(t.n_live_tup, 0) AS n_live_tup,"
-							   "       COALESCE((SELECT SUM(s.avg_width) FROM pg_stats s"
+							   "       COALESCE((SELECT ceil(SUM(s.avg_width * (1 - s.null_frac)))::bigint"
+							   "                 FROM pg_stats s"
 							   "                 WHERE s.schemaname = r.nspname"
 							   "                   AND s.tablename = r.relname), 0) AS sum_width,"
-							   "       h.last_repack_at"
+							   "       h.last_repack_at, h.last_failed_at,"
+							   "       COALESCE((SELECT o.option_value::int"
+							   "                 FROM pg_catalog.pg_class c2,"
+							   "                      pg_catalog.pg_options_to_table(c2.reloptions) o"
+							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100),"
+							   TOAST_COLUMNS
 							   " FROM resolved r"
 							   " LEFT JOIN pg_stat_user_tables t ON t.relid = r.relid"
 							   " LEFT JOIN public.dbblue_repack_history h"
-							   "   ON h.schema_name = r.nspname AND h.table_name = r.relname",
-							   1, argtypes, values, NULL, false, 0);
+							   "   ON h.schema_name = r.nspname AND h.table_name = r.relname"
+							   :
+							   "WITH named AS ("
+							   "  SELECT w.nspname, w.relname, c.oid AS relid, c.relkind"
+							   "  FROM unnest($1::text[], $2::text[]) AS w(nspname, relname)"
+							   "  LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = w.nspname"
+							   "  LEFT JOIN pg_catalog.pg_class c"
+							   "    ON c.relnamespace = n.oid AND c.relname = w.relname"
+							   "), resolved AS ("
+							   "  SELECT nspname, relname, relid FROM named"
+							   "  WHERE relkind IS DISTINCT FROM 'p'"
+							   "  UNION"
+							   "  SELECT pn.nspname, pc.relname, pc.oid"
+							   "  FROM named, pg_catalog.pg_partition_tree(named.relid) t"
+							   "  JOIN pg_catalog.pg_class pc ON pc.oid = t.relid"
+							   "  JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace"
+							   "  WHERE named.relkind = 'p' AND t.isleaf AND pc.relkind = 'r'"
+							   ")"
+							   "SELECT r.relid, r.nspname, r.relname,"
+							   /*
+							    * pg_class.relpages is a cached statistic that
+							    * only VACUUM/ANALYZE/REPACK refresh; it can
+							    * lag far behind reality between those runs.
+							    * pg_relation_size() reads the file's actual
+							    * current block count directly, so freshly
+							    * created bloat is visible immediately.
+							    */
+							   "       (pg_relation_size(r.relid) /"
+							   "        current_setting('block_size')::bigint)::int AS relpages,"
+							   "       COALESCE(t.n_live_tup, 0) AS n_live_tup,"
+							   "       COALESCE((SELECT ceil(SUM(s.avg_width * (1 - s.null_frac)))::bigint"
+							   "                 FROM pg_stats s"
+							   "                 WHERE s.schemaname = r.nspname"
+							   "                   AND s.tablename = r.relname), 0) AS sum_width,"
+							   "       NULL::timestamptz AS last_repack_at,"
+							   "       NULL::timestamptz AS last_failed_at,"
+							   "       COALESCE((SELECT o.option_value::int"
+							   "                 FROM pg_catalog.pg_class c2,"
+							   "                      pg_catalog.pg_options_to_table(c2.reloptions) o"
+							   "                 WHERE c2.oid = r.relid AND o.option_name = 'fillfactor'), 100),"
+							   TOAST_COLUMNS
+							   " FROM resolved r"
+							   " LEFT JOIN pg_stat_user_tables t ON t.relid = r.relid",
+							   2, argtypes, values, NULL, false, 0);
+#undef TOAST_COLUMNS
 
 	if (ret != SPI_OK_SELECT)
 		ereport(WARNING,
@@ -1014,7 +1341,7 @@ load_bloat_candidates(List *specs)
 			RepackCandidate *cand;
 			MemoryContext oldcxt;
 
-			d = SPI_getbinval(tuple, tupdesc, 2, &isnull);
+			d = SPI_getbinval(tuple, tupdesc, 1, &isnull);
 			relid = isnull ? InvalidOid : DatumGetObjectId(d);
 
 			oldcxt = MemoryContextSwitchTo(launcher_cxt);
@@ -1022,9 +1349,9 @@ load_bloat_candidates(List *specs)
 			cand = (RepackCandidate *) palloc0(sizeof(RepackCandidate));
 			cand->relid = relid;
 
-			d = SPI_getbinval(tuple, tupdesc, 3, &isnull);
+			d = SPI_getbinval(tuple, tupdesc, 2, &isnull);
 			cand->schema = isnull ? NULL : TextDatumGetCString(d);
-			d = SPI_getbinval(tuple, tupdesc, 4, &isnull);
+			d = SPI_getbinval(tuple, tupdesc, 3, &isnull);
 			cand->table = isnull ? NULL : TextDatumGetCString(d);
 
 			if (cand->schema == NULL || cand->table == NULL)
@@ -1038,31 +1365,98 @@ load_bloat_candidates(List *specs)
 				int32		relpages;
 				int64		n_live_tup;
 				int64		sum_width;
+				int32		fillfactor;
+				int64		toast_pages;
+				int64		toast_live_chunks;
+				bool		toast_known;
 
-				d = SPI_getbinval(tuple, tupdesc, 5, &isnull);
+				d = SPI_getbinval(tuple, tupdesc, 4, &isnull);
 				relpages = isnull ? 0 : DatumGetInt32(d);
-				d = SPI_getbinval(tuple, tupdesc, 6, &isnull);
+				d = SPI_getbinval(tuple, tupdesc, 5, &isnull);
 				n_live_tup = isnull ? 0 : DatumGetInt64(d);
-				d = SPI_getbinval(tuple, tupdesc, 7, &isnull);
+				d = SPI_getbinval(tuple, tupdesc, 6, &isnull);
 				sum_width = isnull ? 0 : DatumGetInt64(d);
-				d = SPI_getbinval(tuple, tupdesc, 8, &isnull);
+				d = SPI_getbinval(tuple, tupdesc, 7, &isnull);
 				cand->last_repack_at = isnull ? 0 : DatumGetTimestampTz(d);
+				d = SPI_getbinval(tuple, tupdesc, 8, &isnull);
+				cand->last_failed_at = isnull ? 0 : DatumGetTimestampTz(d);
+				d = SPI_getbinval(tuple, tupdesc, 9, &isnull);
+				fillfactor = isnull ? 100 : DatumGetInt32(d);
+				d = SPI_getbinval(tuple, tupdesc, 10, &isnull);
+				toast_pages = isnull ? 0 : DatumGetInt64(d);
+				d = SPI_getbinval(tuple, tupdesc, 11, &isnull);
+				toast_live_chunks = isnull ? 0 : DatumGetInt64(d);
+				toast_known = !isnull;
 
-				if (relpages >= DBBLUE_REPACK_MIN_RELPAGES && n_live_tup > 0)
+				/*
+				 * Without a trusted chunk count the TOAST is left out of the
+				 * ratio, size and all, rather than counted as all bloat.
+				 */
+				if (!toast_known)
+					toast_pages = 0;
+
+				if (relpages + toast_pages >= DBBLUE_REPACK_MIN_RELPAGES &&
+					n_live_tup > 0)
 				{
+					/*
+					 * sum_width weights each column's pg_stats avg_width,
+					 * which is the width of its non-null values only, by
+					 * the share of rows that fill it; a NULL takes no
+					 * space in the row.  Unweighted, Odoo's wide, mostly
+					 * empty tables looked far bigger per row than they
+					 * are: a freshly packed res_partner measured 0.74 and
+					 * ir_model_fields 0.39, so twice its packed size
+					 * res_partner still measured 1.48 and was not
+					 * repacked.  Weighted, packed Odoo tables measure
+					 * 1.06 to 1.18; what is left over is per-row
+					 * overhead the estimate does not count (the null
+					 * bitmap, alignment padding).
+					 */
 					double		avg_row_width = (sum_width > 0) ?
 						(double) sum_width : DBBLUE_REPACK_FALLBACK_AVG_ROW_WIDTH;
-					double		usable_bytes = BLCKSZ - SizeOfPageHeaderData;
+					/*
+					 * A fillfactor below 100 leaves part of every page
+					 * empty on purpose, for HOT updates, and REPACK
+					 * writes the new table that way too.  Counting that
+					 * space as bloat measured a fresh fillfactor-70 table
+					 * at about 1.6, over the threshold, so it was
+					 * rewritten every dbblue_repack_min_interval for
+					 * nothing -- and DBblue's fillfactor map gives exactly
+					 * the hot Odoo tables such a fillfactor.
+					 */
+					double		usable_bytes = (BLCKSZ - SizeOfPageHeaderData) *
+						Min(Max(fillfactor, 10), 100) / 100.0;
 					double		rows_per_page = usable_bytes /
 						(avg_row_width + DBBLUE_REPACK_TUPLE_OVERHEAD);
 					int64		ideal_pages;
+					int64		ideal_toast_pages;
 
 					if (rows_per_page < 1.0)
 						rows_per_page = 1.0;
 
 					ideal_pages = (int64) ceil((double) n_live_tup / rows_per_page);
-					if (ideal_pages > 0)
-						cand->bloat_ratio = (double) relpages / (double) ideal_pages;
+
+					/*
+					 * Long values -- mail bodies, HTML fields, attachment
+					 * text -- live in the TOAST relation, which REPACK
+					 * rewrites with the table.  Measuring the main table
+					 * alone, a table whose waste was all there (593 MB of
+					 * TOAST, 68% free, after Odoo's mail was cleaned up)
+					 * measured 1.09 and was never repacked; and the
+					 * fillfactor map keeps the main table compact while
+					 * the TOAST grows.  A full page holds
+					 * EXTERN_TUPLES_PER_PAGE chunks; a value's last chunk
+					 * is usually shorter, so more fit, and this errs
+					 * towards not repacking.  pg_stats cannot help here:
+					 * a value stored in TOAST counts in avg_width only as
+					 * the pointer left in the main table.
+					 */
+					ideal_toast_pages = (int64) ceil((double) toast_live_chunks /
+													 EXTERN_TUPLES_PER_PAGE);
+
+					if (ideal_pages + ideal_toast_pages > 0)
+						cand->bloat_ratio = (double) (relpages + toast_pages) /
+							(double) (ideal_pages + ideal_toast_pages);
 				}
 			}
 
@@ -1091,6 +1485,7 @@ run_repack_cycle(void)
 	List	   *specs = parse_configured_tables();
 	List	   *candidates;
 	ListCell   *lc;
+	bool		history_ready = false;
 
 	if (specs == NIL)
 		return;
@@ -1140,6 +1535,25 @@ run_repack_cycle(void)
 			(int64) dbblue_repack_min_interval * USECS_PER_SEC)
 			continue;
 
+		/* Its last attempt failed: wait before throwing away another copy. */
+		if (cand->last_failed_at != 0 &&
+			now < cand->last_failed_at +
+			(int64) DBBLUE_REPACK_RETRY_DELAY_S * USECS_PER_SEC)
+			continue;
+
+		/* A long transaction on it would make the final swap time out. */
+		if (table_busy(cand->relid, cand->schema, cand->table))
+			continue;
+
+		/* Running out of disk, above all in pg_wal, would stop the server. */
+		if (!repack_has_disk_room(cand->relid, cand->bloat_ratio,
+								  cand->schema, cand->table))
+			continue;
+
+		/* The history table is needed from the first repack on. */
+		if (!history_ready && !(history_ready = ensure_schema()))
+			break;
+
 		(void) repack_one_table(cand->schema, cand->table, cand->relid,
 								cand->bloat_ratio);
 	}
@@ -1173,6 +1587,33 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 	 */
 	volatile bool repacked = false;
 
+	/* Set once the first locks are held; see below. */
+	volatile bool first_locks_held = false;
+	int			first_lock_timeout;
+	char		buf[32];
+
+	/*
+	 * An autovacuum holding the table or its TOAST is cancelled for us by
+	 * PostgreSQL itself, but only once we have waited deadlock_timeout (see
+	 * ProcSleep() in proc.c), and our lock_timeout is shorter than that: the
+	 * repack gave up instead, was counted as failed and waited an hour.  That
+	 * is the usual case after a big cleanup, which is what both a repack and
+	 * autovacuum react to.  So wait a little longer than deadlock_timeout for
+	 * these first locks; Odoo's reads and writes do not conflict with
+	 * ShareUpdateExclusiveLock, so they are not held up.  Then the short
+	 * lock_timeout is back for the swap.
+	 *
+	 * A session that queued for the table meanwhile, such as odoo -u's ALTER
+	 * TABLE, must not then wait for the repack: REPACK waits for every
+	 * transaction with an XID to end before it copies, so that would be a
+	 * deadlock, and the other session, checking first, would be its victim.
+	 * So the repack gives way to any such session once it has the locks.
+	 */
+	first_lock_timeout = (int) Min((int64) DeadlockTimeout +
+								   DBBLUE_REPACK_FIRST_LOCK_MARGIN_MS,
+								   (int64) INT_MAX);
+	snprintf(buf, sizeof(buf), "%d", first_lock_timeout);
+
 	StartTransactionCommand();
 
 	PG_TRY();
@@ -1188,9 +1629,17 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 		 * ShareUpdateExclusiveLock, not AccessExclusiveLock: this is the
 		 * lock level REPACK (CONCURRENTLY) itself uses for the bulk of its
 		 * work (see RepackLockLevel() in repack.c), since we always
-		 * request CLUOPT_CONCURRENT below.
+		 * request CLUOPT_CONCURRENT below.  cluster_rel() locks the TOAST
+		 * the same way; taking it here first lets it wait as long.
 		 */
+		SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_SESSION);
 		rel = try_relation_open(relid, ShareUpdateExclusiveLock);
+		if (rel != NULL && OidIsValid(rel->rd_rel->reltoastrelid))
+			LockRelationOid(rel->rd_rel->reltoastrelid,
+							ShareUpdateExclusiveLock);
+		SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+						PGC_SUSET, PGC_S_SESSION);
+		first_locks_held = true;
 
 		if (rel == NULL)
 			ereport(LOG,
@@ -1203,6 +1652,14 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 			ereport(LOG,
 					(errmsg("dbblue repack launcher: skipping \"%s.%s\": not a plain table or materialized view",
 							schema, table)));
+		}
+		else if (repack_lock_has_waiters(rel))
+		{
+			relation_close(rel, ShareUpdateExclusiveLock);
+			ereport(LOG,
+					(errmsg("dbblue repack launcher: postponing \"%s.%s\": another session is waiting for a lock on it",
+							schema, table),
+					 errdetail("It will be tried again at the next check.")));
 		}
 		else
 		{
@@ -1281,9 +1738,17 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 			analyze_params.options = VACOPT_ANALYZE;
 			analyze_params.log_analyze_min_duration = -1;
 
+			/*
+			 * Autovacuum, which was cancelled for the repack, often comes
+			 * straight back to the table: wait for it as for the first
+			 * locks, so it is cancelled rather than this ANALYZE.
+			 */
+			SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_SESSION);
 			PushActiveSnapshot(GetTransactionSnapshot());
 			analyze_rel(relid, NULL, &analyze_params, NIL, false, NULL);
 			PopActiveSnapshot();
+			SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+							PGC_SUSET, PGC_S_SESSION);
 
 			success = true;
 		}
@@ -1292,21 +1757,54 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 	}
 	PG_CATCH();
 	{
-		ErrorData  *edata = CopyErrorData();
+		ErrorData  *edata;
 
+		/*
+		 * The error machinery jumps here in ErrorContext, which
+		 * FlushErrorState() resets: copy the error out of it first.
+		 */
+		MemoryContextSwitchTo(launcher_cxt);
+		edata = CopyErrorData();
 		FlushErrorState();
 		AbortOutOfAnyTransaction();
 		MemoryContextSwitchTo(launcher_cxt);
+		SetConfigOption("lock_timeout", DBBLUE_REPACK_LOCK_TIMEOUT,
+						PGC_SUSET, PGC_S_SESSION);
 
 		if (repacked)
 			ereport(WARNING,
 					(errmsg("dbblue repack launcher: post-repack ANALYZE of \"%s.%s\" failed: %s",
 							schema, table, edata->message),
 					 errdetail("The repack itself committed; statistics will be refreshed by the next autovacuum analyze.")));
+		else if (!first_locks_held &&
+				 edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		{
+			/*
+			 * Nothing was started, so this is not a failure: the table is
+			 * simply tried again at the next check.  An autovacuum that
+			 * prevents wraparound, which is never cancelled, ends here.
+			 */
+			ereport(LOG,
+					(errmsg("dbblue repack launcher: postponing \"%s.%s\": another process held a lock on it for more than %d ms",
+							schema, table, first_lock_timeout),
+					 errdetail("It will be tried again at the next check.")));
+		}
 		else
-			ereport(WARNING,
-					(errmsg("dbblue repack launcher: repacking \"%s.%s\" failed: %s",
-							schema, table, edata->message)));
+		{
+			if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+				ereport(LOG,
+						(errmsg("dbblue repack launcher: repacking \"%s.%s\" cancelled: another session was waiting for a lock on it",
+								schema, table),
+						 errdetail("It will be tried again in %d minutes at the earliest.",
+								   DBBLUE_REPACK_RETRY_DELAY_S / 60)));
+			else
+				ereport(WARNING,
+						(errmsg("dbblue repack launcher: repacking \"%s.%s\" failed: %s",
+								schema, table, edata->message),
+						 errdetail("It will be tried again in %d minutes at the earliest.",
+								   DBBLUE_REPACK_RETRY_DELAY_S / 60)));
+			record_repack_failure(schema, table, relid, bloat_ratio);
+		}
 		FreeErrorData(edata);
 		success = repacked;
 	}
@@ -1314,6 +1812,226 @@ repack_one_table(const char *schema, const char *table, Oid relid,
 
 	pgstat_report_activity(STATE_IDLE, NULL);
 	return success;
+}
+
+/*
+ * repack_lock_has_waiters
+ *		Is another session waiting for a lock that conflicts with our
+ *		ShareUpdateExclusiveLock on the table or its TOAST?  Both are held.
+ */
+static bool
+repack_lock_has_waiters(Relation rel)
+{
+	LOCKTAG		tag;
+
+	if (LockHasWaitersRelation(rel, ShareUpdateExclusiveLock))
+		return true;
+	if (!OidIsValid(rel->rd_rel->reltoastrelid))
+		return false;
+	SET_LOCKTAG_RELATION(tag, MyDatabaseId, rel->rd_rel->reltoastrelid);
+	return LockHasWaiters(&tag, ShareUpdateExclusiveLock, false);
+}
+
+/*
+ * table_busy
+ *		Is a transaction open for DBBLUE_REPACK_BUSY_XACT_S or more holding a
+ *		lock on the table?  If so, log it and return true.
+ *
+ * REPACK (CONCURRENTLY) copies the whole table under a light lock, then
+ * upgrades to AccessExclusiveLock to swap the files, which waits for every
+ * transaction that has touched the table.  A long Odoo report reading it
+ * makes that upgrade time out after the copy is done: the copy is thrown
+ * away, and while the upgrade waits every new query on the table queues
+ * behind it.  Starting only when no long transaction is on the table avoids
+ * most of those attempts; one that starts during the copy can still cause
+ * one, and record_repack_failure() spaces out the retries.  Autovacuum is
+ * left out: it is cancelled for REPACK.
+ */
+static bool
+table_busy(Oid relid, const char *schema, const char *table)
+{
+	bool		busy = false;
+	Oid			argtypes[1] = {OIDOID};
+	Datum		values[1];
+
+	values[0] = ObjectIdGetDatum(relid);
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	SPI_connect();
+	if (SPI_execute_with_args(psprintf("SELECT a.pid, extract(epoch FROM now() - a.xact_start)::int,"
+									   "       coalesce(nullif(a.application_name, ''), a.backend_type)"
+									   "  FROM pg_catalog.pg_locks l"
+									   "  JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid"
+									   " WHERE l.locktype = 'relation' AND l.relation = $1"
+									   "   AND l.database = %u AND l.granted"
+									   "   AND a.pid <> pg_catalog.pg_backend_pid()"
+									   "   AND a.backend_type <> 'autovacuum worker'"
+									   "   AND a.xact_start < now() - interval '%d seconds'"
+									   " ORDER BY a.xact_start LIMIT 1",
+									   MyDatabaseId, DBBLUE_REPACK_BUSY_XACT_S),
+							  1, argtypes, values, NULL, true, 1) == SPI_OK_SELECT &&
+		SPI_processed > 0)
+	{
+		HeapTuple	tup = SPI_tuptable->vals[0];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+
+		busy = true;
+		ereport(LOG,
+				(errmsg("dbblue repack launcher: postponing \"%s.%s\": a transaction holding a lock on it has been open for %s seconds",
+						schema, table, SPI_getvalue(tup, desc, 2)),
+				 errdetail("Process %s (%s).", SPI_getvalue(tup, desc, 1),
+						   SPI_getvalue(tup, desc, 3))));
+	}
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(launcher_cxt);
+	return busy;
+}
+
+/*
+ * repack_has_disk_room
+ *		Is there disk space to repack the table?  If not, warn and return
+ *		false; the table is checked again next cycle.
+ *
+ * REPACK writes a whole new copy of the table and its indexes beside the
+ * old ones, freed only after the swap, and the WAL for all of it: the
+ * logical replication slot REPACK (CONCURRENTLY) holds keeps every WAL
+ * segment written meanwhile.  If pg_wal fills up the server PANICs.  So ask
+ * for room for the new table (its size divided by the bloat ratio, the live
+ * part) plus its indexes as they are now, once in the table's tablespace and
+ * once in pg_wal -- twice where they share a file system -- with a fifth on
+ * top, and leave a tenth of each file system free besides.  Deliberately
+ * generous: a skipped repack costs little.  Not checked on Windows, which
+ * has no statvfs().
+ */
+static bool
+repack_has_disk_room(Oid relid, double bloat_ratio,
+					 const char *schema, const char *table)
+{
+#ifndef WIN32
+	int64		table_bytes = 0;
+	int64		index_bytes = 0;
+	Oid			tsoid;
+	char	   *data_path;
+	char	   *wal_path;
+	struct statvfs data_fs;
+	struct statvfs wal_fs;
+	struct stat data_st;
+	struct stat wal_st;
+	double		need;
+	double		data_free;
+	double		wal_free;
+	bool		ok;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	SPI_connect();
+	{
+		Oid			argtypes[1] = {OIDOID};
+		Datum		values[1] = {ObjectIdGetDatum(relid)};
+
+		if (SPI_execute_with_args("SELECT pg_catalog.pg_table_size($1::regclass),"
+								  "       pg_catalog.pg_indexes_size($1::regclass)",
+								  1, argtypes, values, NULL, true, 1) == SPI_OK_SELECT &&
+			SPI_processed == 1)
+		{
+			bool		isnull;
+			Datum		d;
+
+			d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+			table_bytes = isnull ? 0 : DatumGetInt64(d);
+			d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull);
+			index_bytes = isnull ? 0 : DatumGetInt64(d);
+		}
+	}
+	tsoid = get_rel_tablespace(relid);
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(launcher_cxt);
+
+	if (!OidIsValid(tsoid))
+		tsoid = MyDatabaseTableSpace;
+	data_path = (tsoid == DEFAULTTABLESPACE_OID) ? pstrdup(DataDir) :
+		psprintf("%s/pg_tblspc/%u", DataDir, tsoid);
+	wal_path = psprintf("%s/pg_wal", DataDir);
+
+	if (statvfs(data_path, &data_fs) != 0 || statvfs(wal_path, &wal_fs) != 0 ||
+		stat(data_path, &data_st) != 0 || stat(wal_path, &wal_st) != 0)
+		return true;			/* cannot tell: do not block repacking */
+
+	need = 1.2 * ((double) table_bytes / Max(bloat_ratio, 1.0) + (double) index_bytes);
+	data_free = (double) data_fs.f_bavail * data_fs.f_frsize -
+		0.1 * (double) data_fs.f_blocks * data_fs.f_frsize;
+	wal_free = (double) wal_fs.f_bavail * wal_fs.f_frsize -
+		0.1 * (double) wal_fs.f_blocks * wal_fs.f_frsize;
+
+	if (data_st.st_dev == wal_st.st_dev)
+		ok = data_free >= 2 * need;
+	else
+		ok = data_free >= need && wal_free >= need;
+
+	if (!ok)
+		ereport(WARNING,
+				(errmsg("dbblue repack launcher: skipping \"%s.%s\": not enough free disk space to repack it",
+						schema, table),
+				 data_st.st_dev == wal_st.st_dev ?
+				 errdetail("It needs about %.0f MB free for the new table, its indexes and their WAL, beyond a tenth of the disk kept free; %.0f MB is available.",
+						   2 * need / 1048576.0, Max(data_free, 0) / 1048576.0) :
+				 errdetail("It needs about %.0f MB free beyond a tenth of each disk, both for the data (%.0f MB available) and for pg_wal (%.0f MB available).",
+						   need / 1048576.0, Max(data_free, 0) / 1048576.0,
+						   Max(wal_free, 0) / 1048576.0)));
+	return ok;
+#else
+	return true;
+#endif
+}
+
+/*
+ * record_repack_failure
+ *		Note in dbblue_repack_history that repacking the table just failed,
+ *		in a transaction of its own after the failed one was aborted.
+ *
+ * The cycle then leaves the table alone for DBBLUE_REPACK_RETRY_DELAY_S
+ * instead of copying it again next cycle: a failure at the final swap throws
+ * the finished copy away, and a cause such as a long report, a missing
+ * primary key or wal_level below logical usually outlasts one cycle.  A
+ * successful repack clears it.
+ */
+static void
+record_repack_failure(const char *schema, const char *table, Oid relid,
+					  double bloat_ratio)
+{
+	static const Oid argtypes[4] = {TEXTOID, TEXTOID, OIDOID, FLOAT8OID};
+	Datum		values[4];
+
+	values[0] = CStringGetTextDatum(schema);
+	values[1] = CStringGetTextDatum(table);
+	values[2] = ObjectIdGetDatum(relid);
+	values[3] = Float8GetDatum(bloat_ratio);
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	SPI_connect();
+	if (history_table_check(RowExclusiveLock) == 1 &&
+		SPI_execute_with_args("INSERT INTO public.dbblue_repack_history"
+							  " (schema_name, table_name, relid, last_bloat_ratio,"
+							  "  repack_count, last_failed_at)"
+							  " VALUES ($1, $2, $3, $4, 0, now())"
+							  " ON CONFLICT ON CONSTRAINT dbblue_repack_history_table_key"
+							  " DO UPDATE SET last_failed_at = EXCLUDED.last_failed_at",
+							  4, (Oid *) argtypes, values, NULL, false, 0) < 0)
+		ereport(WARNING,
+				(errmsg("dbblue repack launcher: failed to record the failed repack of \"%s.%s\"",
+						schema, table)));
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(launcher_cxt);
 }
 
 /*
@@ -1336,6 +2054,7 @@ record_repack_history(const char *schema, const char *table, Oid relid,
 		"relid = EXCLUDED.relid, "
 		"last_repack_at = EXCLUDED.last_repack_at, "
 		"last_bloat_ratio = EXCLUDED.last_bloat_ratio, "
+		"last_failed_at = NULL, "
 		"repack_count = dbblue_repack_history.repack_count + 1";
 	static const Oid argtypes[4] = {TEXTOID, TEXTOID, OIDOID, FLOAT8OID};
 	Datum		values[4];
@@ -1348,7 +2067,13 @@ record_repack_history(const char *schema, const char *table, Oid relid,
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
 
-	if (SPI_execute_with_args(sql, 4, (Oid *) argtypes, values, NULL, false, 0) < 0)
+	/*
+	 * Checked again right before writing; see history_table_check().  If the
+	 * table is missing or someone else's (already warned about), nothing is
+	 * written.
+	 */
+	if (history_table_check(RowExclusiveLock) == 1 &&
+		SPI_execute_with_args(sql, 4, (Oid *) argtypes, values, NULL, false, 0) < 0)
 		ereport(WARNING,
 				(errmsg("dbblue repack launcher: failed to record history for \"%s.%s\"",
 						schema, table)));

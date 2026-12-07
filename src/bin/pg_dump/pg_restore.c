@@ -41,12 +41,14 @@
 #include "postgres_fe.h"
 
 #include <ctype.h>
+#include <sys/stat.h>
 #ifdef HAVE_TERMIOS_H
 #include <termios.h>
 #endif
 
 #include "dumputils.h"
 #include "fe_utils/option_utils.h"
+#include "fe_utils/sysinfo.h"
 #include "filter.h"
 #include "getopt_long.h"
 #include "parallel.h"
@@ -63,6 +65,8 @@
 static void usage(const char *progname);
 static void read_restore_filters(const char *filename, RestoreOptions *opts);
 static int	default_restore_jobs(void);
+static bool input_can_be_reopened(const char *inputFileSpec);
+static bool restore_loads_into_existing_tables(ArchiveHandle *AH);
 
 int
 main(int argc, char **argv)
@@ -71,6 +75,7 @@ main(int argc, char **argv)
 	int			c;
 	int			exit_code;
 	int			numWorkers = 0;	/* 0 means "-j not given"; see below */
+	bool		auto_jobs;		/* did we choose numWorkers ourselves? */
 	Archive    *AH;
 	char	   *inputFileSpec;
 	bool		data_only = false;
@@ -517,25 +522,46 @@ main(int argc, char **argv)
 		SortTocFromFile(AH);
 
 	/*
+	 * Decide which TOC entries will be restored.  This must happen before
+	 * choosing a default degree of parallelism below, which looks at them.
+	 */
+	if (!opts->tocSummary)
+		ProcessArchiveRestoreOptions(AH);
+
+	/*
 	 * Choose a degree of parallelism if the user did not.  Only go above one
 	 * worker where parallel restore actually works: it needs an archive
 	 * format whose workers can reopen the input independently (custom and
 	 * directory can; tar and plain text cannot), a connection to a database
-	 * rather than a script on our output, and no --single-transaction.
+	 * rather than a script on our output, and no --single-transaction.  The
+	 * input itself must be reopenable too: each worker reopens the archive
+	 * by name and seeks to its own data, which standard input (a "<"
+	 * redirect, or a pipe such as "zcat x | pg_restore") and FIFOs cannot do.
 	 *
 	 * Getting that wrong is not merely a slow restore: RestoreArchive()
-	 * rejects a parallel request the format cannot serve with a fatal error,
-	 * so defaulting to more than one worker unconditionally would break
-	 * plain "pg_restore -d db backup.tar" on every multi-core host.
+	 * rejects a parallel request the format or input cannot serve with a
+	 * fatal error, so defaulting to more than one worker unconditionally
+	 * would break plain "pg_restore -d db backup.tar" and
+	 * "pg_restore -d db < backup.dump" on every multi-core host.
+	 *
+	 * Nor may we load data in parallel into tables this restore does not
+	 * create (a "pg_dump -a" archive, or pg_restore -a / --section=data / -L
+	 * keeping only data): those tables' foreign keys already exist, and only
+	 * the archive's order (referenced tables first) keeps the loads valid.
+	 * Parallel workers ignore that order, so a small referencing table can
+	 * finish before its referenced table commits and fail its FK check.
 	 *
 	 * An explicit -j is always obeyed, including "-j 1".
 	 */
+	auto_jobs = (numWorkers == 0);
 	if (numWorkers == 0)
 	{
 		ArchiveHandle *AHX = (ArchiveHandle *) AH;
 
-		if (opts->useDB && !opts->single_txn &&
-			AHX->ClonePtr != NULL && AHX->ReopenPtr != NULL)
+		if (opts->useDB && !opts->single_txn && !opts->tocSummary &&
+			AHX->ClonePtr != NULL && AHX->ReopenPtr != NULL &&
+			input_can_be_reopened(inputFileSpec) &&
+			!restore_loads_into_existing_tables(AHX))
 			numWorkers = default_restore_jobs();
 		else
 			numWorkers = 1;
@@ -552,14 +578,12 @@ main(int argc, char **argv)
 	}
 
 	AH->numWorkers = numWorkers;
+	AH->numWorkersAuto = auto_jobs;
 
 	if (opts->tocSummary)
 		PrintTOCSummary(AH);
 	else
-	{
-		ProcessArchiveRestoreOptions(AH);
 		RestoreArchive(AH);
-	}
 
 	/* done, print a summary of ignored errors */
 	if (AH->n_errors)
@@ -574,8 +598,71 @@ main(int argc, char **argv)
 }
 
 /*
+ * input_can_be_reopened
+ *		Can parallel restore workers reopen this input by name and seek in it?
+ *
+ * Only a named regular file (custom format) or directory (directory format)
+ * qualifies.  No file name means we read standard input, whether that is a
+ * "<" redirect or a pipe; the shell hides which, and neither can be reopened.
+ * A named FIFO or character device (e.g. /dev/stdin) cannot be reread either.
+ * If stat() fails, say no and let opening the archive report the problem.
+ */
+static bool
+input_can_be_reopened(const char *inputFileSpec)
+{
+	struct stat st;
+
+	if (inputFileSpec == NULL || inputFileSpec[0] == '\0')
+		return false;
+
+	if (stat(inputFileSpec, &st) != 0)
+		return false;
+
+	return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode);
+}
+
+/*
+ * restore_loads_into_existing_tables
+ *		Will this restore load data into a table it does not also create?
+ *
+ * Must be called after ProcessArchiveRestoreOptions() has set te->reqs.
+ * A TABLE DATA entry's first dependency is its own TABLE entry (pg_dump
+ * records it that way on purpose).  If that entry is absent -- a "pg_dump -a"
+ * archive has none -- or will not have its schema restored (pg_restore -a,
+ * --section=data, an -L list without it), the data goes into a table that
+ * already exists in the target, foreign keys included.
+ */
+static bool
+restore_loads_into_existing_tables(ArchiveHandle *AH)
+{
+	TocEntry   *te;
+
+	for (te = AH->toc->next; te != AH->toc; te = te->next)
+	{
+		TocEntry   *tablete;
+
+		if ((te->reqs & REQ_DATA) == 0 || strcmp(te->desc, "TABLE DATA") != 0)
+			continue;
+
+		tablete = (te->nDeps > 0) ?
+			getTocEntryByDumpId(AH, te->dependencies[0]) : NULL;
+
+		if (tablete == NULL || (tablete->reqs & REQ_SCHEMA) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * default_restore_jobs
  *		How many parallel jobs to use when -j was not given.
+ *
+ * Counts the CPUs this process may actually use, not the host's: the online
+ * count, lowered by a CPU affinity mask (taskset, "docker run --cpuset-cpus")
+ * and by a cgroup CPU quota ("docker run --cpus", Kubernetes CPU limits).  A
+ * container sees every host CPU as online, so without this a --cpus=1
+ * container would still start 8 jobs and open 9 connections.
  *
  * Returns 1 when the CPU count cannot be determined, which keeps the
  * upstream default on any platform this does not know how to ask.
@@ -583,19 +670,16 @@ main(int argc, char **argv)
 static int
 default_restore_jobs(void)
 {
-	int			ncpus = 0;
+	int			ncpus = get_online_cpus();
+	int			limit;
 
-#ifdef WIN32
-	SYSTEM_INFO si;
+	limit = get_affinity_cpus();
+	if (limit > 0 && (ncpus == 0 || limit < ncpus))
+		ncpus = limit;
 
-	GetSystemInfo(&si);
-	ncpus = (int) si.dwNumberOfProcessors;
-#elif defined(_SC_NPROCESSORS_ONLN)
-	long		n = sysconf(_SC_NPROCESSORS_ONLN);
-
-	if (n > 0)
-		ncpus = (int) n;
-#endif
+	limit = get_cgroup_cpu_limit();
+	if (limit > 0 && (ncpus == 0 || limit < ncpus))
+		ncpus = limit;
 
 	if (ncpus <= 1)
 		return 1;
@@ -625,7 +709,8 @@ usage(const char *progname)
 	printf(_("  -C, --create                 create the target database\n"));
 	printf(_("  -e, --exit-on-error          exit on error, default is to continue\n"));
 	printf(_("  -I, --index=NAME             restore named index\n"));
-	printf(_("  -j, --jobs=NUM               use this many parallel jobs to restore\n"));
+	printf(_("  -j, --jobs=NUM               use this many parallel jobs to restore\n"
+			 "                               (default: chosen automatically, up to 8)\n"));
 	printf(_("  -L, --use-list=FILENAME      use table of contents from this file for\n"
 			 "                               selecting/ordering output\n"));
 	printf(_("  -n, --schema=NAME            restore only objects in this schema\n"));

@@ -232,6 +232,9 @@ static bool reporting_enabled;	/* true to enable GUC_REPORT */
 
 static int	GUCNestLevel = 0;	/* 1 when in main transaction */
 
+/* see guc.h */
+bool		AlterSystemValidating = false;
+
 
 static int	guc_var_compare(const void *a, const void *b);
 static uint32 guc_name_hash(const void *key, Size keysize);
@@ -4601,10 +4604,28 @@ AlterSystemSetConfigFile(AlterSystemStmt *altersysstmt)
 			{
 				union config_var_val newval;
 				void	   *newextra = NULL;
+				bool		valid;
 
-				if (!parse_and_validate_value(record, value,
-											  PGC_S_FILE, ERROR,
-											  &newval, &newextra))
+				/*
+				 * Let check hooks tell this apart from a reload, which also
+				 * validates with PGC_S_FILE; see AlterSystemValidating.  Reset
+				 * even if a hook errors, or every later reload in this
+				 * backend would look like ALTER SYSTEM.
+				 */
+				AlterSystemValidating = true;
+				PG_TRY();
+				{
+					valid = parse_and_validate_value(record, value,
+													 PGC_S_FILE, ERROR,
+													 &newval, &newextra);
+				}
+				PG_FINALLY();
+				{
+					AlterSystemValidating = false;
+				}
+				PG_END_TRY();
+
+				if (!valid)
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							 errmsg("invalid value for parameter \"%s\": \"%s\"",

@@ -457,9 +457,9 @@ set_new_cluster_char_signedness(void)
 /*
  * Copy locale and encoding information into the new cluster's template0.
  *
- * We need to copy the encoding, datlocprovider, datcollate, datctype, and
- * datlocale. We don't need datcollversion because that's never set for
- * template0.
+ * We need to copy the encoding, datlocprovider, datcollate, datctype,
+ * datlocale, and daticurules. We don't need datcollversion because that's
+ * never set for template0.
  */
 static void
 set_locale_and_encoding(void)
@@ -468,6 +468,7 @@ set_locale_and_encoding(void)
 	char	   *datcollate_literal;
 	char	   *datctype_literal;
 	char	   *datlocale_literal = NULL;
+	char	   *daticurules_literal = NULL;
 	DbLocaleInfo *locale = old_cluster.template0;
 
 	prep_status("Setting locale and encoding for new cluster");
@@ -489,50 +490,36 @@ set_locale_and_encoding(void)
 	else
 		datlocale_literal = "NULL";
 
-	/* update template0 in new cluster */
-	if (GET_MAJOR_VERSION(new_cluster.major_version) >= 1700)
-		PQclear(executeQueryOrDie(conn_new_template1,
-								  "UPDATE pg_catalog.pg_database "
-								  "  SET encoding = %d, "
-								  "      datlocprovider = '%c', "
-								  "      datcollate = %s, "
-								  "      datctype = %s, "
-								  "      datlocale = %s "
-								  "  WHERE datname = 'template0' ",
-								  locale->db_encoding,
-								  locale->db_collprovider,
-								  datcollate_literal,
-								  datctype_literal,
-								  datlocale_literal));
-	else if (GET_MAJOR_VERSION(new_cluster.major_version) >= 1500)
-		PQclear(executeQueryOrDie(conn_new_template1,
-								  "UPDATE pg_catalog.pg_database "
-								  "  SET encoding = %d, "
-								  "      datlocprovider = '%c', "
-								  "      datcollate = %s, "
-								  "      datctype = %s, "
-								  "      daticulocale = %s "
-								  "  WHERE datname = 'template0' ",
-								  locale->db_encoding,
-								  locale->db_collprovider,
-								  datcollate_literal,
-								  datctype_literal,
-								  datlocale_literal));
+	if (locale->db_icu_rules)
+		daticurules_literal = PQescapeLiteral(conn_new_template1,
+											  locale->db_icu_rules,
+											  strlen(locale->db_icu_rules));
 	else
-		PQclear(executeQueryOrDie(conn_new_template1,
-								  "UPDATE pg_catalog.pg_database "
-								  "  SET encoding = %d, "
-								  "      datcollate = %s, "
-								  "      datctype = %s "
-								  "  WHERE datname = 'template0' ",
-								  locale->db_encoding,
-								  datcollate_literal,
-								  datctype_literal));
+		daticurules_literal = "NULL";
+
+	/* update template0 in new cluster */
+	PQclear(executeQueryOrDie(conn_new_template1,
+							  "UPDATE pg_catalog.pg_database "
+							  "  SET encoding = %d, "
+							  "      datlocprovider = '%c', "
+							  "      datcollate = %s, "
+							  "      datctype = %s, "
+							  "      datlocale = %s, "
+							  "      daticurules = %s "
+							  "  WHERE datname = 'template0' ",
+							  locale->db_encoding,
+							  locale->db_collprovider,
+							  datcollate_literal,
+							  datctype_literal,
+							  datlocale_literal,
+							  daticurules_literal));
 
 	PQfreemem(datcollate_literal);
 	PQfreemem(datctype_literal);
 	if (locale->db_locale)
 		PQfreemem(datlocale_literal);
+	if (locale->db_icu_rules)
+		PQfreemem(daticurules_literal);
 
 	PQfinish(conn_new_template1);
 
@@ -638,12 +625,13 @@ create_new_objects(void)
 		 */
 		create_opts = "--clean --create";
 
+		/* --jobs=1: see the comment in the per-database loop below */
 		exec_prog(log_file_name,
 				  NULL,
 				  true,
 				  true,
 				  "\"%s/pg_restore\" %s %s --exit-on-error --verbose "
-				  "--transaction-size=%d "
+				  "--jobs=1 --transaction-size=%d "
 				  "--dbname postgres \"%s/%s\"",
 				  new_cluster.bindir,
 				  cluster_conn_opts(&new_cluster),
@@ -694,10 +682,19 @@ create_new_objects(void)
 			txn_size = Max(txn_size, 10);
 		}
 
+		/*
+		 * Pass --jobs=1 explicitly.  DBblue's pg_restore picks a degree of
+		 * parallelism from the CPU count (up to 8 workers) when --jobs is not
+		 * given, so each restore would open up to 9 connections.  Our own
+		 * --jobs already runs one restore per database concurrently, and that
+		 * multiplication exhausted max_connections ("sorry, too many clients
+		 * already") at modest -j values.  It would also defeat the lock
+		 * budgeting above, which assumes one connection per restore job.
+		 */
 		parallel_exec_prog(log_file_name,
 						   NULL,
 						   "\"%s/pg_restore\" %s %s --exit-on-error --verbose "
-						   "--transaction-size=%d "
+						   "--jobs=1 --transaction-size=%d "
 						   "--dbname template1 \"%s/%s\"",
 						   new_cluster.bindir,
 						   cluster_conn_opts(&new_cluster),

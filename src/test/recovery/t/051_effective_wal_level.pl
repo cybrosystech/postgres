@@ -479,6 +479,66 @@ select pg_drop_replication_slot('slot_2');
 ]);
 	wait_for_logical_decoding_disabled($primary);
 
+	# Test logging a standby snapshot during the activation. An assertion in
+	# LogStandbySnapshot() fails if ProcArrayLock is released too early.
+
+	# Use a transaction with an XID to delay its XLogLogicalInfo cache update.
+	# Disable debug_parallel_query so pg_log_standby_snapshot() runs in the
+	# leader backend where the local injection point is attached.
+	my $psql_snapshot = $primary->background_psql('postgres');
+	$psql_snapshot->query_safe(
+		q[
+set debug_parallel_query = off;
+select injection_points_set_local();
+select injection_points_attach('log-standby-snapshot', 'wait');
+begin;
+select pg_current_xact_id();
+]);
+
+	# Stop the activation right before enabling logical decoding.
+	$psql_create_slot = $primary->background_psql('postgres');
+	$psql_create_slot_pid =
+	  $psql_create_slot->query_safe('select pg_backend_pid()');
+	$psql_create_slot->query_until(
+		qr/create_slot_snapshot/,
+		q(\echo create_slot_snapshot
+select injection_points_set_local();
+select injection_points_attach('logical-decoding-activation', 'wait');
+select pg_create_logical_replication_slot('slot_snapshot', 'test_decoding');
+));
+	$primary->wait_for_event('client backend', 'logical-decoding-activation');
+
+	# Stop logging a standby snapshot before collecting running transactions.
+	$psql_snapshot->query_until(
+		qr/log_snapshot/,
+		q(\echo log_snapshot
+select pg_log_standby_snapshot();
+));
+	$primary->wait_for_event('client backend', 'log-standby-snapshot');
+
+	# Let the activation complete, then resume logging the snapshot.
+	my $snapshot_log_offset = -s $primary->logfile;
+	$primary->safe_psql('postgres',
+		qq[select injection_points_wakeup('logical-decoding-activation')]);
+	$primary->wait_for_log(
+		"logical decoding is enabled upon creating a new logical replication slot",
+		$snapshot_log_offset);
+	$primary->safe_psql('postgres',
+		qq[select injection_points_wakeup('log-standby-snapshot')]);
+
+	# The slot creation waits for the transaction to finish.
+	$psql_snapshot->query_safe('commit');
+	$psql_snapshot->quit;
+	quit_and_wait($primary, $psql_create_slot, $psql_create_slot_pid);
+	test_wal_level($primary, "replica|logical",
+		"standby snapshot is logged during the activation of logical decoding"
+	);
+
+	# Restore the disabled state for the tests that follow.
+	$primary->safe_psql('postgres',
+		qq[select pg_drop_replication_slot('slot_snapshot')]);
+	wait_for_logical_decoding_disabled($primary);
+
 	# Test a race when logical decoding activation is concurrently interrupted.
 
 	# Start a psql session to test the case where the activation process is
@@ -808,6 +868,65 @@ select pg_create_logical_replication_slot('standby5_slot', 'test_decoding');
 	test_wal_level($standby5, "replica|logical",
 		"logical decoding got activated on the promoted standby5 after retry"
 	);
+	$standby5->stop;
+
+	# Test that logical slot creation during end-of-recovery activation does
+	# not reserve a restart_lsn preceding the status-change record.
+
+	# Disable logical decoding on the primary so that standby6 starts with
+	# logical decoding disabled, then activates it upon promotion due to its
+	# local wal_level = 'logical'.
+	$primary->safe_psql('postgres',
+		qq[select pg_drop_replication_slot('test_slot3')]);
+	wait_for_logical_decoding_disabled($primary);
+
+	my $standby6 = PostgreSQL::Test::Cluster->new('standby6');
+	$standby6->init_from_backup($primary, 'my_backup', has_streaming => 1);
+	$standby6->append_conf('postgresql.conf', qq[wal_level = 'logical']);
+	$standby6->start;
+	$primary->wait_for_replay_catchup($standby6);
+
+	# Promote standby6 without waiting and pause the startup process right
+	# after it enables logical decoding and writes the status-change record,
+	# while RecoveryInProgress() is still true.
+	$standby6->safe_psql(
+		'postgres', qq[
+select injection_points_attach('startup-logical-decoding-status-change-end-of-recovery', 'wait');
+select pg_promote(false);
+]);
+	$standby6->wait_for_event('startup',
+		'startup-logical-decoding-status-change-end-of-recovery');
+
+	# Start creating a logical slot and wait until ReplicationSlotReserveWal()
+	# sets restart_lsn while the server is still in recovery.
+	$psql_create_slot =
+	  $standby6->background_psql('postgres', on_error_stop => 0);
+	$psql_create_slot->query_until(
+		qr/create_standby6_slot/,
+		q(\echo create_standby6_slot
+select pg_create_logical_replication_slot('standby6_slot', 'test_decoding');
+));
+	$standby6->poll_query_until('postgres',
+		qq[select restart_lsn is not null from pg_replication_slots where slot_name = 'standby6_slot']
+	) or die "timed out waiting for standby6_slot to reserve WAL";
+
+	# Complete promotion and log a standby snapshot so that the slot creation
+	# can finish finding its decoding start point.
+	$standby6->safe_psql(
+		'postgres', qq[
+select injection_points_detach('startup-logical-decoding-status-change-end-of-recovery');
+select injection_points_wakeup('startup-logical-decoding-status-change-end-of-recovery');
+]);
+	$standby6->poll_query_until('postgres',
+		qq[select not pg_is_in_recovery()])
+	  or die "timed out waiting for standby6 promotion";
+	$standby6->safe_psql('postgres', qq[select pg_log_standby_snapshot()]);
+	$psql_create_slot->quit;
+
+	is($psql_create_slot->{stderr},
+		'',
+		"logical slot creation succeeds during end-of-recovery activation");
+	$standby6->stop;
 }
 
 $primary->stop;

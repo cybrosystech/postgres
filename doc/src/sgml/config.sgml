@@ -3071,6 +3071,97 @@ include_dir 'conf.d'
         </para>
        </listitem>
       </varlistentry>
+      <varlistentry id="guc-dbblue-enable-tableam-multi-insert" xreflabel="dbblue_enable_tableam_multi_insert">
+       <term><varname>dbblue_enable_tableam_multi_insert</varname> (<type>boolean</type>)
+       <indexterm>
+        <primary><varname>dbblue_enable_tableam_multi_insert</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Enables <productname>DBblue</productname>'s batched loading of the
+         rows that fill a new table: <command>CREATE TABLE AS</command>,
+         <command>SELECT INTO</command>,
+         <command>CREATE MATERIALIZED VIEW</command> and
+         <command>REFRESH MATERIALIZED VIEW</command>.  The rows are packed
+         into pages in the session's own memory and written out in batches,
+         fully WAL-logged, instead of being inserted one at a time through
+         shared buffers.  The default is <literal>off</literal>.
+        </para>
+        <para>
+         It applies only to tables using the <literal>heap</literal> access
+         method, and is not used while logical decoding is active; the normal
+         path is taken then.  A statement that also writes to the table it is
+         filling stops with an error rather than load wrong data.
+         <command>INSERT ... SELECT</command> and <command>COPY</command> are
+         not affected.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-bulk-write-maxpages" xreflabel="dbblue_bulk_write_maxpages">
+       <term><varname>dbblue_bulk_write_maxpages</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_bulk_write_maxpages</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets how many pages a bulk write keeps in the session's own memory
+         before writing them out.  Bulk writes include index builds,
+         <command>VACUUM FULL</command>, <command>CLUSTER</command> and the
+         loads done by
+         <xref linkend="guc-dbblue-enable-tableam-multi-insert"/>.
+         If this value is specified without units, it is taken as blocks,
+         that is <symbol>BLCKSZ</symbol> bytes, typically 8kB.  The default
+         is 32 blocks, the value stock <productname>PostgreSQL</productname>
+         uses, and the maximum is 512.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-heap-bulk-extend-size" xreflabel="dbblue_heap_bulk_extend_size">
+       <term><varname>dbblue_heap_bulk_extend_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_heap_bulk_extend_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the number of pages a table is extended by at a time.  It
+         applies to every insert or update that has to extend a table of at
+         least 128 pages, not only to bulk loads.  The extension is limited to
+         1/16 of the table's current size and to 999 pages, so that
+         <command>VACUUM</command> does not truncate the unused tail again.
+         <literal>0</literal> (the default) turns this off, and
+         <literal>-1</literal> uses a size based on
+         <xref linkend="guc-shared-buffers"/>.  If this value is specified
+         without units, it is taken as blocks, that is
+         <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry id="guc-dbblue-index-bulk-extend-size" xreflabel="dbblue_index_bulk_extend_size">
+       <term><varname>dbblue_index_bulk_extend_size</varname> (<type>integer</type>)
+       <indexterm>
+        <primary><varname>dbblue_index_bulk_extend_size</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         Sets the number of pages a B-tree index is extended by at a time.
+         It applies to every page split that has to extend a B-tree index of
+         at least 128 pages, not only to bulk loads.  The extension is limited
+         to 1/16 of the index's current size, and the unused pages are kept in
+         the free space map for later splits.  <literal>0</literal> (the
+         default) turns this off, and <literal>-1</literal> uses a size based
+         on <xref linkend="guc-shared-buffers"/>.  If this value is specified
+         without units, it is taken as blocks, that is
+         <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+        </para>
+       </listitem>
+      </varlistentry>
      </variablelist>
     </sect2>
 
@@ -3088,7 +3179,20 @@ include_dir 'conf.d'
         <para>
          Sets the maximum number of background processes that the cluster
          can support.  This parameter can only be set at server start.  The
-         default is 8.
+         default is 20.
+        </para>
+
+        <para>
+         <productname>DBblue</productname> keeps 8 of these slots busy with its
+         own always-on workers: the logical replication launcher and the
+         <productname>DBblue</productname> BRIN, create-standby, index advisor,
+         repack, audit-prune, wait-sampler and backup launchers.  The launchers
+         also start a short-lived worker per database, and parallel queries
+         take their workers from the same pool, so leave room above those 8.
+         If fewer than 4 slots remain free once every always-on worker
+         (including those of libraries in
+         <xref linkend="guc-shared-preload-libraries"/>) is registered, the
+         server logs a warning at startup.
         </para>
 
         <para>
@@ -3686,7 +3790,11 @@ include_dir 'conf.d'
         <literal>pglz</literal>.
         The value <literal>on</literal> selects the first of <literal>zstd</literal>,
         <literal>lz4</literal>, <literal>pglz</literal> that is available.
-        The default value is <literal>off</literal>.
+        The default value is <literal>lz4</literal> if
+        <productname>PostgreSQL</productname> was compiled with
+        <option>--with-lz4</option>, and <literal>pglz</literal> otherwise,
+        so full page images are compressed out of the box.  Set it to
+        <literal>off</literal> to write them uncompressed.
         Only superusers and users with the appropriate <literal>SET</literal>
         privilege can change this setting.
        </para>
@@ -4178,6 +4286,186 @@ include_dir 'conf.d'
         If this value is specified without units, it is taken as seconds.
         This parameter can only be set in the
         <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-enabled" xreflabel="dbblue_backup_enabled">
+      <term><varname>dbblue_backup_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s automatic backups.  A
+        background launcher runs <application>pg_dump</application> in custom
+        format for each database listed in
+        <xref linkend="guc-dbblue-backup-databases"/>, once per
+        <xref linkend="guc-dbblue-backup-interval"/>, and records each backup
+        in the table <literal>dbblue.dbblue_backup_history</literal> of
+        <xref linkend="guc-dbblue-backup-database"/>.
+        <application>pg_dump</application> connects over the local Unix
+        socket as the operating-system user the server runs as, so
+        <filename>pg_hba.conf</filename> must allow that user
+        <literal>peer</literal> or <literal>trust</literal> authentication
+        locally; no password is supplied.  The default is
+        <literal>off</literal>.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-databases" xreflabel="dbblue_backup_databases">
+      <term><varname>dbblue_backup_databases</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_databases</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        A comma-separated list of the databases to back up.  Nothing is
+        backed up unless its name appears here; the default is empty.  Names
+        are case-sensitive and matched exactly as written; double quotes are
+        needed only around a name containing a comma or whitespace.  A
+        database named <literal>.</literal> or <literal>..</literal>, or whose
+        name contains <literal>/</literal>, cannot be listed.  This parameter
+        can only be set in the <filename>postgresql.conf</filename> file or on
+        the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-directory" xreflabel="dbblue_backup_directory">
+      <term><varname>dbblue_backup_directory</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_directory</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The directory backups are written under, one subdirectory per
+        database.  It must be an absolute path, without <literal>..</literal>
+        components, to an existing directory outside the data directory, with
+        symbolic links resolved, that only the operating-system user the
+        server runs as can write to, inside folders that only that user or
+        root can write to.  This is checked again at every cycle, and no
+        backup is taken while it does not hold; the reason is logged.  This
+        parameter can only be set at server start.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-database" xreflabel="dbblue_backup_database">
+      <term><varname>dbblue_backup_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The database the backup launcher connects to, and where it keeps its
+        history table <literal>dbblue.dbblue_backup_history</literal>.  The
+        default is <literal>postgres</literal>.  This parameter can only be
+        set at server start.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-interval" xreflabel="dbblue_backup_interval">
+      <term><varname>dbblue_backup_interval</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_interval</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The minimum time between the starts of two successful backups of the
+        same database, counted from the start of the last successful one, so
+        that a recurring backup keeps the same time of day.  A failed backup
+        is retried after <xref linkend="guc-dbblue-backup-naptime"/>, and the
+        wait doubles with each further failure in a row, up to this interval;
+        a configuration reload ends the current wait.  If this value is
+        specified without units, it is taken as seconds.  The default is one
+        day, and the minimum one minute.  This parameter can only be set in
+        the <filename>postgresql.conf</filename> file or on the server command
+        line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-naptime" xreflabel="dbblue_backup_naptime">
+      <term><varname>dbblue_backup_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often the backup launcher wakes up to look for backups that are
+        due.  If this value is specified without units, it is taken as
+        seconds.  The default is five minutes, and the minimum ten seconds.
+        This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-retention-count" xreflabel="dbblue_backup_retention_count">
+      <term><varname>dbblue_backup_retention_count</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_retention_count</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How many successful backups to keep per database.  After each
+        successful backup, older successful backups of the same database
+        beyond this count are deleted, both the file and its history row.
+        <literal>0</literal> keeps only the newest backup.  The default is 7.
+        This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-min-free-space" xreflabel="dbblue_backup_min_free_space">
+      <term><varname>dbblue_backup_min_free_space</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_min_free_space</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Free disk space always left on the file system of
+        <xref linkend="guc-dbblue-backup-directory"/>.  A backup is not started
+        unless that file system has at least this much free space plus the
+        size of the database's last successful backup, and a running backup
+        is stopped, and its partial file removed, as soon as free space falls
+        below this amount.  When the backup directory shares a file system
+        with the data directory, this keeps a backup from filling it and
+        stopping the database.  <literal>0</literal> turns both checks off.
+        If this value is specified without units, it is taken as megabytes.
+        The default is 2GB.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-backup-timeout" xreflabel="dbblue_backup_timeout">
+      <term><varname>dbblue_backup_timeout</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_backup_timeout</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The longest one <application>pg_dump</application> may run before it
+        is stopped, so that a hung backup cannot hold up the launcher.
+        <literal>0</literal> turns the limit off.  If this value is specified
+        without units, it is taken as seconds.  The default is one hour.  This
+        parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.
        </para>
       </listitem>
      </varlistentry>
@@ -8700,6 +8988,224 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-dbblue-audit-enabled" xreflabel="dbblue_audit_enabled">
+      <term><varname>dbblue_audit_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s dedicated audit log.
+        Each change to a table listed in <xref linkend="guc-dbblue-audit-tables"/>, of the
+        kinds chosen in <xref linkend="guc-dbblue-audit-operations"/>, is written to the
+        table <literal>dbblue.dbblue_audit_log</literal> of the same database, in the same transaction, with the old
+        and new row as <type>jsonb</type>; on Odoo tables the Odoo user
+        behind the change is recorded too.  The log is created on the first
+        audited change, owned by the bootstrap superuser, and its rows are
+        written with that identity, so no role can add, change or delete
+        them.  Any role that can connect can read it, so that Odoo's own
+        backup can include it; mask sensitive values with
+        <xref linkend="guc-dbblue-audit-exclude-columns"/>, or revoke <literal>SELECT</literal>
+        on it from <literal>PUBLIC</literal>.
+       </para>
+       <para>
+        The default is <literal>on</literal>, but nothing is recorded until
+        <xref linkend="guc-dbblue-audit-tables"/> lists a table.  Turned off for a session,
+        for example with
+        <literal>PGOPTIONS='-c dbblue_audit_enabled=off'</literal> for a
+        restore, or for a database with <command>ALTER DATABASE</command>,
+        nothing is recorded there, and the audit pruner leaves that database
+        alone.  Changes made while <xref linkend="guc-session-replication-role"/> is
+        <literal>replica</literal>, such as those of logical replication or a
+        bulk reload, are not recorded either.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-tables" xreflabel="dbblue_audit_tables">
+      <term><varname>dbblue_audit_tables</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_tables</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The tables whose changes the audit log records, as a comma-separated
+        list of table names, optionally schema-qualified.  As in SQL, unquoted
+        names are folded to lower case and double-quoted ones are kept as
+        written.  A name without a schema matches the table in every schema.
+        A partitioned table's partitions are audited too, and their rows are
+        recorded under the listed table's name.  Foreign and temporary tables
+        are never audited, even when listed, and wildcards are rejected.  The
+        default, empty, audits nothing.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-operations" xreflabel="dbblue_audit_operations">
+      <term><varname>dbblue_audit_operations</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_operations</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Which changes the audit log records: a comma-separated list of
+        <literal>insert</literal>, <literal>update</literal> and
+        <literal>delete</literal>, or <literal>all</literal> or
+        <literal>none</literal>.  <literal>delete</literal> also records each
+        <command>TRUNCATE</command> of an audited table, as one row with the
+        number of rows it removed; a <command>TRUNCATE</command> that removes
+        no rows is not recorded.  The default is
+        <literal>update,delete</literal>.
+       </para>
+       <para>
+        With <literal>insert</literal> included, restoring a backup into an
+        audited database records every restored row as an insert.  Do not
+        include it in databases restored as a role other than the bootstrap
+        superuser, as Odoo's database manager does: the restored log then
+        belongs to that role and cannot be written, so the restored rows are
+        refused and those tables come back empty, while the restore reports
+        success.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-database" xreflabel="dbblue_audit_database">
+      <term><varname>dbblue_audit_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Limits the audit log to these databases: a comma-separated list of
+        database names, matched exactly, case included.  The default, empty,
+        audits every database.  It only narrows: a database left out is not
+        audited even if <xref linkend="guc-dbblue-audit-enabled"/> is turned on for it with
+        <command>ALTER DATABASE</command>, and a database listed is audited
+        only while <xref linkend="guc-dbblue-audit-enabled"/> is on and
+        <xref linkend="guc-dbblue-audit-tables"/> lists a table.  The audit pruner visits
+        only these databases too.  Listing the production databases here
+        keeps a copy restored or duplicated under another name out of the log
+        until it is added.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-exclude-columns" xreflabel="dbblue_audit_exclude_columns">
+      <term><varname>dbblue_audit_exclude_columns</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_exclude_columns</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Columns whose values are masked in the audit log: a comma-separated
+        list of <literal><replaceable>column</replaceable></literal>,
+        <literal><replaceable>table</replaceable>.<replaceable>column</replaceable></literal>,
+        <literal><replaceable>schema</replaceable>.<replaceable>table</replaceable>.<replaceable>column</replaceable></literal>
+        or <literal>*.<replaceable>column</replaceable></literal> entries.  A
+        bare column name, such as <literal>password</literal>, applies to
+        every audited table, as <literal>*.password</literal> does.  A masked
+        column still appears in <structfield>old_data</structfield> and
+        <structfield>new_data</structfield>, with the value
+        <literal>***</literal>, the same before and after a change.  An entry
+        that can never match a column, such as one with more than three
+        parts, an empty part, or <literal>*</literal> other than in place of
+        the table, is refused when the setting is changed.
+       </para>
+       <para>
+        Use it for passwords and personal identifiers, and for very large
+        values, such as attachments stored in the database: a row larger than
+        about 256&nbsp;MB as <type>jsonb</type> cannot be audited.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-changed-columns-only" xreflabel="dbblue_audit_changed_columns_only">
+      <term><varname>dbblue_audit_changed_columns_only</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_changed_columns_only</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When on, an <command>UPDATE</command> records in
+        <structfield>old_data</structfield> and
+        <structfield>new_data</structfield> only the columns whose value
+        changed, plus the primary key, instead of the whole row.  This keeps
+        the log much smaller on wide tables, but an audit row alone then no
+        longer shows the whole record.  <command>INSERT</command> and
+        <command>DELETE</command> still record the whole row, and so does an
+        update of a table without a primary key.  The default is
+        <literal>off</literal>.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-retention" xreflabel="dbblue_audit_retention">
+      <term><varname>dbblue_audit_retention</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_retention</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How long audit rows are kept, as an interval such as
+        <literal>90 days</literal>, <literal>6 months</literal> or
+        <literal>7 years</literal>; months and years are calendar months and
+        years.  Older rows are deleted by the audit pruner, a background
+        worker that wakes every <xref linkend="guc-dbblue-audit-prune-naptime"/>, so a row
+        can outlive its retention by up to that long.  The default,
+        <literal>0</literal>, keeps every row.
+       </para>
+       <para>
+        The pruner runs only while this is set server-wide, in
+        <filename>postgresql.conf</filename> or with
+        <command>ALTER SYSTEM</command>.  It visits the databases in
+        <xref linkend="guc-dbblue-audit-database"/>, or every database that is not a template
+        and accepts connections when that is empty, and
+        <command>ALTER DATABASE ... SET</command> then gives one database its
+        own retention.  A database where it is set only with
+        <command>ALTER DATABASE</command> is pruned only while audited changes
+        are made in it.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-audit-prune-naptime" xreflabel="dbblue_audit_prune_naptime">
+      <term><varname>dbblue_audit_prune_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_audit_prune_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often the audit pruner wakes up to delete rows older than
+        <xref linkend="guc-dbblue-audit-retention"/>.  If this value is specified without
+        units, it is taken as seconds.  The default is one minute, and the
+        range one second to one day.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
      <sect2 id="runtime-config-logging-csvlog">
@@ -9867,6 +10373,145 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
        </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-dbblue-repack-enabled" xreflabel="dbblue_repack_enabled">
+      <term><varname>dbblue_repack_enabled</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_enabled</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables <productname>DBblue</productname>'s automatic repack in a
+        database.  A background launcher wakes up every
+        <xref linkend="guc-dbblue-repack-naptime"/> and, in each database
+        where this is on, measures the bloat of the tables listed in
+        <xref linkend="guc-dbblue-repack-tables"/>.  A table whose bloat
+        exceeds <xref linkend="guc-dbblue-repack-threshold"/>, and that was
+        not repacked within <xref linkend="guc-dbblue-repack-min-interval"/>,
+        is rewritten with
+        <link linkend="sql-repack"><command>REPACK (CONCURRENTLY)</command></link>,
+        so the application can go on reading and writing it.  Each repack is
+        recorded in the table <literal>public.dbblue_repack_history</literal>
+        of that database, which is created at its first repack, not before.
+       </para>
+       <para>
+        Usually set per database, with <literal>ALTER DATABASE
+        <replaceable>name</replaceable> SET dbblue_repack_enabled = on</literal>,
+        which takes effect at the next check without a reload; a value set in
+        <filename>postgresql.conf</filename> or with
+        <command>ALTER SYSTEM</command> applies to databases that have no
+        setting of their own.  The default is <literal>off</literal>.  Only
+        superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-tables" xreflabel="dbblue_repack_tables">
+      <term><varname>dbblue_repack_tables</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_tables</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        A comma-separated list of the tables automatic repack considers, each
+        written as <literal><replaceable>schema</replaceable>.<replaceable>table</replaceable></literal>.
+        Names follow SQL rules: an unquoted name is folded to lower case, and
+        a name with upper-case letters or special characters must be
+        double-quoted, as in <literal>"Sales"."Orders"</literal>.  A
+        partitioned table stands for all of its partitions, which are
+        repacked one at a time.  The default is empty, so nothing is
+        repacked.  Only superusers and users with the appropriate
+        <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-threshold" xreflabel="dbblue_repack_threshold">
+      <term><varname>dbblue_repack_threshold</varname> (<type>floating point</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_threshold</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The bloat ratio at which a listed table is repacked: the table's size
+        on disk divided by an estimate of the size its live rows need, made
+        from the planner statistics (row count, and each column's average
+        width counted only in the rows where it is not null) and the table's
+        fillfactor.  The table's TOAST data, where long values such as HTML
+        are kept, is counted in the same ratio, its need estimated from its
+        number of live chunks; until its first vacuum it is left out.
+        Indexes are not measured.  <literal>1.0</literal> means no bloat;
+        the default, <literal>1.5</literal>, repacks a table once it is half
+        as large again as it needs to be.  The estimate leaves out some
+        per-row overhead, so a freshly packed table measures a little over
+        <literal>1.0</literal>, up to about <literal>1.2</literal>; a
+        threshold that low would repack tables that are not bloated.  The
+        estimate needs current statistics,
+        which autovacuum normally keeps up to date.  Only superusers and
+        users with the appropriate <literal>SET</literal> privilege can
+        change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-min-interval" xreflabel="dbblue_repack_min_interval">
+      <term><varname>dbblue_repack_min_interval</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_min_interval</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        The least time between two repacks of the same table, even if it
+        still looks bloated.  If this value is specified without units, it
+        is taken as seconds.  The default is one day
+        (<literal>1d</literal>).  Only superusers and users with the
+        appropriate <literal>SET</literal> privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-naptime" xreflabel="dbblue_repack_naptime">
+      <term><varname>dbblue_repack_naptime</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_naptime</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        How often automatic repack checks the listed tables.  If this value
+        is specified without units, it is taken as seconds.  The default is
+        five minutes (<literal>5min</literal>).  This parameter can only be
+        set in the <filename>postgresql.conf</filename> file or on the server
+        command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-repack-database" xreflabel="dbblue_repack_database">
+      <term><varname>dbblue_repack_database</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_repack_database</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Restricts automatic repack to one database.  When empty, the
+        default, every database where
+        <xref linkend="guc-dbblue-repack-enabled"/> is on is considered; when
+        set to a database name, only that database is, whatever the others'
+        <varname>dbblue_repack_enabled</varname> says.  Naming a database that
+        does not exist gives a warning, and nothing is repacked until it
+        exists.  This parameter can only be set in the
+        <filename>postgresql.conf</filename> file or on the server command
+        line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
 
@@ -10572,16 +11217,319 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         other than <literal>zstd</literal> only changes the
         <emphasis>default</emphasis>; a session can still request zstd
         explicitly.  Turning this parameter off is therefore the only way to
-        guarantee that a cluster produces no new zstd-compressed data.
-        That is required when the data directory must remain readable by a
-        server built without zstd support, such as a standby running
-        unmodified <productname>PostgreSQL</productname>.
+        guarantee that a cluster produces no new zstd-compressed
+        <acronym>TOAST</acronym> data.  It does not affect
+        <xref linkend="guc-wal-compression"/>: on a server built with zstd,
+        <literal>wal_compression = zstd</literal> still writes zstd-compressed
+        full-page images.  Keeping both off zstd is required when the data
+        directory or its WAL must remain readable by a server built without
+        zstd support, such as a standby running unmodified
+        <productname>PostgreSQL</productname>.
        </para>
 
        <para>
         Turning it off does not convert data that is already compressed with
         zstd.  Use the <filename>contrib/dbblue_toast_tools</filename>
         extension to find and rewrite such values.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-fillfactor-map" xreflabel="dbblue_fillfactor_map">
+      <term><varname>dbblue_fillfactor_map</varname> (<type>string</type>)
+      <indexterm>
+       <primary><varname>dbblue_fillfactor_map</varname> configuration parameter</primary>
+      </indexterm>
+      <indexterm>
+       <primary>fillfactor</primary>
+       <secondary>default per table name</secondary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Gives tables a <xref linkend="reloption-fillfactor"/> by name when
+        they are created, so that heavily updated tables get free space for
+        <link linkend="storage-hot">heap-only tuple updates</link> without
+        each <command>CREATE TABLE</command> having to say so.  The value is
+        a comma-separated list of
+        <replaceable>name</replaceable><literal>:</literal><replaceable>fillfactor</replaceable>
+        entries, for example:
+<programlisting>
+dbblue_fillfactor_map = 'res.partner:70, stock.move:75, account.move.line:80'
+</programlisting>
+        The default is an empty string, which disables the feature.  Any
+        user can change this setting.
+       </para>
+
+       <para>
+        Each <replaceable>fillfactor</replaceable> must be an integer from
+        10 to 100.  Whitespace around names, numbers and commas is ignored,
+        and if a name appears more than once the last entry wins.  A
+        malformed value (a missing <literal>:</literal>, an empty name, a
+        name longer than 63 bytes, or a fillfactor that is not a number or is
+        out of range) is rejected when it is set, and the error says which
+        entry is wrong.  63 bytes is the longest a table name can be:
+        <productname>PostgreSQL</productname> truncates longer identifiers
+        (see <xref linkend="sql-syntax-identifiers"/>), so a longer entry
+        could never match a table.
+       </para>
+
+       <para>
+        A <replaceable>name</replaceable> is matched against the unqualified
+        name of the table being created, ignoring case, with every dot
+        treated as an underscore.  So <literal>res.partner</literal> (a model
+        name) matches a table named <literal>res_partner</literal>, in any
+        schema.  Names cannot be schema-qualified: an entry
+        <literal>public.orders</literal> matches a table named
+        <literal>public_orders</literal>, not <literal>orders</literal> in
+        schema <literal>public</literal>.
+       </para>
+
+       <para>
+        The map applies to ordinary tables only, including partitions and
+        tables created by <command>CREATE TABLE AS</command>; it does not
+        apply to partitioned tables or materialized views.  A
+        <literal>fillfactor</literal> given explicitly in
+        <literal>WITH (...)</literal> takes precedence.  The fillfactor is
+        stored with the table when it is created, so changing this setting
+        afterwards does not affect existing tables; use
+        <command>ALTER TABLE ... SET (fillfactor = ...)</command> for those.
+       </para>
+
+       <para>
+        Because the map is applied whenever a table is created, it also
+        applies when a table is recreated by a restore
+        (<application>pg_restore</application>, or
+        <application>psql</application> with a plain-format dump) or by
+        <application>pg_upgrade</application>.  A table whose fillfactor was
+        set, by hand or by the map, keeps that value, because the dump
+        records it.  A table with no fillfactor gets the map's value,
+        including one where an administrator ran
+        <command>ALTER TABLE ... RESET (fillfactor)</command> to remove it.
+        To keep the default for a mapped table across a dump and restore, set
+        it explicitly with
+        <command>ALTER TABLE ... SET (fillfactor = 100)</command> instead of
+        resetting it.
+       </para>
+
+       <para>
+        A partitioned table stores no rows, so it has no fillfactor; each
+        partition has its own, and a partition's name (such as
+        <literal>account_move_line_p20261101</literal>) does not match the
+        model's map entry.  When <filename>contrib/dbblue_partition</filename>
+        partitions a table that has no fillfactor of its own, it gives every
+        partition, including those created later, the fillfactor the map
+        gives the table's name.  The function
+        <function>dbblue_fillfactor_lookup(<parameter>name</parameter> <type>text</type>)</function>
+        returns that value for a table or model name, matched the same way,
+        or null if the map gives none.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-safe-mode" xreflabel="dbblue_safe_mode">
+      <term><varname>dbblue_safe_mode</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_safe_mode</varname> configuration parameter</primary>
+      </indexterm>
+      <indexterm>
+       <primary>safe mode</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Refuses statements that would change every row of a table: an
+        <command>UPDATE</command> or <command>DELETE</command> without a
+        <literal>WHERE</literal> clause that restricts it, a
+        <command>MERGE</command> action that updates or deletes without a
+        restricting condition, and, if
+        <xref linkend="guc-dbblue-safe-mode-truncate"/> is also on,
+        <command>TRUNCATE</command> of a table that has data.  It guards
+        against mistakes such as running a statement whose
+        <literal>WHERE</literal> clause was forgotten or lost; it is not a
+        security boundary, since a determined user can still write a
+        restriction that matches every row (see below).  The default is
+        <literal>off</literal>.
+       </para>
+
+       <para>
+        Only superusers can change this setting, so a session cannot turn it
+        off for itself, not even through a function's <literal>SET</literal>
+        clause.  It is meant to be enabled per role, for the people and tools
+        that run statements by hand:
+<programlisting>
+ALTER ROLE analyst SET dbblue_safe_mode = on;
+</programlisting>
+        This takes effect at the role's next login: a session that is already
+        open keeps running without safe mode until it reconnects, and
+        <literal>SHOW dbblue_safe_mode</literal> in it still shows
+        <literal>off</literal>.
+        A refused statement fails with SQLSTATE <literal>0A000</literal>
+        (<literal>feature_not_supported</literal>), not an integrity-constraint
+        code, so clients do not report it as invalid data; for example:
+<screen>
+ERROR:  DELETE requires a WHERE clause because dbblue_safe_mode is enabled
+DETAIL:  Safe mode refuses statements that would change every row of a table.
+HINT:  Add a WHERE clause selecting the rows to change, or ask a superuser to turn dbblue_safe_mode off.
+</screen>
+       </para>
+
+       <para>
+        When it is on, the following are refused:
+        <itemizedlist>
+         <listitem>
+          <para>
+           <command>UPDATE</command> and <command>DELETE</command> with no
+           <literal>WHERE</literal> clause.
+          </para>
+         </listitem>
+         <listitem>
+          <para>
+           <command>UPDATE</command> and <command>DELETE</command> whose
+           <literal>WHERE</literal> clause reduces to a constant true, such as
+           <literal>WHERE true</literal>, <literal>WHERE 1 = 1</literal> or
+           <literal>WHERE 1 = 1 OR id = 5</literal>.
+          </para>
+         </listitem>
+         <listitem>
+          <para>
+           <command>UPDATE</command> and <command>DELETE</command> whose
+           <literal>WHERE</literal> clause does not refer to any column of the
+           table being changed, such as <literal>WHERE false</literal>,
+           <literal>WHERE now() &lt; '2000-01-01'</literal>, or an
+           <literal>UPDATE ... FROM</literal> whose <literal>WHERE</literal>
+           clause mentions only the other table.  Such a clause selects either
+           every row of the table or none.
+          </para>
+         </listitem>
+         <listitem>
+          <para>
+           A <command>MERGE</command> action that updates or deletes, in a
+           <literal>WHEN MATCHED</literal> or <literal>WHEN NOT MATCHED BY
+           SOURCE</literal> clause, when its <literal>ON</literal> condition
+           together with its own <literal>WHEN</literal> condition reduces to a
+           constant true, for example <literal>ON true</literal> with
+           <literal>WHEN MATCHED THEN UPDATE</literal>, or <literal>ON
+           false</literal> with <literal>WHEN NOT MATCHED BY SOURCE THEN
+           DELETE</literal>.  Actions that only insert are not affected.
+          </para>
+         </listitem>
+         <listitem>
+          <para>
+           <command>TRUNCATE</command> of a table that has data, only when
+           <xref linkend="guc-dbblue-safe-mode-truncate"/> is on.  By default
+           safe mode does not check <command>TRUNCATE</command>, like
+           <productname>MySQL</productname>'s safe updates: it is meant to
+           catch a forgotten <literal>WHERE</literal> clause, and a
+           <command>TRUNCATE</command> is not typed by accident.
+          </para>
+         </listitem>
+        </itemizedlist>
+       </para>
+
+       <para>
+        The check applies wherever such a statement appears: on its own, in a
+        <literal>WITH</literal> query
+        (<literal>WITH d AS (DELETE FROM t RETURNING *) ...</literal>), under
+        <command>EXPLAIN</command> with or without <literal>ANALYZE</literal>,
+        and in <command>PREPARE</command>.  A statement that a rule rewrites
+        into another one is checked again after rewriting.
+       </para>
+
+       <para>
+        Temporary tables are not checked.  Only the session that created one
+        can see it, and it is dropped when the session ends, so changing every
+        row of one loses nothing that anyone else relies on; scripts often load
+        data into a temporary table and clean it up with whole-table
+        <command>UPDATE</command>s before using it.  Every other table is
+        checked, including unlogged tables.  A temporary view is checked like
+        any other view, since its rows can belong to a normal table, and a
+        statement that a rule on a temporary table rewrites into a change of a
+        normal table is checked against that table.
+       </para>
+
+       <para>
+        A statement stored in a function or a rule is checked when it runs,
+        not when it is stored: storing it changes no rows.  So a
+        <application>PL/pgSQL</application> or SQL-language function (with a
+        <literal>BEGIN ATOMIC</literal> body or not) and a rule whose action
+        updates or deletes every row can be created, and restored by
+        <application>pg_restore</application>, while safe mode is on; calling
+        the function, or running a statement the rule rewrites, is refused.
+       </para>
+
+       <para>
+        A <literal>WHERE</literal> clause that refers to the table's columns is
+        accepted, as in <literal>UPDATE t SET ... FROM s WHERE t.id =
+        s.id</literal>, also when the reference is inside a subquery, as in
+        <literal>WHERE EXISTS (SELECT 1 FROM s WHERE s.t_id = t.id)</literal>.
+        A subquery that never mentions the table does not count, so
+        <literal>WHERE s.batch = (SELECT max(batch) FROM s)</literal> with the
+        join to <literal>t</literal> forgotten is refused.  A restriction that
+        refers to the table but matches every row is not detected, such as
+        <literal>WHERE id IS NOT NULL</literal> on a column that is never null.
+       </para>
+
+       <para>
+        Turning safe mode on, with <command>SET</command> or by changing the
+        configuration file and reloading it, invalidates the session's cached
+        plans: statements prepared with <command>PREPARE</command>, those
+        planned by <application>PL/pgSQL</application> functions, and those
+        cached by AutoPrepare.  They are checked again on their next use, so a
+        plan made while safe mode was off cannot run once it is on.
+       </para>
+
+       <para>
+        Do not enable it for the role that <productname>Odoo</productname>
+        connects as.  <productname>Odoo</productname> runs statements that
+        change every row on purpose, for example when it neutralizes a
+        duplicated or restored database, when it loads demo data, and in some
+        scheduled actions, and those then fail.  A failed neutralization is
+        dangerous: <productname>Odoo</productname> has already created the
+        copy when it neutralizes it, and does not remove it when that fails.
+        The copy is left with its scheduled actions and its outgoing and
+        incoming mail servers active, and with the same
+        <literal>database.uuid</literal> as production, so once an
+        <productname>Odoo</productname> worker serves it, it can send emails
+        to real customers and fetch messages from production's mailbox.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-dbblue-safe-mode-truncate" xreflabel="dbblue_safe_mode_truncate">
+      <term><varname>dbblue_safe_mode_truncate</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_safe_mode_truncate</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Makes <xref linkend="guc-dbblue-safe-mode"/> also refuse
+        <command>TRUNCATE</command> of a table that has data.  It has no effect
+        while <varname>dbblue_safe_mode</varname> is off.  The default is
+        <literal>off</literal>, so safe mode does not check
+        <command>TRUNCATE</command> at all.  Only superusers can change this
+        setting.
+       </para>
+
+       <para>
+        When it is on, every table a <command>TRUNCATE</command> would empty is
+        checked: those named, their partitions and inheritance children, and
+        those added by <literal>CASCADE</literal>.  The first one that has data
+        is named in the error:
+<screen>
+ERROR:  TRUNCATE of table "res_partner" is not allowed because dbblue_safe_mode_truncate is enabled
+DETAIL:  The table contains data, and TRUNCATE removes every row.
+</screen>
+        A table without data, meaning it has no pages on disk, can still be
+        truncated, since nothing is lost.  This is what a parallel
+        <application>pg_restore</application> does to each table it has just
+        created before loading it, so restoring as a role with both settings on
+        works.  A table whose rows were all deleted keeps its pages until
+        <command>VACUUM</command> releases them, and counts as having data.  A
+        foreign table counts as having data.  A temporary table can always be
+        truncated.  A <command>TRUNCATE</command> replayed by logical
+        replication is never checked.
        </para>
       </listitem>
      </varlistentry>
@@ -11490,6 +12438,40 @@ SET XML OPTION { DOCUMENT | CONTENT };
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-dbblue-default-builtin-locale" xreflabel="dbblue_default_builtin_locale">
+      <term><varname>dbblue_default_builtin_locale</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>dbblue_default_builtin_locale</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When on (the default), a <command>CREATE DATABASE</command> that
+        names no <literal>TEMPLATE</literal>, <literal>ENCODING</literal>,
+        <literal>LOCALE</literal>, <literal>LC_COLLATE</literal>,
+        <literal>LC_CTYPE</literal>, <literal>BUILTIN_LOCALE</literal>,
+        <literal>ICU_LOCALE</literal> or <literal>LOCALE_PROVIDER</literal>
+        option creates the database from <literal>template0</literal> with
+        <literal>UTF8</literal> encoding, the builtin
+        <literal>C.UTF-8</literal> locale, and <literal>C</literal> for
+        <literal>LC_COLLATE</literal> and <literal>LC_CTYPE</literal>.  The
+        same applies to <literal>LC_COLLATE = 'C'</literal> combined with
+        <literal>UTF8</literal> encoding and
+        <literal>TEMPLATE template0</literal>, the form Odoo uses.  Such a
+        database does not use <literal>template1</literal>: a
+        <literal>WARNING</literal> says so when no options were given, and a
+        <literal>NOTICE</literal> for the <literal>LC_COLLATE = 'C'</literal>
+        form.
+       </para>
+       <para>
+        Turn this off for the standard <productname>PostgreSQL</productname>
+        behaviour, where <command>CREATE DATABASE</command> copies
+        <literal>template1</literal>.  See <xref linkend="sql-createdatabase"/>
+        for details.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
 
     </sect2>
@@ -11775,21 +12757,24 @@ dynamic_library_path = 'C:\tools\postgresql;H:\my_project\lib;$libdir'
         A path to search for extensions, specifically extension control files
         (<filename><replaceable>name</replaceable>.control</filename>).  The
         remaining extension script and secondary control files are then loaded
-        from the same directory where the primary control file was found.
+        from the same directory where the primary control file was found,
+        unless the primary control file specifies a different
+        <literal>directory</literal>.
         See <xref linkend="extend-extensions-files"/> for details.
        </para>
 
        <para>
         The value for <varname>extension_control_path</varname> must be a
         list of absolute directory paths separated by colons (or semi-colons
-        on Windows).  If a list element starts
-        with the special string <literal>$system</literal>, the
+        on Windows).  If a list element is
+        the special string <literal>$system</literal>, the
         compiled-in <productname>PostgreSQL</productname> extension
         directory is substituted for <literal>$system</literal>; this
         is where the extensions provided by the standard
         <productname>PostgreSQL</productname> distribution are installed.
-        (Use <literal>pg_config --sharedir</literal> to find out the name of
-        this directory.) For example:
+        (This is the <filename>extension</filename> subdirectory of the
+        directory shown by <literal>pg_config --sharedir</literal>.)
+        For example:
 <programlisting>
 extension_control_path = '/usr/local/share/postgresql:/home/my_project/share:$system'
 </programlisting>
@@ -11801,7 +12786,9 @@ extension_control_path = 'C:\tools\postgresql;H:\my_project\share;$system'
         subdirectory <filename>extension</filename> which will contain the
         <filename>.control</filename> and <filename>.sql</filename> files; the
         <filename>extension</filename> suffix is automatically appended to
-        each path element.
+        each path element other than <literal>$system</literal>.
+        <literal>$system</literal> cannot be combined with other path
+        components, as in <literal>$system/foo</literal>.
        </para>
 
        <para>

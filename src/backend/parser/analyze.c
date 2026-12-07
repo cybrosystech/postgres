@@ -49,10 +49,13 @@
 #include "parser/parse_target.h"
 #include "parser/parse_type.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/guc_hooks.h"
 #include "utils/lsyscache.h"
+#include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
@@ -71,9 +74,56 @@ post_parse_analyze_hook_type post_parse_analyze_hook = NULL;
 /* GUC: reject UPDATE/DELETE statements that have no WHERE clause */
 bool		dbblue_safe_mode = false;
 
+/* GUC: whether safe mode also refuses TRUNCATE of a table with data */
+bool		dbblue_safe_mode_truncate = false;
+
+/* see analyze.h */
+int			dbblue_safe_mode_storing = 0;
+
+/*
+ * dbblue_safe_mode_ignores_relation
+ *		Is this a temporary table, which safe mode leaves alone?
+ *
+ * Only the session that created a temporary table can see it, and it is
+ * dropped when the session ends, so changing every row of one cannot lose
+ * anything another session, or a later one, relies on.  Scripts use them as
+ * scratch space -- create one, COPY into it, clean it up with whole-table
+ * UPDATEs, join it to the real table -- and guarding them would make that
+ * impossible, since even "WHERE true" is refused.  Every other table is
+ * guarded, unlogged ones included: an unlogged table is shared and outlives
+ * the session, and an Odoo table may have been switched to unlogged with
+ * ALTER TABLE ... SET UNLOGGED.
+ *
+ * Only a table counts, never a view.  A temporary view can be defined over a
+ * normal table, so its rows are that table's rows; and rewriting folds the
+ * view's own WHERE clause into the statement, so if the parse-time check let
+ * "DELETE FROM temp_view" through, the rewritten statement would look
+ * restricted and nothing would stop it.  For the same reason the rewritten
+ * statement is judged by the table it finally changes, so a rule on a
+ * temporary table that turns the change into one on a normal table is
+ * checked.
+ */
+bool
+dbblue_safe_mode_ignores_relation(Oid relid)
+{
+	char		relkind;
+
+	if (!OidIsValid(relid))
+		return false;
+
+	relkind = get_rel_relkind(relid);
+	if (relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE)
+		return false;
+
+	return get_rel_persistence(relid) == RELPERSISTENCE_TEMP;
+}
+
 /*
  * dbblue_safe_mode_check
  *		Refuse a statement that would change every row of a table.
+ *
+ * "relid" is the table the command changes; a temporary table is not
+ * guarded (see dbblue_safe_mode_ignores_relation).
  *
  * "qual" is the *transformed* restriction limiting which rows the command
  * touches -- the WHERE clause of an UPDATE or DELETE, or for MERGE the ON
@@ -87,20 +137,43 @@ bool		dbblue_safe_mode = false;
  *
  * That fold is necessarily incomplete: whether an arbitrary predicate matches
  * every row cannot be decided without running it, so anything that does not
- * reduce to a constant is allowed through -- "WHERE (SELECT 1) = 1" still
- * gets past.  This is a guard against changing every row by accident, not a
+ * reduce to a constant is allowed through here.  The check after rewriting
+ * also requires the restriction to mention the table (qual_reaches_result_rel),
+ * but "WHERE id IS NOT NULL" on a column that is never null still gets past.
+ * This is a guard against changing every row by accident, not a
  * sandbox against someone determined to do it deliberately; for that, do not
  * grant the privilege in the first place.
+ *
+ * Nothing is checked while dbblue_safe_mode_storing is raised, i.e. while a
+ * statement is parsed to be stored -- a CREATE RULE action, a BEGIN ATOMIC
+ * body, a SQL function body being validated -- rather than run.  Storing it
+ * changes no rows, and refusing it would only make such objects impossible
+ * to create or restore (pg_restore would fail on them).  The statement is
+ * checked when it actually runs: a rule's action when the rewriter applies
+ * it, a function's statements when the function is called.
+ *
+ * Every safe mode refusal reports ERRCODE_FEATURE_NOT_SUPPORTED, the code
+ * PostgreSQL uses for valid statements it declines to run.  Not anything in
+ * class 23 (integrity constraint violation): that describes bad data, and
+ * 23001 in particular is what a foreign key's ON DELETE RESTRICT raises.
+ * Clients act on the class -- psycopg2 raises IntegrityError for it, which
+ * Odoo shows as a validation error and logs without a traceback, and which
+ * code catching IntegrityError for its own constraint cases silently
+ * swallows -- so a refused statement must not look like one.
  */
 void
-dbblue_safe_mode_check(const char *cmd, const char *restriction, Node *qual)
+dbblue_safe_mode_check(Oid relid, const char *cmd, const char *restriction,
+					   Node *qual)
 {
-	if (!dbblue_safe_mode)
+	if (!dbblue_safe_mode || dbblue_safe_mode_storing > 0)
+		return;
+
+	if (dbblue_safe_mode_ignores_relation(relid))
 		return;
 
 	if (qual == NULL)
 		ereport(ERROR,
-				errcode(ERRCODE_RESTRICT_VIOLATION),
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				errmsg("%s requires a %s because dbblue_safe_mode is enabled",
 					   cmd, restriction),
 				errdetail("Safe mode refuses statements that would change every row of a table."),
@@ -123,7 +196,7 @@ dbblue_safe_mode_check(const char *cmd, const char *restriction, Node *qual)
 		 */
 		if (!con->constisnull && DatumGetBool(con->constvalue))
 			ereport(ERROR,
-					errcode(ERRCODE_RESTRICT_VIOLATION),
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					errmsg("%s with an always-true %s is not allowed because dbblue_safe_mode is enabled",
 						   cmd, restriction),
 					errdetail("The %s reduces to true, so the statement would change every row of a table.",
@@ -131,6 +204,32 @@ dbblue_safe_mode_check(const char *cmd, const char *restriction, Node *qual)
 					errhint("Use a %s selecting the rows to change, or ask a superuser to turn dbblue_safe_mode off.",
 							restriction));
 	}
+}
+
+/*
+ * assign_dbblue_safe_mode
+ *		GUC assign hook: when safe mode is switched on, invalidate this
+ *		session's cached plans.
+ *
+ * The guard runs when a statement is parsed and rewritten, which a cached
+ * plan skips on reuse, and nothing else invalidates a plan when this setting
+ * changes.  Without this, a plan cached while safe mode was off -- PREPARE,
+ * a PL/pgSQL statement, an AutoPrepare entry -- would keep running unchecked
+ * once it was on: in a superuser's session that switches it on, or in every
+ * running session (pooled Odoo connections included) when it is enabled in
+ * postgresql.conf and the configuration reloaded.  Invalidated plans are
+ * parsed and rewritten again on their next use, so both checks apply to them.
+ *
+ * ResetPlanCache() only marks plans invalid; it allocates nothing and cannot
+ * fail, as an assign hook must not.  Switching safe mode off needs nothing: a
+ * plan that passed the stricter check is still fine.  The hook runs before
+ * the variable is updated, so dbblue_safe_mode still holds the old value.
+ */
+void
+assign_dbblue_safe_mode(bool newval, void *extra)
+{
+	if (newval && !dbblue_safe_mode)
+		ResetPlanCache();
 }
 
 static Query *transformOptionalSelectInto(ParseState *pstate, Node *parseTree);
@@ -401,6 +500,12 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * with no WHERE would look restricted and be allowed -- which would quietly
  * weaken the guard for the ordinary case it exists to catch.  The parse-time
  * check still refuses that, and this one only adds refusals.
+ *
+ * A statement stored in a rule action or a BEGIN ATOMIC body is never parsed
+ * again when it runs, so no parse-time check sees it.  The rewriter therefore
+ * also calls this, with before_view_expansion, on a statement whose target is
+ * a view, before it merges an automatically updatable view's WHERE or splits
+ * an INSTEAD OF trigger view into a scanned copy and a target copy.
  */
 /*
  * qual_reaches_result_rel
@@ -413,21 +518,21 @@ transformOptionalSelectInto(ParseState *pstate, Node *parseTree)
  * past the parse-time check -- rewriting keeps the user's WHERE clause but
  * re-points it at the view's own scan, leaving the delete target unfiltered.
  *
- * Queries containing sublinks are exempted.  pull_varnos() does not look
- * inside an unflattened SubLink, so a correlated "WHERE EXISTS (SELECT ...
- * WHERE s.id = t.id)" would look like it never mentions t and be refused
- * although it restricts perfectly well.  Rule rewriting produces a plain
- * join rather than a sublink, so the case this exists for is still caught.
+ * A subquery is no exception.  pull_varnos() also collects the target
+ * columns a subquery in the restriction refers to, so a correlated "EXISTS
+ * (SELECT 1 FROM s WHERE s.t_id = t.id)" counts; a subquery that never
+ * mentions the target narrows nothing, so "UPDATE t ... FROM s WHERE s.batch
+ * = (SELECT max(batch) FROM s)", which forgets to join s to t and changes
+ * every row of t, is refused like the same statement without the subquery.
+ * A subquery in the SET list or RETURNING makes no difference either.
  */
 static bool
-qual_reaches_result_rel(Query *query, Node *qual)
+qual_reaches_result_rel(Query *query, Node *qual, bool before_view_expansion)
 {
 	Bitmapset  *varnos;
 
 	if (qual == NULL)
 		return false;
-	if (query->hasSubLinks)
-		return true;			/* cannot tell; assume it does */
 	if (query->resultRelation <= 0)
 		return true;
 
@@ -438,10 +543,15 @@ qual_reaches_result_rel(Query *query, Node *qual)
 	 * not still be the view.  For such a view the rewriter duplicates its RTE
 	 * -- one copy is scanned (and carries the WHERE), the other is the target
 	 * -- so the qual never mentions the target RTE and this test would always
-	 * fail.  The trigger only fires for the WHERE-selected rows and the
-	 * parse-time check already verified that WHERE restricts, so accept it.
+	 * fail.  The trigger only fires for the WHERE-selected rows, and the
+	 * rewriter already checked, before making the copies, that the WHERE
+	 * restricts and names the view, so accept it.
+	 *
+	 * That earlier check is the before_view_expansion one: nothing has been
+	 * duplicated yet, so there the qual must name the view like any table.
 	 */
-	if (rt_fetch(query->resultRelation, query->rtable)->relkind == RELKIND_VIEW)
+	if (!before_view_expansion &&
+		rt_fetch(query->resultRelation, query->rtable)->relkind == RELKIND_VIEW)
 		return true;
 
 	varnos = pull_varnos(NULL, qual);
@@ -451,6 +561,19 @@ qual_reaches_result_rel(Query *query, Node *qual)
 /*
  * dbblue_safe_mode_reject_unreached
  *		Complain that `qual` leaves every row of the target reachable.
+ *
+ * A restriction that never mentions the target selects every row of it or
+ * none, depending on values the statement does not control -- whether the
+ * other table has a matching row, a parameter, a PL/pgSQL variable -- so the
+ * detail says exactly that rather than claiming every row.
+ *
+ * The hint depends on where the statement came from.  Mostly it is the
+ * user's own: an UPDATE ... FROM, DELETE ... USING or MERGE whose condition
+ * filters the other table but never ties it to the target (a forgotten
+ * join), so tell them to add one.  Otherwise a rule produced it, by
+ * rewriting a restricted statement into an unrestricted change of another
+ * table, and adding conditions to what the user wrote will not help.  MERGE
+ * never comes from a rule: it cannot run on a table that has rules.
  */
 static void
 dbblue_safe_mode_reject_unreached(Query *query, const char *cmd,
@@ -459,25 +582,65 @@ dbblue_safe_mode_reject_unreached(Query *query, const char *cmd,
 	RangeTblEntry *rte = rt_fetch(query->resultRelation, query->rtable);
 	const char *relname = get_rel_name(rte->relid);
 
-	ereport(ERROR,
-			errcode(ERRCODE_RESTRICT_VIOLATION),
-			errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
-				   cmd, relname ? relname : "?"),
-			errdetail("The %s does not refer to \"%s\", so it cannot select which of its rows are changed.",
-					  restriction, relname ? relname : "?"),
-			errhint("This can happen when a rule rewrites the statement onto a different table. Restrict the statement on \"%s\" itself, or ask a superuser to turn dbblue_safe_mode off.",
-					relname ? relname : "?"));
+	if (relname == NULL)
+		relname = "?";
+
+	if (query->querySource != QSRC_ORIGINAL)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("A rule rewrote the statement into this change of \"%s\". Change \"%s\" directly, with a WHERE clause selecting its rows, or ask a superuser to turn dbblue_safe_mode off.",
+						relname, relname));
+	else if (query->commandType == CMD_MERGE)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("Add a condition on a column of \"%s\" to the ON clause, such as one joining it to the source.",
+						relname));
+	else
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("%s would change every row of \"%s\" because dbblue_safe_mode is enabled",
+					   cmd, relname),
+				errdetail("The %s does not refer to \"%s\", so it selects either every row of it or none.",
+						  restriction, relname),
+				errhint("Add a condition on a column of \"%s\" to the WHERE clause, such as one joining it to the other table in FROM or USING.",
+						relname));
 }
 
 void
-dbblue_safe_mode_check_rewritten(Query *query)
+dbblue_safe_mode_check_rewritten(Query *query, bool before_view_expansion)
 {
-	if (!dbblue_safe_mode)
+	ListCell   *lc_cte;
+
+	if (!dbblue_safe_mode || dbblue_safe_mode_storing > 0)
 		return;
 
 	/* Utility statements carry no row restriction to inspect. */
 	if (query->commandType == CMD_UTILITY || query->utilityStmt != NULL)
 		return;
+
+	/*
+	 * A data-modifying statement in WITH is rewritten in place, inside the
+	 * enclosing query's cteList, so check it too: the enclosing query is
+	 * often a plain SELECT, which the switch below would pass without ever
+	 * looking at what its WITH clause changes.  PostgreSQL allows such
+	 * statements only at the top level of WITH, but recursing costs nothing.
+	 */
+	foreach(lc_cte, query->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc_cte);
+
+		if (IsA(cte->ctequery, Query))
+			dbblue_safe_mode_check_rewritten((Query *) cte->ctequery,
+											 before_view_expansion);
+	}
 
 	switch (query->commandType)
 	{
@@ -487,10 +650,16 @@ dbblue_safe_mode_check_rewritten(Query *query)
 				const char *cmd = (query->commandType == CMD_DELETE) ?
 					"DELETE" : "UPDATE";
 				Node	   *qual = query->jointree ? query->jointree->quals : NULL;
+				Oid			relid = rt_fetch(query->resultRelation,
+											 query->rtable)->relid;
 
-				dbblue_safe_mode_check(cmd, "WHERE clause", qual);
+				/* judged by the table finally changed, not the one named */
+				if (dbblue_safe_mode_ignores_relation(relid))
+					break;
 
-				if (!qual_reaches_result_rel(query, qual))
+				dbblue_safe_mode_check(relid, cmd, "WHERE clause", qual);
+
+				if (!qual_reaches_result_rel(query, qual, before_view_expansion))
 					dbblue_safe_mode_reject_unreached(query, cmd, "WHERE clause");
 			}
 			break;
@@ -498,6 +667,11 @@ dbblue_safe_mode_check_rewritten(Query *query)
 		case CMD_MERGE:
 			{
 				ListCell   *lc;
+				Oid			relid = rt_fetch(query->resultRelation,
+											 query->rtable)->relid;
+
+				if (dbblue_safe_mode_ignores_relation(relid))
+					break;
 
 				foreach(lc, query->mergeActionList)
 				{
@@ -521,12 +695,14 @@ dbblue_safe_mode_check_rewritten(Query *query)
 													  list_make2(reach, action->qual),
 													  -1);
 
-					dbblue_safe_mode_check(action->commandType == CMD_DELETE ?
+					dbblue_safe_mode_check(relid,
+										   action->commandType == CMD_DELETE ?
 										   "MERGE ... THEN DELETE" :
 										   "MERGE ... THEN UPDATE",
 										   "condition", reach);
 
-					if (!qual_reaches_result_rel(query, reach))
+					if (!qual_reaches_result_rel(query, reach,
+												 before_view_expansion))
 						dbblue_safe_mode_reject_unreached(query,
 														  action->commandType == CMD_DELETE ?
 														  "MERGE ... THEN DELETE" :
@@ -861,7 +1037,8 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 	 * and folding a collatable comparison before its collation is resolved
 	 * fails ("could not determine which collation to use").
 	 */
-	dbblue_safe_mode_check("DELETE", "WHERE clause", qual);
+	dbblue_safe_mode_check(RelationGetRelid(pstate->p_target_relation),
+						   "DELETE", "WHERE clause", qual);
 
 	/* this must be done after collations, for reliable comparison of exprs */
 	if (pstate->p_hasAggs)
@@ -2830,7 +3007,8 @@ transformUpdateStmt(ParseState *pstate, UpdateStmt *stmt)
 	assign_query_collations(pstate, qry);
 
 	/* see the matching comment in transformDeleteStmt */
-	dbblue_safe_mode_check("UPDATE", "WHERE clause", qual);
+	dbblue_safe_mode_check(RelationGetRelid(pstate->p_target_relation),
+						   "UPDATE", "WHERE clause", qual);
 
 	return qry;
 }

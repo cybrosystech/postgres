@@ -212,10 +212,19 @@
 #backend_flush_after = 0                # measured in pages, 0 disables
 #dbblue_heap_bulk_extend_size = 0      # measured in pages, 0 disables
                                         # (upstream behaviour), -1 sizes it
-                                        # from shared_buffers
+                                        # from shared_buffers; applies to all
+                                        # inserts, capped at 1/16 of the
+                                        # table and 999 pages
 #dbblue_index_bulk_extend_size = 0     # measured in pages, 0 disables
                                         # (upstream behaviour), -1 sizes it
-                                        # from shared_buffers
+                                        # from shared_buffers; applies to all
+                                        # btree page splits, capped at 1/16
+                                        # of the index
+#dbblue_bulk_write_maxpages = 32        # pages buffered before each flush
+                                        # during bulk writes (1-512)
+#dbblue_enable_tableam_multi_insert = off  # batch the initial insert of
+                                        # CREATE TABLE AS and (REFRESH)
+                                        # MATERIALIZED VIEW
 #effective_io_concurrency = 16          # 1-1000; 0 disables issuing multiple simultaneous IO requests
 #maintenance_io_concurrency = 16        # 1-1000; same as effective_io_concurrency
 #io_max_combine_limit = 128kB           # usually 1-128 blocks (depends on OS)
@@ -236,12 +245,18 @@
 
 # - Worker Processes -
 
-#max_worker_processes = 8               # (change requires restart)
+#max_worker_processes = 20              # (change requires restart)
 #max_parallel_workers_per_gather = 2    # limited by max_parallel_workers
 #max_parallel_maintenance_workers = 2   # limited by max_parallel_workers
 #max_parallel_workers = 8               # number of max_worker_processes that
                                         # can be used in parallel operations
 #parallel_leader_participation = on
+#dbblue_create_brin = off               # create BRIN indexes on create_date
+                                        # columns automatically, per database
+#dbblue_brin_min_pages = 1000           # only on tables of at least this many
+                                        # pages (8kB each); 0 = no minimum
+#dbblue_brin_database = ''              # obsolete; dbblue_create_brin is
+                                        # set per database instead
 
 
 #------------------------------------------------------------------------------
@@ -267,9 +282,10 @@
 #full_page_writes = on                  # recover from partial page writes
 #wal_log_hints = off                    # also do full page writes of non-critical updates
                                         # (change requires restart)
-#wal_compression = off                  # enables compression of full-page writes;
+#wal_compression = lz4                  # enables compression of full-page writes;
                                         # off, on, zstd, lz4, or pglz (on means the first
                                         # of zstd, lz4 and pglz, supported by the build)
+                                        # default: lz4, or pglz if built without lz4
 #wal_init_zero = on                     # zero-fill new WAL files
 #wal_recycle = on                       # recycle WAL files
 #wal_buffers = -1                       # min 32kB, -1 sets based on shared_buffers
@@ -385,6 +401,9 @@
                                 # from standby(s); '*' = all
 #synchronized_standby_slots = ''        # streaming replication standby server slot
                                 # names that logical walsender processes will wait for
+#dbblue_standby_max_lag = 64MB          # how far the dbblue_create_standby
+                                        # standby may fall behind and still
+                                        # accept connections; 0 disables
 
 # - Standby Servers -
 
@@ -432,8 +451,16 @@
 
 # - Planner Method Configuration -
 
-#dbblue_enable_groupjoin = off		# dbblue: fuse a hash join with the
-					# GROUP BY above it (opt-in per session)
+#dbblue_enable_groupjoin = off          # dbblue: fuse a hash join with the
+                                        # GROUP BY above it (opt-in per session)
+#dbblue_count_cache = off               # session-local COUNT(*) result cache;
+                                        # needs dbblue_track_relation_writes
+#dbblue_count_cache_ttl = 300s          # lifetime of COUNT cache entries
+#dbblue_offset_flip = off               # OFFSET-flip planner rewrite;
+                                        # needs dbblue_count_cache
+#dbblue_track_relation_writes = off     # per-relation write stamps for the
+                                        # COUNT cache
+                                        # (change requires restart)
 #enable_async_append = on
 #enable_bitmapscan = on
 #enable_gathermerge = on
@@ -691,6 +718,16 @@
                                         # than the specified size in kilobytes;
                                         # -1 disables, 0 logs all temp files
 #log_timezone = 'GMT'
+#dbblue_audit_enabled = on              # dedicated audit log; does nothing
+                                        # until dbblue_audit_tables is set
+#dbblue_audit_tables = ''               # comma-separated tables to audit
+#dbblue_audit_database = ''             # comma-separated databases; '' = all
+#dbblue_audit_operations = 'update,delete'  # which DML operations to record
+#dbblue_audit_exclude_columns = ''      # comma-separated columns to redact
+#dbblue_audit_changed_columns_only = off  # record only the columns an
+                                        # UPDATE changed
+#dbblue_audit_retention = '0'           # how much history to keep; 0 keeps all
+#dbblue_audit_prune_naptime = 1min      # how often expired rows are pruned
 
 # - Process Title -
 
@@ -722,6 +759,21 @@
 #log_parser_stats = off
 #log_planner_stats = off
 #log_executor_stats = off
+#dbblue_wait_sampling_enabled = off     # run the dbblue wait sampling collector
+#dbblue_wait_sampling_database = 'postgres'  # where samples are stored
+                                        # (change requires restart)
+#dbblue_wait_sampling_period = 10ms     # how often wait events are sampled
+#dbblue_wait_sampling_profile_period = 1s  # how often profile snapshots
+                                        # are flushed
+#dbblue_wait_sampling_flush_interval = 2s  # how often buffered history rows
+                                        # are written to disk
+#dbblue_wait_sampling_history_retention = 7d  # how long history and
+                                        # profile rows are kept
+#dbblue_wait_sampling_profile_pid = on  # group profile snapshots per pid
+#dbblue_wait_sampling_profile_queries = top  # none or top: tag rows with
+                                        # the query id
+#dbblue_wait_sampling_sample_cpu = on   # also sample backends that are not
+                                        # waiting on anything
 
 
 # - DBblue Wait Sampling -
@@ -780,6 +832,15 @@
 #autovacuum_vacuum_cost_limit = -1      # default vacuum cost limit for
                                         # autovacuum, -1 means use
                                         # vacuum_cost_limit
+#dbblue_repack_enabled = off            # rewrite bloated listed tables with
+                                        # REPACK (CONCURRENTLY); usually set
+                                        # per database with ALTER DATABASE
+#dbblue_repack_tables = ''              # comma-separated schema.table names
+#dbblue_repack_threshold = 1.5          # bloat ratio that triggers a repack
+#dbblue_repack_min_interval = 1d        # least time between two repacks of
+                                        # the same table
+#dbblue_repack_naptime = 5min           # time between bloat checks
+#dbblue_repack_database = ''            # '' = every database, or only this one
 
 # - Cost-Based Vacuum Delay -
 
@@ -809,6 +870,10 @@
 
 # - Statement Behavior -
 
+#dbblue_fillfactor_map = ''             # fillfactor for new tables, by name:
+                                        # 'name:NN, ...', NN 10-100, e.g.
+                                        # 'res.partner:70, stock.move:75'
+                                        # ('.' matches '_', case-insensitive)
 #client_min_messages = notice           # values in order of decreasing detail:
                                         #   debug5
                                         #   debug4
@@ -823,7 +888,8 @@
 #row_security = on
 #default_table_access_method = 'heap'
 #default_tablespace = ''                # a tablespace name, '' uses the default
-#default_toast_compression = zstd       # pglz, lz4, or zstd (dbblue default: zstd)
+#default_toast_compression = lz4        # pglz, lz4, or zstd (default: zstd if
+                                        # built with zstd, else lz4, else pglz)
 #temp_tablespaces = ''                  # a list of tablespace names, '' uses
                                         # only default tablespace
 #check_function_bodies = on
@@ -843,7 +909,10 @@
 #createrole_self_grant = ''             # set and/or inherit
 #event_triggers = on
 #dbblue_safe_mode = off                 # reject UPDATE/DELETE/MERGE that would
-                                        # change every row, and any TRUNCATE
+                                        # change every row
+                                        # (change requires superuser)
+#dbblue_safe_mode_truncate = off        # with dbblue_safe_mode, also reject
+                                        # TRUNCATE of a table with data
                                         # (change requires superuser)
 
 # - Locale and Formatting -
@@ -886,7 +955,9 @@
 
 #local_preload_libraries = ''
 #session_preload_libraries = ''
-shared_preload_libraries = 'pg_stat_statements,hypopg'	# (change requires restart)
+#shared_preload_libraries = 'pg_stat_statements,hypopg'        # (change requires restart)
+                                        # the index advisor needs both: keep
+                                        # them when adding a library
 #jit_provider = 'llvmjit'               # JIT library to use
 
 # - Other Defaults -

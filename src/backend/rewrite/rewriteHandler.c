@@ -39,6 +39,7 @@
 #include "rewrite/rewriteHandler.h"
 #include "rewrite/rewriteManip.h"
 #include "rewrite/rewriteSearchCycle.h"
+#include "parser/analyze.h"
 #include "rewrite/rowsecurity.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -4319,6 +4320,19 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		}
 
 		/*
+		 * dbblue: check a statement on a view while the view is still its
+		 * target, once in the query.  Expanding an automatically updatable
+		 * view merges the view's WHERE in, so "UPDATE view SET ..." with no
+		 * WHERE of its own looks restricted; an INSTEAD OF trigger view is
+		 * later split into a scanned copy and a target copy, and the WHERE no
+		 * longer names the target, so a forgotten join cannot be told apart.
+		 * A stored statement (a rule action, a BEGIN ATOMIC body) is never
+		 * parse-checked at all.
+		 */
+		if (!instead && rt_entry_relation->rd_rel->relkind == RELKIND_VIEW)
+			dbblue_safe_mode_check_rewritten(parsetree, true);
+
+		/*
 		 * If there was no unqualified INSTEAD rule, and the target relation
 		 * is a view without any INSTEAD OF triggers, see if the view can be
 		 * automatically updated.  If so, we perform the necessary query
@@ -4767,6 +4781,21 @@ QueryRewrite(Query *parsetree)
 
 	if (!foundOriginalQuery && lastInstead != NULL)
 		lastInstead->canSetTag = true;
+
+	/*
+	 * dbblue: re-check safe mode against what the rewriter produced.  Rules
+	 * can replace the statement the user wrote with one that touches every
+	 * row, so the parse-time check alone is not enough.  Done here rather
+	 * than in a caller so that every route is covered: ordinary statements
+	 * (pg_rewrite_query), AutoPrepare, and the commands that rewrite their
+	 * inner statement themselves -- EXPLAIN (whose ANALYZE runs it), CREATE
+	 * TABLE AS, DECLARE CURSOR, REFRESH MATERIALIZED VIEW.
+	 */
+	if (dbblue_safe_mode)
+	{
+		foreach(l, results)
+			dbblue_safe_mode_check_rewritten(lfirst_node(Query, l), false);
+	}
 
 	return results;
 }

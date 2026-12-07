@@ -170,6 +170,17 @@ test: dbblue_audit_owner
 # plus a dropped dbblue schema; run alone.
 test: dbblue_audit_crosspart
 
+# DBblue: dbblue_audit_exclude_columns masks a bare column name in every
+# audited table, keeps the qualified forms, and refuses entries that can never
+# match.  Self-contained, dae_ objects plus a dropped dbblue schema; run alone.
+test: dbblue_audit_exclude
+
+# DBblue: the Odoo user is credited only for a change that stamped the row as
+# Odoo's ORM does, not for one Odoo made with plain SQL.  Creates tables named
+# res_users/res_partner that the lookup matches, so run it alone;
+# self-contained, daa_ objects plus a dropped dbblue schema.
+test: dbblue_audit_actor
+
 # DBblue: fillfactor map is validated by a check hook (malformed value rejected
 # at SET), and applied to a matching CREATE TABLE.  Self-contained, dff_ objects.
 test: dbblue_fillfactor
@@ -181,7 +192,10 @@ test: dbblue_safe_update
 
 # DBblue: the raw bulk-insert fast path (dbblue_enable_tableam_multi_insert)
 # refuses a CREATE TABLE AS whose SELECT writes into the table being created,
-# rather than silently overwriting rows, while a plain CTAS still works.
+# rather than silently overwriting rows, while a plain CTAS still works.  Also
+# checks, from per-backend I/O stats, that CTAS, CREATE MATERIALIZED VIEW,
+# REFRESH [CONCURRENTLY], temp and unlogged targets take the fast path, and
+# that what it writes (contents, TOAST, page packing, xmin, indexes) is right.
 # Self-contained, dbi_ objects; run alone.
 test: dbblue_bulk_insert
 

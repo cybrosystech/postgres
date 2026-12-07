@@ -1007,7 +1007,7 @@ ExecInsert(ModifyTableContext *context,
 	List	   *recheckIndexes = NIL;
 	TupleTableSlot *planSlot = context->planSlot;
 	TupleTableSlot *result = NULL;
-	TransitionCaptureState *ar_insert_trig_tcs;
+	TransitionCaptureState *transition_capture;
 	TupleTableSlot *tcs_original_insert_tuple = NULL;
 	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
 	OnConflictAction onconflict = node->onConflictAction;
@@ -1471,29 +1471,31 @@ ExecInsert(ModifyTableContext *context,
 	 */
 	if (mtstate->mt_transition_capture)
 		mtstate->mt_transition_capture->tcs_original_insert_tuple = tcs_original_insert_tuple;
-	ar_insert_trig_tcs = mtstate->mt_transition_capture;
-	if (mtstate->operation == CMD_UPDATE && mtstate->mt_transition_capture
-		&& mtstate->mt_transition_capture->tcs_update_new_table)
-	{
-		ExecARUpdateTriggers(estate, resultRelInfo,
-							 NULL, NULL,
-							 NULL,
-							 NULL,
-							 slot,
-							 NULL,
-							 mtstate->mt_transition_capture,
-							 false);
 
-		/*
-		 * We've already captured the NEW TABLE row, so make sure any AR
-		 * INSERT trigger fired below doesn't capture it again.
-		 */
-		ar_insert_trig_tcs = NULL;
+	transition_capture = mtstate->mt_transition_capture;
+	if (transition_capture &&
+		(mtstate->operation == CMD_UPDATE ||
+		 (mtstate->operation == CMD_MERGE &&
+		  mtstate->mt_merge_action->mas_action->commandType == CMD_UPDATE)))
+	{
+		if (transition_capture->tcs_update_new_table)
+			ExecARUpdateTriggers(estate, resultRelInfo,
+								 NULL, NULL,
+								 NULL,
+								 NULL,
+								 slot,
+								 NULL,
+								 transition_capture,
+								 false);
+
+		/* A moved row does not belong in the INSERT transition table. */
+		transition_capture = NULL;
 	}
 
 	/* AFTER ROW INSERT Triggers */
 	ExecARInsertTriggers(estate, resultRelInfo, slot, recheckIndexes,
-						 ar_insert_trig_tcs);
+						 transition_capture);
+
 	if (mtstate->mt_transition_capture)
 		mtstate->mt_transition_capture->tcs_original_insert_tuple = NULL;
 
@@ -1762,7 +1764,7 @@ ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 {
 	ModifyTableState *mtstate = context->mtstate;
 	EState	   *estate = context->estate;
-	TransitionCaptureState *ar_delete_trig_tcs;
+	TransitionCaptureState *transition_capture;
 
 	/*
 	 * If this delete is the result of a partition key update that moved the
@@ -1770,26 +1772,23 @@ ExecDeleteEpilogue(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	 * if there is one. We need to do this separately for DELETE and INSERT
 	 * because they happen on different tables.
 	 */
-	ar_delete_trig_tcs = mtstate->mt_transition_capture;
-	if (mtstate->operation == CMD_UPDATE && mtstate->mt_transition_capture &&
-		mtstate->mt_transition_capture->tcs_update_old_table)
+	transition_capture = mtstate->mt_transition_capture;
+	if (transition_capture && changingPart)
 	{
-		ExecARUpdateTriggers(estate, resultRelInfo,
-							 NULL, NULL,
-							 tupleid, oldtuple,
-							 NULL, NULL, mtstate->mt_transition_capture,
-							 false);
+		if (transition_capture->tcs_update_old_table)
+			ExecARUpdateTriggers(estate, resultRelInfo,
+								 NULL, NULL,
+								 tupleid, oldtuple,
+								 NULL, NULL, transition_capture,
+								 false);
 
-		/*
-		 * We've already captured the OLD TABLE row, so make sure any AR
-		 * DELETE trigger fired below doesn't capture it again.
-		 */
-		ar_delete_trig_tcs = NULL;
+		/* A moved row does not belong in the DELETE transition table. */
+		transition_capture = NULL;
 	}
 
 	/* AFTER ROW DELETE Triggers */
 	ExecARDeleteTriggers(estate, resultRelInfo, tupleid, oldtuple,
-						 ar_delete_trig_tcs, changingPart);
+						 transition_capture, changingPart);
 
 	/*
 	 * dbblue dedicated audit log: record this row's pre-image.  Runs once per
@@ -2390,6 +2389,9 @@ ExecCrossPartitionUpdate(ModifyTableContext *context,
 
 	if (cpAuditOld != NULL && cpAuditNew != NULL)
 		dbblue_audit_capture_crosspart_update(mtstate->rootResultRelInfo,
+											  resultRelInfo->ri_RelationDesc,
+											  (insert_destrel && *insert_destrel) ?
+											  (*insert_destrel)->ri_RelationDesc : NULL,
 											  cpAuditOld, cpAuditNew);
 	if (cpAuditOld != NULL)
 		heap_freetuple(cpAuditOld);
@@ -3610,6 +3612,7 @@ ExecMergeMatched(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	List	   *actionStates;
 	TupleTableSlot *newslot = NULL;
 	TupleTableSlot *rslot = NULL;
+	TupleTableSlot *origPlanSlot = context->planSlot;
 	EState	   *estate = context->estate;
 	ExprContext *econtext = mtstate->ps.ps_ExprContext;
 	bool		isNull;
@@ -3634,7 +3637,7 @@ ExecMergeMatched(ModifyTableContext *context, ResultRelInfo *resultRelInfo,
 	 * or NOT MATCHED BY SOURCE tuple and UPDATE/DELETE actions.
 	 */
 	econtext->ecxt_scantuple = resultRelInfo->ri_oldTupleSlot;
-	econtext->ecxt_innertuple = context->planSlot;
+	econtext->ecxt_innertuple = origPlanSlot;
 	econtext->ecxt_outertuple = NULL;
 
 	/*
@@ -4021,6 +4024,26 @@ lmerge_matched:
 									actionStates = mergeActions[MERGE_WHEN_NOT_MATCHED_BY_SOURCE];
 
 									/*
+									 * Since we have transitioned from MATCHED
+									 * to NOT MATCHED BY SOURCE, we need
+									 * all-NULL source values for RETURNING.
+									 * We can't simply use epqslot, because in
+									 * the case of a full join, it might
+									 * contain the NOT MATCHED BY TARGET
+									 * tuple, with non-NULL source values.
+									 * Instead, build a new all-NULL plan slot
+									 * to replace context->planSlot while we
+									 * execute the NOT MATCHED BY SOURCE
+									 * action.  We don't bother setting "junk"
+									 * attributes, since they aren't needed.
+									 */
+									context->planSlot =
+										MakeSingleTupleTableSlot(context->planSlot->tts_tupleDescriptor,
+																 &TTSOpsVirtual);
+									ExecStoreAllNullTuple(context->planSlot);
+									econtext->ecxt_innertuple = context->planSlot;
+
+									/*
 									 * If we have both NOT MATCHED BY SOURCE
 									 * and NOT MATCHED BY TARGET actions (a
 									 * full join between the source and target
@@ -4151,6 +4174,15 @@ lmerge_matched:
 	 * Successfully executed an action or no qualifying action was found.
 	 */
 out:
+	if (context->planSlot != origPlanSlot)
+	{
+		econtext->ecxt_innertuple = NULL;
+		if (resultRelInfo->ri_projectReturning != NULL)
+			resultRelInfo->ri_projectReturning->pi_exprContext->ecxt_outertuple = NULL;
+		ExecDropSingleTupleTableSlot(context->planSlot);
+		context->planSlot = origPlanSlot;
+	}
+
 	if (ItemPointerIsValid(&lockedtid))
 		UnlockTuple(resultRelInfo->ri_RelationDesc, &lockedtid,
 					InplaceUpdateTupleLock);
@@ -5241,9 +5273,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	 * partitioned table, ExecInitPartitionInfo() needs a ResultRelInfo struct
 	 * as a reference for building the ResultRelInfo of the target partition.
 	 * In either case, it doesn't matter which result relation is kept, so we
-	 * just keep the first one, if all others have been pruned.  See also,
-	 * ExecDoInitialPruning(), which ensures that this first result relation
-	 * has been locked.
+	 * just keep the first one, if all others have been pruned.
 	 */
 	i = 0;
 	foreach(l, node->resultRelations)

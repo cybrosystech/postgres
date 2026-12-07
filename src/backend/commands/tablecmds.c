@@ -107,6 +107,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/partcache.h"
+#include "utils/pg_audit.h"
 #include "utils/relcache.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -374,6 +375,7 @@ typedef enum addFkConstraintSides
 	((child_is_partition) ? DEPENDENCY_AUTO : DEPENDENCY_NORMAL)
 
 static void truncate_check_rel(Oid relid, Form_pg_class reltuple);
+static void dbblue_safe_mode_check_truncate(Relation rel);
 static void truncate_check_perms(Oid relid, Form_pg_class reltuple);
 static void truncate_check_activity(Relation rel);
 static void RangeVarCallbackForTruncate(const RangeVar *relation,
@@ -962,47 +964,44 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 		ownerId = GetUserId();
 
 	/*
+	 * dbblue: give a new plain table the fillfactor that dbblue_fillfactor_map
+	 * assigns to its name, unless the statement sets one itself.
+	 */
+	if (relkind == RELKIND_RELATION)
+	{
+		int			ff = dbblue_fillfactor_lookup(stmt->relation->relname);
+
+		if (ff > 0)
+		{
+			bool		found_existing = false;
+			ListCell   *lc;
+
+			foreach(lc, stmt->options)
+			{
+				DefElem    *opt = (DefElem *) lfirst(lc);
+
+				if (pg_strcasecmp(opt->defname, "fillfactor") == 0)
+				{
+					found_existing = true;
+					break;
+				}
+			}
+
+			if (!found_existing)
+			{
+				stmt->options = lappend(stmt->options,
+										makeDefElem("fillfactor",
+													(Node *) makeInteger(ff), -1));
+				ereport(DEBUG2,
+						(errmsg_internal("dbblue_fillfactor: injecting fillfactor=%d for table \"%s\"",
+										 ff, stmt->relation->relname)));
+			}
+		}
+	}
+
+	/*
 	 * Parse and validate reloptions, if any.
-	 */	
-   if (relkind == RELKIND_RELATION)
-   {
-       ereport(DEBUG2,errmsg("DefineRelation: looking up fillfactor for table \"%s\"", stmt->relation->relname));
-       int ff = dbblue_fillfactor_lookup(stmt->relation->relname);
-        ereport(DEBUG2,
-                       (errmsg("dbblue_fillfactor: injecting fillfactor=%d "
-                               "for table \"%s\"",
-                               ff, stmt->relation->relname)));
-       if (ff > 0)
-       {
-           bool found_existing = false;
-           ListCell *lc;
-
-
-           foreach(lc, stmt->options)
-           {
-               DefElem *opt = (DefElem *) lfirst(lc);
-               if (pg_strcasecmp(opt->defname, "fillfactor") == 0)
-               {
-                   found_existing = true;
-                   break;
-               }
-           }
-
-
-           if (!found_existing)
-           {
-               DefElem *ff_elem = makeDefElem("fillfactor",
-                                              (Node *) makeInteger(ff),
-                                              -1);
-               stmt->options = lappend(stmt->options, ff_elem);
-               ereport(DEBUG2,
-                       (errmsg("dbblue_fillfactor: injecting fillfactor=%d "
-                               "for table \"%s\"",
-                               ff, stmt->relation->relname)));
-           }
-       }
-   }
-
+	 */
 	reloptions = transformRelOptions((Datum) 0, stmt->options, NULL, validnsps,
 									 true, false);
 
@@ -2013,6 +2012,60 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
  * internal to the group that's being truncated.  Finally all the relations
  * are truncated and reindexed.
  */
+/*
+ * dbblue_safe_mode_check_truncate
+ *		Refuse a TRUNCATE that would remove rows from rel, when dbblue_safe_mode
+ *		and dbblue_safe_mode_truncate are both on.
+ *
+ * Called on each table as soon as it is opened, as the stock checks are, so a
+ * refused TRUNCATE stops at the first table with data.  Checking only once
+ * every table was locked made TRUNCATE res_partner CASCADE, sure to be
+ * refused, first take an exclusive lock on each of the 53 Odoo tables that
+ * reference res_partner, waiting for any busy one while Odoo was blocked on
+ * those already locked, and end in a lock timeout rather than the refusal.
+ *
+ * TRUNCATE is outside safe mode unless dbblue_safe_mode_truncate is on, like
+ * MySQL's safe updates: safe mode catches a forgotten WHERE clause, and a
+ * TRUNCATE cannot be typed by accident.  Even then a table that has no data
+ * -- no pages at all -- may be truncated, since nothing is lost: a parallel
+ * pg_restore truncates each table it has just created before loading it, and
+ * refusing that would leave every restored table empty.  A table that once
+ * had rows keeps its pages until VACUUM or TRUNCATE frees them, so it counts
+ * as having data even if every row was deleted.
+ */
+static void
+dbblue_safe_mode_check_truncate(Relation rel)
+{
+	if (!dbblue_safe_mode || !dbblue_safe_mode_truncate)
+		return;
+
+	/* A partitioned table stores no rows; its partitions are checked too. */
+	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		return;
+
+	/*
+	 * Nor is a temporary table guarded; see
+	 * dbblue_safe_mode_ignores_relation().
+	 */
+	if (dbblue_safe_mode_ignores_relation(RelationGetRelid(rel)))
+		return;
+
+	/*
+	 * Nothing to lose in a table without pages.  A foreign table's data
+	 * cannot be inspected here, so it counts as having data.
+	 */
+	if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind) &&
+		RelationGetNumberOfBlocks(rel) == 0)
+		return;
+
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("TRUNCATE of table \"%s\" is not allowed because dbblue_safe_mode_truncate is enabled",
+				   RelationGetRelationName(rel)),
+			errdetail("The table contains data, and TRUNCATE removes every row."),
+			errhint("Use DELETE with a WHERE clause selecting the rows to remove, or ask a superuser to turn dbblue_safe_mode_truncate off."));
+}
+
 void
 ExecuteTruncate(TruncateStmt *stmt)
 {
@@ -2020,17 +2073,6 @@ ExecuteTruncate(TruncateStmt *stmt)
 	List	   *relids = NIL;
 	List	   *relids_logged = NIL;
 	ListCell   *cell;
-
-	/*
-	 * dbblue: TRUNCATE has no restricting clause to inspect -- it always
-	 * removes every row -- so safe mode refuses it outright.
-	 */
-	if (dbblue_safe_mode)
-		ereport(ERROR,
-				errcode(ERRCODE_RESTRICT_VIOLATION),
-				errmsg("TRUNCATE is not allowed because dbblue_safe_mode is enabled"),
-				errdetail("TRUNCATE always removes every row of a table."),
-				errhint("Use DELETE with a WHERE clause selecting the rows to remove, or ask a superuser to turn dbblue_safe_mode off."));
 
 	/*
 	 * Open, exclusive-lock, and check all the explicitly-specified relations
@@ -2059,6 +2101,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 		 * but other checks with the now-opened Relation remain.
 		 */
 		truncate_check_activity(rel);
+		dbblue_safe_mode_check_truncate(rel);
 
 		rels = lappend(rels, rel);
 		relids = lappend_oid(relids, myrelid);
@@ -2107,6 +2150,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 				 */
 				truncate_check_rel(RelationGetRelid(rel), rel->rd_rel);
 				truncate_check_activity(rel);
+				dbblue_safe_mode_check_truncate(rel);
 
 				rels = lappend(rels, rel);
 				relids = lappend_oid(relids, childrelid);
@@ -2124,7 +2168,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 	}
 
 	ExecuteTruncateGuts(rels, relids, relids_logged,
-						stmt->behavior, stmt->restart_seqs, false);
+						stmt->behavior, stmt->restart_seqs, false, true);
 
 	/* And close the rels */
 	foreach(cell, rels)
@@ -2153,7 +2197,7 @@ ExecuteTruncateGuts(List *explicit_rels,
 					List *relids,
 					List *relids_logged,
 					DropBehavior behavior, bool restart_seqs,
-					bool run_as_table_owner)
+					bool run_as_table_owner, bool check_safe_mode)
 {
 	List	   *rels;
 	List	   *seq_relids = NIL;
@@ -2198,6 +2242,16 @@ ExecuteTruncateGuts(List *explicit_rels,
 				truncate_check_rel(relid, rel->rd_rel);
 				truncate_check_perms(relid, rel->rd_rel);
 				truncate_check_activity(rel);
+
+				/*
+				 * dbblue: safe mode's TRUNCATE guard, here as each table is
+				 * opened, as ExecuteTruncate() does for the tables named.
+				 * Not for a TRUNCATE replayed by logical replication
+				 * (check_safe_mode is false there): the publisher already
+				 * ran it.
+				 */
+				if (check_safe_mode)
+					dbblue_safe_mode_check_truncate(rel);
 				rels = lappend(rels, rel);
 				relids = lappend_oid(relids, relid);
 
@@ -2302,6 +2356,12 @@ ExecuteTruncateGuts(List *explicit_rels,
 			RestoreUserContext(&ucxt);
 		resultRelInfo++;
 	}
+
+	/*
+	 * dbblue dedicated audit log: record the TRUNCATE of any audited table,
+	 * with how many rows it removes, while those rows can still be counted.
+	 */
+	dbblue_audit_capture_truncate(rels);
 
 	/*
 	 * OK, truncate each table.
@@ -7496,56 +7556,35 @@ check_composite_type_dependency(ObjectAddress *depobj, Oid typeOid,
 			if (objsubid == 0)
 			{
 				/*
-				 * If the type is used in a PARTITION BY expression, must be
-				 * rejected.
+				 * If the type is used in a PARTITION BY expression, reject
+				 * it.  Otherwise we'd need to rewrite the expression stored
+				 * in the catalog, as well as the partition bounds of all the
+				 * partitions.  Also, the data might no longer be in the
+				 * correct partitions according to the new datatype's sort
+				 * order.
+				 *
+				 * (If it's merely the expression's return type, this could be
+				 * allowed as long as the table has no partitions, as in that
+				 * case the problem really only arises from the partition
+				 * bounds stored in the 'relpartbound' of the partitions.  But
+				 * it's not worth distinguishing that case.)
+				 *
+				 * We had a gap in our dependency tracking in the past, and
+				 * didn't record a pg_depend entry for the return type.  Any
+				 * missing dependencies not caught here are handled by
+				 * find_missing_composite_type_dependencies().
 				 */
 				if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 				{
-					List	   *partexprs;
-					ListCell   *lc;
-
 					catalog_tup = SearchSysCache1(PARTRELID,
 												  ObjectIdGetDatum(RelationGetRelid(rel)));
 					if (!HeapTupleIsValid(catalog_tup))
 						elog(ERROR, "cache lookup failed for partition key of relation %u",
 							 RelationGetRelid(rel));
-					partexprs = (List *)
-						get_node_tree_attr(PARTRELID, catalog_tup,
-										   Anum_pg_partitioned_table_partexprs);
-					foreach(lc, partexprs)
-					{
-						Node	   *partexpr = lfirst(lc);
-
-						/*
-						 * Check if it's the PARTITION BY's return type.
-						 *
-						 * (This could be allowed as long as the table has no
-						 * partitions.  The problem really only arises from
-						 * the partition bounds stored in the 'relpartbound'
-						 * of the partitions.  But it's not worth
-						 * distinguishing that case.)
-						 *
-						 * We had a gap in our dependency tracking in the
-						 * past, and didn't record a pg_depend entry for
-						 * these.  Any missing dependencies not caught here
-						 * are handled by
-						 * find_missing_composite_type_dependencies().
-						 */
-						if (exprType(partexpr) == typeOid)
-							report_type_used_in_expr(depobj, origRelation, origTypeName);
-
-						/*
-						 * Check if the expression uses the rowtype.  We must
-						 * reject that case because otherwise we'd need to
-						 * rewrite the expression stored in the catalog, as
-						 * well as the partition bounds of all the partitions,
-						 * and also because the data might no longer be in the
-						 * correct partitions according to the new datatype's
-						 * sort order.
-						 */
-						if (CheckTypeDependencyInSingleRelExpr(partexpr, RelationGetRelid(rel), typeOid))
-							report_type_used_in_expr(depobj, origRelation, origTypeName);
-					}
+					expr = get_node_tree_attr(PARTRELID, catalog_tup,
+											  Anum_pg_partitioned_table_partexprs);
+					if (expr && CheckTypeDependencyInSingleRelExpr(expr, RelationGetRelid(rel), typeOid))
+						report_type_used_in_expr(depobj, origRelation, origTypeName);
 					ReleaseSysCache(catalog_tup);
 				}
 
@@ -7559,26 +7598,17 @@ check_composite_type_dependency(ObjectAddress *depobj, Oid typeOid,
 				 */
 				if (rel->rd_indextuple)
 				{
+					Oid			indrelid = rel->rd_index->indrelid;
+
 					expr = get_node_tree_attr(INDEXRELID, rel->rd_indextuple,
 											  Anum_pg_index_indexprs);
-					if (expr)
-					{
-						if (CheckTypeDependencyInSingleRelExpr(expr, RelationGetRelid(rel), typeOid))
-							report_type_used_in_expr(depobj, origRelation, origTypeName);
+					if (expr && CheckTypeDependencyInSingleRelExpr(expr, indrelid, typeOid))
+						report_type_used_in_expr(depobj, origRelation, origTypeName);
 
-						/*
-						 * If it's the *return type* of an index expression,
-						 * it becomes a column type and we checked that above
-						 * already.
-						 */
-					}
 					expr = get_node_tree_attr(INDEXRELID, rel->rd_indextuple,
 											  Anum_pg_index_indpred);
-					if (expr)
-					{
-						if (CheckTypeDependencyInSingleRelExpr(expr, RelationGetRelid(rel), typeOid))
-							report_type_used_in_expr(depobj, origRelation, origTypeName);
-					}
+					if (expr && CheckTypeDependencyInSingleRelExpr(expr, indrelid, typeOid))
+						report_type_used_in_expr(depobj, origRelation, origTypeName);
 				}
 
 				/*

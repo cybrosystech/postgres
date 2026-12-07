@@ -68,6 +68,7 @@ test: merge-delete
 test: merge-update
 test: merge-match-recheck
 test: merge-join
+test: merge-not-matched
 test: delete-abort-savept
 test: delete-abort-savept-2
 test: aborted-keyrevoke
@@ -113,11 +114,13 @@ test: vacuum-conflict
 test: vacuum-skip-locked
 test: stats
 test: horizons
+test: broken-hot-chain
 test: predicate-hash
 test: predicate-gist
 test: predicate-gin
 test: partition-concurrent-attach
 test: partition-drop-index-locking
+test: partition-index-attach
 test: partition-key-update-1
 test: partition-key-update-2
 test: partition-key-update-3

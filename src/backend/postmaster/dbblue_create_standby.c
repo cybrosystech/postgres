@@ -189,6 +189,15 @@ int			dbblue_standby_max_lag = 64;
 #define DBBLUE_STANDBY_UNSTREAMED_LAG_MS	30000L
 
 /*
+ * How long a fenced standby stays fenced at least, caught up or not.  Every
+ * change of the fence is a restart, which kills the queries on the standby.
+ * Under writes that come in waves, as during odoo -u all, it would otherwise
+ * catch up in every lull and fall behind again in the next wave, and be
+ * restarted every few ticks.  Meanwhile Odoo reads from us, which is right.
+ */
+#define DBBLUE_STANDBY_MIN_FENCE_MS		120000L
+
+/*
  * How long drop_standby_slot() waits for our slot to be released by the
  * walsender of a standby just stopped, and how often it looks.
  */
@@ -219,21 +228,6 @@ int			dbblue_standby_max_lag = 64;
 #define DBBLUE_TDE_DIR				"pg_tde"
 #define DBBLUE_TDE_WAL_KEYS			"wal_keys"
 #define DBBLUE_TDE_GLOBAL_PROVIDERS	"1664_providers"
-
-/*
- * Physical replication slot the managed standby streams through, so that we
- * never recycle WAL it has not received yet.  pg_basebackup -C creates it and
- * -R writes it into the standby's primary_slot_name.  How much WAL it may hold
- * back is capped by max_slot_wal_keep_size, which initdb's auto-tune sets.
- */
-#define DBBLUE_STANDBY_SLOT			"dbblue_standby"
-
-/*
- * The name the standby streams as, its cluster_name, which its walreceiver
- * sends as application_name: what pg_stat_replication shows for it, and
- * what synchronous_standby_names would have to name.
- */
-#define DBBLUE_STANDBY_NAME			"dbblue_standby"
 
 /*
  * File in DataDir naming the standby directory last managed, so that a change
@@ -327,6 +321,12 @@ static TimestampTz standby_stalled_since = 0;
  * behind, or 0; see standby_fence_changes().
  */
 static TimestampTz standby_lagging_since = 0;
+
+/*
+ * Since when the running standby has been seen fenced, or 0; see
+ * DBBLUE_STANDBY_MIN_FENCE_MS.
+ */
+static TimestampTz standby_fenced_since = 0;
 
 /*
  * Whether the standby run_standby_tick() last saw running is fenced, and
@@ -3784,9 +3784,10 @@ standby_fenced(const char *dir)
  * the restart_lsn a restart of ours set back.
  *
  * The restart alone may be the cure, as a paused replay does not survive it,
- * nor does the query a replay waits on.  Once it has caught up, it is
- * restarted without the fence.  A standby that cannot connect stays fenced
- * until whatever keeps it out is fixed.
+ * nor does the query a replay waits on.  Once it has caught up, and has been
+ * fenced for DBBLUE_STANDBY_MIN_FENCE_MS, it is restarted without the fence.
+ * A standby that cannot connect stays fenced until whatever keeps it out is
+ * fixed.
  */
 static bool
 standby_fence_changes(const char *dir, bool fenced)
@@ -3795,6 +3796,11 @@ standby_fence_changes(const char *dir, bool fenced)
 	TimestampTz now = GetCurrentTimestamp();
 	XLogRecPtr	received = InvalidXLogRecPtr;
 	bool		lagging = false;
+
+	if (!fenced)
+		standby_fenced_since = 0;
+	else if (standby_fenced_since == 0)
+		standby_fenced_since = now;
 
 	if (!fenced && dbblue_standby_max_lag > 0)
 	{
@@ -3854,6 +3860,10 @@ standby_fence_changes(const char *dir, bool fenced)
 		standby_stalled_since = 0;
 
 		if (!fenced || repl != STANDBY_REPL_CAUGHT_UP)
+			return false;
+
+		if (!TimestampDifferenceExceeds(standby_fenced_since, now,
+										DBBLUE_STANDBY_MIN_FENCE_MS))
 			return false;
 
 		ereport(LOG,
@@ -5499,6 +5509,7 @@ run_standby_tick(bool *watched)
 	standby_last_flush = InvalidXLogRecPtr;
 	standby_stalled_since = 0;
 	standby_lagging_since = 0;
+	standby_fenced_since = 0;
 
 	/*
 	 * The port may differ from the last start's, and until the standby is up

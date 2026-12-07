@@ -139,7 +139,7 @@ typedef struct
 	int64		cache;			/* cache size */
 	int64		last_value;		/* last value of sequence */
 	bool		is_called;		/* whether nextval advances before returning */
-	bool		null_seqtuple;	/* did pg_get_sequence_data return nulls? */
+	bool		null_seqtuple;	/* did we get nulls for the sequence data? */
 } SequenceItem;
 
 typedef enum OidOptions
@@ -190,6 +190,13 @@ static SimpleStringList extension_exclude_patterns = {NULL, NULL};
 static SimpleOidList extension_exclude_oids = {NULL, NULL};
 
 static const CatalogId nilCatalogId = {0, 0};
+
+/*
+ * DBblue: left out of a dump of a DBblue server unless asked for, as they
+ * break the database owner's backup or restore; see dbblue_skip_objects.
+ */
+#define DBBLUE_ADVISOR_TABLE	"dbblue_index_suggestions"
+static bool dbblue_skip_objects = false;
 
 /* override for standard extra_float_digits setting */
 static bool have_extra_float_digits = false;
@@ -315,7 +322,7 @@ static void dumpTable(Archive *fout, const TableInfo *tbinfo);
 static void dumpTableSchema(Archive *fout, const TableInfo *tbinfo);
 static void dumpTableAttach(Archive *fout, const TableAttachInfo *attachinfo);
 static void dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo);
-static void collectSequences(Archive *fout);
+static void collectSequences(Archive *fout, TableInfo *tblinfo, int numTables);
 static void dumpSequence(Archive *fout, const TableInfo *tbinfo);
 static void dumpSequenceData(Archive *fout, const TableDataInfo *tdinfo);
 static void dumpIndex(Archive *fout, const IndxInfo *indxinfo);
@@ -853,7 +860,7 @@ main(int argc, char **argv)
 						schema_only, "-s/--schema-only");
 
 	/* --include-foreign-data is incompatible with --schema-only */
-	check_mut_excl_opts(foreign_servers_include_patterns.head, "--include-foreign-data",
+	check_mut_excl_opts(foreign_servers_include_patterns.head != NULL, "--include-foreign-data",
 						schema_only, "-s/--schema-only");
 
 	if (numWorkers > 1 && foreign_servers_include_patterns.head != NULL)
@@ -1013,6 +1020,27 @@ main(int argc, char **argv)
 	g_last_builtin_oid = FirstNormalObjectId - 1;
 
 	pg_log_info("last built-in OID is %u", g_last_builtin_oid);
+
+	/*
+	 * DBblue: by default, leave out of the dump what the index advisor adds
+	 * to a database, which would otherwise break the Odoo database owner's
+	 * own backup and restore: its superuser-owned results table, which that
+	 * role cannot read, so pg_dump fails, and the pg_stat_statements and
+	 * hypopg extensions, which only a superuser may create, so pg_restore
+	 * fails.  The suggestions are rebuilt and the extensions recreated by the
+	 * advisor, and DBblue preloads both extensions on every cluster.  Only for
+	 * a DBblue server, so other servers dump as with stock pg_dump, and never
+	 * for pg_upgrade.  --table or --extension still includes them.
+	 */
+	if (!dopt.binary_upgrade && fout->remoteVersion >= 190000)
+	{
+		PGresult   *res = ExecuteSqlQueryForSingleRow(fout,
+													  "SELECT count(*) FROM pg_catalog.pg_settings "
+													  "WHERE name = 'dbblue_auto_index_suggestion_enabled'");
+
+		dbblue_skip_objects = (atoi(PQgetvalue(res, 0, 0)) > 0);
+		PQclear(res);
+	}
 
 	/* Expand schema selection patterns into OID lists */
 	if (schema_include_patterns.head != NULL)
@@ -1174,7 +1202,7 @@ main(int argc, char **argv)
 		collectBinaryUpgradeClassOids(fout);
 
 	/* Collect sequence information. */
-	collectSequences(fout);
+	collectSequences(fout, tblinfo, numTables);
 
 	/* Lastly, create dummy objects to represent the section boundaries */
 	boundaryObjs = createBoundaryObjects();
@@ -2088,6 +2116,18 @@ selectDumpableTable(TableInfo *tbinfo, Archive *fout)
 		tbinfo->dobj.dump = tbinfo->dobj.namespace->dobj.dump_contains;
 
 	/*
+	 * DBblue: the index advisor's results table and auto repack's history,
+	 * unless named with --table.  Their identity sequences follow them; see
+	 * getOwnedSeqs().  The repack history only holds a per-table cooldown,
+	 * keyed by OIDs a restore changes anyway.
+	 */
+	if (dbblue_skip_objects && table_include_oids.head == NULL &&
+		strcmp(tbinfo->dobj.namespace->dobj.name, "public") == 0 &&
+		(strcmp(tbinfo->dobj.name, DBBLUE_ADVISOR_TABLE) == 0 ||
+		 strcmp(tbinfo->dobj.name, "dbblue_repack_history") == 0))
+		tbinfo->dobj.dump = DUMP_COMPONENT_NONE;
+
+	/*
 	 * In any case, a table can be excluded by an exclusion switch
 	 */
 	if (tbinfo->dobj.dump &&
@@ -2291,6 +2331,15 @@ selectDumpableExtension(ExtensionInfo *extinfo, DumpOptions *dopt)
 			extinfo->dobj.dump = extinfo->dobj.dump_contains =
 				dopt->include_everything ?
 				DUMP_COMPONENT_ALL : DUMP_COMPONENT_NONE;
+
+		/*
+		 * DBblue: pg_stat_statements and hypopg, unless named with
+		 * --extension; see dbblue_skip_objects.
+		 */
+		if (dbblue_skip_objects && extension_include_oids.head == NULL &&
+			(strcmp(extinfo->dobj.name, "pg_stat_statements") == 0 ||
+			 strcmp(extinfo->dobj.name, "hypopg") == 0))
+			extinfo->dobj.dump = extinfo->dobj.dump_contains = DUMP_COMPONENT_NONE;
 
 		/* check that the extension is not explicitly excluded */
 		if (extinfo->dobj.dump &&
@@ -19500,12 +19549,15 @@ SequenceItemCmp(const void *p1, const void *p2)
  *
  * Construct a table of sequence information.  This table is sorted by OID for
  * speed in lookup.
+ *
+ * NB: This must be called after all TableDataInfo objects have been created,
+ * since we only gather the data for sequences that have one.
  */
 static void
-collectSequences(Archive *fout)
+collectSequences(Archive *fout, TableInfo *tblinfo, int numTables)
 {
+	PQExpBuffer query;
 	PGresult   *res;
-	const char *query;
 
 	/*
 	 * Before Postgres 10, sequence metadata is in the sequence itself.  With
@@ -19517,26 +19569,59 @@ collectSequences(Archive *fout)
 	 */
 	if (fout->remoteVersion < 100000)
 		return;
-	else if (fout->remoteVersion < 180000 ||
-			 (!fout->dopt->dumpData && !fout->dopt->sequence_data))
-		query = "SELECT seqrelid, format_type(seqtypid, NULL), "
-			"seqstart, seqincrement, "
-			"seqmax, seqmin, "
-			"seqcache, seqcycle, "
-			"NULL, 'f' "
-			"FROM pg_catalog.pg_sequence "
-			"ORDER BY seqrelid";
-	else
-		query = "SELECT seqrelid, format_type(seqtypid, NULL), "
-			"seqstart, seqincrement, "
-			"seqmax, seqmin, "
-			"seqcache, seqcycle, "
-			"last_value, is_called "
-			"FROM pg_catalog.pg_sequence, "
-			"pg_get_sequence_data(seqrelid) "
-			"ORDER BY seqrelid;";
 
-	res = ExecuteSqlQuery(fout, query, PGRES_TUPLES_OK);
+	query = createPQExpBuffer();
+
+	if (fout->remoteVersion < 180000 ||
+		(!fout->dopt->dumpData && !fout->dopt->sequence_data))
+		appendPQExpBufferStr(query,
+							 "SELECT seqrelid, format_type(seqtypid, NULL), "
+							 "seqstart, seqincrement, "
+							 "seqmax, seqmin, "
+							 "seqcache, seqcycle, "
+							 "NULL, 'f' "
+							 "FROM pg_catalog.pg_sequence "
+							 "ORDER BY seqrelid");
+	else
+	{
+		PQExpBuffer seqoids = createPQExpBuffer();
+
+		/*
+		 * pg_get_sequence_data() must open, lock, and read each sequence, so
+		 * we only call it for the sequences whose data will be dumped.
+		 */
+		appendPQExpBufferChar(seqoids, '{');
+		for (int i = 0; i < numTables; i++)
+		{
+			TableInfo  *tbinfo = &tblinfo[i];
+
+			if (tbinfo->relkind != RELKIND_SEQUENCE || tbinfo->dataObj == NULL)
+				continue;
+
+			if (seqoids->len > 1)	/* do we have more than the '{'? */
+				appendPQExpBufferChar(seqoids, ',');
+			appendPQExpBuffer(seqoids, "%u", tbinfo->dobj.catId.oid);
+		}
+		appendPQExpBufferChar(seqoids, '}');
+
+		appendPQExpBuffer(query,
+						  "SELECT seqrelid, format_type(seqtypid, NULL), "
+						  "seqstart, seqincrement, "
+						  "seqmax, seqmin, "
+						  "seqcache, seqcycle, "
+						  "last_value, is_called "
+						  "FROM pg_catalog.pg_sequence "
+						  "LEFT JOIN (SELECT seqoid, last_value, is_called "
+						  "FROM unnest('%s'::pg_catalog.oid[]) AS src(seqoid), "
+						  "pg_get_sequence_data(seqoid)) d "
+						  "ON seqoid = seqrelid "
+						  "ORDER BY seqrelid",
+						  seqoids->data);
+
+		destroyPQExpBuffer(seqoids);
+	}
+
+	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
 	nsequences = PQntuples(res);
 	sequences = pg_malloc_array(SequenceItem, nsequences);
@@ -19557,6 +19642,7 @@ collectSequences(Archive *fout)
 	}
 
 	PQclear(res);
+	destroyPQExpBuffer(query);
 }
 
 /*

@@ -260,6 +260,21 @@ Sizing, Odoo setup, monitoring and troubleshooting: see
 [AUTO_STANDBY.md](AUTO_STANDBY.md). How it works inside, for developers:
 [AUTO_STANDBY_INTERNALS.md](AUTO_STANDBY_INTERNALS.md).
 
+## Also in DBblue: dedicated audit log
+
+Not a query-speed feature either: list the tables to audit in
+`dbblue_audit_tables`, and DBblue records each update and delete on them (inserts
+too, with `dbblue_audit_operations`) in `dbblue.dbblue_audit_log`, one row per
+changed row, in the same transaction, with the old and new row as `jsonb` and, on
+Odoo tables, the Odoo user behind the change. Rows are written as the bootstrap
+superuser, so no role can forge, change or delete them; any role that can connect
+can read them, so mask passwords and personal data with
+`dbblue_audit_exclude_columns` (a bare name such as `password` masks that column
+in every audited table). Nothing is recorded until a table is listed. `dbblue_audit_retention`
+removes old rows on a timer. Restores, per-database settings and performance: see
+the audit section of [DBblue_Phase1_Feature_Guide.html](DBblue_Phase1_Feature_Guide.html);
+every setting is described in `config.sgml`.
+
 ---
 
 ## Reproduce the numbers

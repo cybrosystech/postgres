@@ -34,11 +34,16 @@ extern bool  dbblue_audit_require_write;
 extern bool  dbblue_check_audit_operations(char **newval, void **extra,
                                            GucSource source);
 extern void  dbblue_assign_audit_operations(const char *newval, void *extra);
+extern bool  dbblue_check_audit_exclude_columns(char **newval, void **extra,
+                                                GucSource source);
 extern void  dbblue_assign_audit_exclude_columns(const char *newval, void *extra);
 extern void  dbblue_assign_audit_database(const char *newval, void *extra);
 extern bool  dbblue_check_audit_retention(char **newval, void **extra,
                                           GucSource source);
 extern void  dbblue_assign_audit_retention(const char *newval, void *extra);
+extern bool  dbblue_check_audit_tables(char **newval, void **extra,
+                                       GucSource source);
+extern void  dbblue_assign_audit_tables(const char *newval, void *extra);
 
 /* True when the named operation ("INSERT"/"UPDATE"/"DELETE") is selected. */
 extern bool  dbblue_audit_operation_is_tracked(int op);
@@ -55,7 +60,9 @@ extern void  dbblue_audit_write(Relation rel,
                               const char *operation,
                               HeapTuple   old_tuple,
                               HeapTuple   new_tuple,
-                              TupleDesc   tupdesc);
+                              TupleDesc   tupdesc,
+                              Oid         moved_from,
+                              Oid         moved_to);
 
 
 /* Check if a table is in the dbblue_audit_tables list */
@@ -77,6 +84,9 @@ extern void  dbblue_audit_capture_delete(ResultRelInfo   *rri,
 extern void  dbblue_audit_capture_insert(ResultRelInfo   *rri,
                                          TupleTableSlot  *newslot);
 
+/* One audit row per audited table a TRUNCATE empties (tablecmds.c). */
+extern void  dbblue_audit_capture_truncate(List *rels);
+
 /*
  * Cross-partition UPDATE (row movement) is delete+insert under the hood; these
  * let the executor record it as one proper UPDATE instead of a bare INSERT.
@@ -84,6 +94,8 @@ extern void  dbblue_audit_capture_insert(ResultRelInfo   *rri,
 extern bool  dbblue_audit_crosspart_update_wanted(Relation rootrel,
                                                   Relation srcrel);
 extern void  dbblue_audit_capture_crosspart_update(ResultRelInfo *rootRelInfo,
+                                                   Relation srcrel,
+                                                   Relation dstrel,
                                                    HeapTuple oldtup,
                                                    HeapTuple newtup);
 

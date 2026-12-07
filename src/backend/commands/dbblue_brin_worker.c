@@ -31,7 +31,9 @@
  *    InitPostgres has applied that database's own ALTER DATABASE settings
  *    by then, its dbblue_create_brin is already the effective value for
  *    that database -- so the worker itself decides whether to scan, and a
- *    disabled database costs one immediate exit.
+ *    disabled database costs one catalog query (for an INVALID index left
+ *    by an interrupted build, see brin_drop_leftover_invalid_indexes()) and
+ *    an exit.
  *
  *    Letting the worker decide is what keeps the semantics honest.  The
  *    launcher cannot read the per-database settings itself: a process with
@@ -65,12 +67,14 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_type.h"
 #include "commands/dbblue_brin_worker.h"
 #include "executor/spi.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "parser/scansup.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
@@ -99,6 +103,20 @@
 #define BRIN_WORKER_POLL_INTERVAL	1000	/* 1 second in ms */
 
 /*
+ * lock_timeout for the worker's session.  CREATE and DROP INDEX CONCURRENTLY
+ * wait for other sessions, and one left idle in transaction would otherwise
+ * hold the worker -- and, as the launcher runs workers one at a time, every
+ * other database -- indefinitely.  See brin_try_concurrent_ddl().
+ */
+#define BRIN_LOCK_TIMEOUT			"60s"
+
+/*
+ * A transaction open longer than this in the database postpones index work
+ * there to a later cycle.  See brin_database_busy().
+ */
+#define BRIN_BUSY_XACT_SECONDS		60
+
+/*
  * One database the launcher will start a worker in this cycle.  The name is
  * carried alongside the OID purely for log messages; the worker is addressed
  * by OID, which stays correct even if the database is renamed mid-cycle.
@@ -106,6 +124,7 @@
 typedef struct BrinDatabase
 {
 	Oid			dboid;
+	Oid			dbowner;		/* the worker connects as this role */
 	char	   *dbname;
 } BrinDatabase;
 
@@ -141,14 +160,30 @@ static void brin_create_index_concurrently(const char *create_sql);
  * Warn instead, so a stale value is visible at the moment it is set rather
  * than never.  Not rejected: erroring out would turn an obsolete line in a
  * config file into a failure to start.
+ *
+ * On a reload every process re-reads the configuration file and runs this
+ * hook, so warning in each would log one line per backend.  As guc.c does for
+ * problems in the file, only the postmaster warns then; other processes log
+ * it at DEBUG3.  ALTER SYSTEM also validates with PGC_S_FILE, and sets
+ * AlterSystemValidating while it does, so its user is still warned.
+ *
+ * Not IsTransactionState(): a backend handles a reload just before running
+ * its next statement, and one in the middle of a transaction -- as Odoo's
+ * connections are between the statements of a request -- is inside one, so
+ * each such backend warned on every reload, to its client and in the log.
  */
 bool
 dbblue_check_brin_database(char **newval, void **extra, GucSource source)
 {
+	int			elevel = WARNING;
+
 	if (*newval == NULL || **newval == '\0')
 		return true;
 
-	ereport(WARNING,
+	if (source == PGC_S_FILE && IsUnderPostmaster && !AlterSystemValidating)
+		elevel = DEBUG3;
+
+	ereport(elevel,
 			(errmsg("dbblue_brin_database is obsolete and is ignored"),
 			 errdetail("Automatic BRIN index creation is now enabled per database."),
 			 errhint("Use ALTER DATABASE %s SET dbblue_create_brin = on instead, and remove dbblue_brin_database.",
@@ -210,6 +245,7 @@ brin_get_database_list(void)
 		oldcxt = MemoryContextSwitchTo(resultcxt);
 		db = palloc_object(BrinDatabase);
 		db->dboid = pgdatabase->oid;
+		db->dbowner = pgdatabase->datdba;
 		db->dbname = pstrdup(NameStr(pgdatabase->datname));
 		result = lappend(result, db);
 		MemoryContextSwitchTo(oldcxt);
@@ -330,7 +366,11 @@ brin_scan_one_database(const BrinDatabase *db)
 	 * per-database.  The worker cannot look the name up for itself between
 	 * transactions, since resolving an OID needs a syscache lookup.
 	 */
-	strlcpy(worker.bgw_extra, db->dbname, BGW_EXTRALEN);
+	/* bgw_extra: the database name, then the owner's OID after NAMEDATALEN. */
+	StaticAssertStmt(NAMEDATALEN + sizeof(Oid) <= BGW_EXTRALEN,
+					 "bgw_extra too small for the database name and owner");
+	strlcpy(worker.bgw_extra, db->dbname, NAMEDATALEN);
+	memcpy(worker.bgw_extra + NAMEDATALEN, &db->dbowner, sizeof(Oid));
 
 	/* So our latch is set when it starts and stops. */
 	worker.bgw_notify_pid = MyProcPid;
@@ -366,7 +406,9 @@ brin_scan_one_database(const BrinDatabase *db)
  *
  * The index relation's own attribute carries the indexed column's name, so
  * joining it against pg_am asks exactly the intended question: is there a BRIN
- * index on this table, over create_date?
+ * index on this table, over create_date?  Only a valid one counts: a
+ * concurrent build that failed leaves an INVALID index behind, which is
+ * maintained on every write but never used, and must not stop a rebuild.
  */
 static char *
 brin_build_check_sql(const char *schemaname, const char *tablename)
@@ -383,6 +425,7 @@ brin_build_check_sql(const char *schemaname, const char *tablename)
 		"WHERE n.nspname = %s AND t.relname = %s "
 		"  AND am.amname = 'brin' "
 		"  AND ia.attname = 'create_date' "
+		"  AND i.indisvalid "
 		"LIMIT 1",
 		quote_literal_cstr(schemaname),
 		quote_literal_cstr(tablename));
@@ -461,6 +504,407 @@ brin_create_index_concurrently(const char *create_sql)
 }
 
 /*
+ * brin_try_concurrent_ddl
+ *		Run a CREATE or DROP INDEX CONCURRENTLY, or an ALTER INDEX, and log a
+ *		WARNING rather than end the worker if it fails.
+ *
+ * The concurrent paths wait for other sessions: for writers of the table, and
+ * for every transaction in the database with an older snapshot -- under
+ * Odoo's REPEATABLE READ, any transaction still open.  lock_timeout, set when
+ * the worker starts, bounds each of those waits, and a session left idle in
+ * transaction is the usual reason to hit it.  Catching the error here, the
+ * way autovacuum treats a failure on one table, lets the worker go on to its
+ * other tables and the launcher to the other databases; the table is retried
+ * next cycle.  FATAL, such as a shutdown, is not caught.  Returns true on
+ * success.
+ */
+static bool
+brin_try_concurrent_ddl(const char *sql, const char *action,
+						const char *schemaname, const char *tablename,
+						const char *dbname)
+{
+	volatile bool ok = true;
+
+	PG_TRY();
+	{
+		brin_create_index_concurrently(sql);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		HOLD_INTERRUPTS();
+		MemoryContextSwitchTo(brin_worker_cxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		AbortOutOfAnyTransaction();
+		MemoryContextSwitchTo(brin_worker_cxt);
+		pgstat_report_activity(STATE_IDLE, NULL);
+		RESUME_INTERRUPTS();
+
+		ereport(WARNING,
+				(errmsg("dbblue BRIN: could not %s index on %s.%s in database \"%s\": %s",
+						action, schemaname, tablename, dbname, edata->message),
+				 errhint("A long-running or idle-in-transaction session in this database can block it; idle_in_transaction_session_timeout limits those. It will be retried next cycle.")));
+		FreeErrorData(edata);
+		ok = false;
+	}
+	PG_END_TRY();
+
+	return ok;
+}
+
+/*
+ * brin_drop_own_invalid_index
+ *		Drop the INVALID index a failed concurrent build left on this table
+ *		under this worker's name, if there is one.
+ *
+ * Only an index that is BRIN, on this table, under the name this worker
+ * gives, and INVALID is touched: a valid index, or anyone else's, never is.
+ * Returns false if such an index still exists afterwards, because the drop
+ * failed too; the caller then leaves the table for the next cycle.
+ */
+static bool
+brin_drop_own_invalid_index(const char *schemaname, const char *tablename,
+							const char *indexname, const char *dbname)
+{
+	bool		found = false;
+	char	   *drop_sql;
+
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	if (SPI_connect() == SPI_OK_CONNECT)
+	{
+		char	   *sql = psprintf(
+								   "SELECT 1 FROM pg_index i "
+								   "JOIN pg_class ic ON ic.oid = i.indexrelid "
+								   "JOIN pg_namespace n ON n.oid = ic.relnamespace "
+								   "JOIN pg_class t ON t.oid = i.indrelid "
+								   "JOIN pg_am am ON am.oid = ic.relam "
+								   "WHERE n.nspname = %s AND ic.relname = %s "
+								   "  AND t.relname = %s AND am.amname = 'brin' "
+								   "  AND NOT i.indisvalid",
+								   quote_literal_cstr(schemaname),
+								   quote_literal_cstr(indexname),
+								   quote_literal_cstr(tablename));
+
+		if (SPI_execute(sql, true, 1) == SPI_OK_SELECT && SPI_processed > 0)
+			found = true;
+		SPI_finish();
+	}
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(brin_worker_cxt);
+
+	if (!found)
+		return true;
+
+	drop_sql = psprintf("DROP INDEX CONCURRENTLY IF EXISTS %s.%s",
+						quote_identifier(schemaname),
+						quote_identifier(indexname));
+	if (!brin_try_concurrent_ddl(drop_sql, "drop the invalid",
+								 schemaname, tablename, dbname))
+		return false;
+
+	ereport(LOG,
+			(errmsg("dbblue BRIN: dropped invalid index %s on %s.%s in database \"%s\"",
+					indexname, schemaname, tablename, dbname)));
+	return true;
+}
+
+/*
+ * brin_database_busy
+ *		Is a transaction open longer than BRIN_BUSY_XACT_SECONDS in this
+ *		database?  If so, log it and return true.
+ *
+ * CREATE and DROP INDEX CONCURRENTLY wait for older transactions while holding
+ * a lock on the table.  If such a transaction then needs a stronger lock on
+ * that table -- odoo -u writes to a model's table and later runs ALTER TABLE
+ * on it, all in one transaction -- the two wait for each other, and the
+ * deadlock detector cancels the transaction, not the build: it runs in
+ * whichever process waits last, which is the upgrade.  Stock PostgreSQL does
+ * the same for a CONCURRENTLY build run by hand.  Rather than change how
+ * deadlocks are resolved, index work is done only while the database is
+ * quiet: an upgrade is one long transaction, while Odoo's requests last well
+ * under a second.  A transaction that starts during a build can still meet
+ * this, but a BRIN build takes seconds.  It also spares the lock_timeout
+ * wait on a session left idle in transaction.
+ *
+ * Autovacuum is ignored, as CONCURRENTLY does not wait for it.
+ */
+static bool
+brin_database_busy(const char *dbname)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	PgBackendStatus *oldest = NULL;
+	int			nbackends;
+
+	/*
+	 * Read the backend status array rather than pg_stat_activity: the worker
+	 * runs as the database owner, and pg_stat_activity would hide the
+	 * xact_start of other roles' sessions from it.  The local copy is taken
+	 * and freed with this transaction.
+	 */
+	StartTransactionCommand();
+	nbackends = pgstat_fetch_stat_numbackends();
+	for (int i = 1; i <= nbackends; i++)
+	{
+		PgBackendStatus *be = &pgstat_get_local_beentry_by_index(i)->backendStatus;
+
+		if (be->st_databaseid != MyDatabaseId ||
+			be->st_procpid == MyProcPid ||
+			be->st_backendType == B_AUTOVAC_WORKER ||
+			be->st_xact_start_timestamp == 0 ||
+			!TimestampDifferenceExceeds(be->st_xact_start_timestamp, now,
+										BRIN_BUSY_XACT_SECONDS * 1000))
+			continue;
+		if (oldest == NULL ||
+			be->st_xact_start_timestamp < oldest->st_xact_start_timestamp)
+			oldest = be;
+	}
+
+	if (oldest != NULL)
+	{
+		const char *state;
+
+		switch (oldest->st_state)
+		{
+			case STATE_RUNNING:
+				state = "active";
+				break;
+			case STATE_IDLEINTRANSACTION:
+				state = "idle in transaction";
+				break;
+			case STATE_IDLEINTRANSACTION_ABORTED:
+				state = "idle in transaction (aborted)";
+				break;
+			default:
+				state = "other";
+				break;
+		}
+		ereport(LOG,
+				(errmsg("dbblue BRIN: postponing index work in database \"%s\": a transaction has been open for %ld seconds",
+						dbname,
+						(long) ((now - oldest->st_xact_start_timestamp) / USECS_PER_SEC)),
+				 errdetail("Process %d (%s), state \"%s\".",
+						   oldest->st_procpid,
+						   oldest->st_appname && oldest->st_appname[0] ?
+						   oldest->st_appname :
+						   GetBackendTypeDesc(oldest->st_backendType),
+						   state),
+				 errhint("Index work waits until no transaction has been open longer than %d seconds, such as a module upgrade, and is retried next cycle.",
+						 BRIN_BUSY_XACT_SECONDS)));
+	}
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(brin_worker_cxt);
+
+	return oldest != NULL;
+}
+
+/*
+ * brin_drop_leftover_invalid_indexes
+ *		Drop every INVALID index this worker left in this database, on any
+ *		table, whether or not the feature is on here.
+ *
+ * The per-table drop in run_brin_scan() only reaches tables on this cycle's
+ * candidate list, and only runs where the feature is on.  Neither holds for
+ * a build interrupted by an Odoo Duplicate: Odoo terminates every session in
+ * the source database first, this worker's build included, and CREATE
+ * DATABASE ... TEMPLATE then copies the INVALID index into the new database
+ * -- but not the source's ALTER DATABASE settings, so the feature is off in
+ * the copy.  There the index would cost every write on the table, make REPACK
+ * refuse the table ("An invalid index cannot be processed correctly"), and
+ * never be reported.  A table whose create_date correlation has since fallen
+ * below the threshold keeps such an index the same way, feature on or not.
+ *
+ * Only an index this worker would have built is touched: BRIN, INVALID, on
+ * the single column create_date, under the exact name the worker gives that
+ * table, on a table the database owner may change.  The drop itself is
+ * brin_drop_own_invalid_index(), which checks again.  Nothing is built here,
+ * so where the feature is off it stays off, and the cost there is this one
+ * catalog query per cycle.  Like any index work, the drops wait while the
+ * database is busy.
+ */
+static void
+brin_drop_leftover_invalid_indexes(const char *dbname)
+{
+	uint64		nleft = 0;
+	char	  **schemas = NULL;
+	char	  **tables = NULL;
+	char	  **indexes = NULL;
+
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+	{
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		MemoryContextSwitchTo(brin_worker_cxt);
+		return;
+	}
+
+	if (SPI_execute("SELECT n.nspname, t.relname, ic.relname "
+					"FROM pg_catalog.pg_index i "
+					"JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid "
+					"JOIN pg_catalog.pg_am am ON am.oid = ic.relam "
+					"JOIN pg_catalog.pg_class t ON t.oid = i.indrelid "
+					"JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace "
+					"JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid "
+					"                              AND a.attnum = i.indkey[0] "
+					"WHERE NOT i.indisvalid "
+					"  AND am.amname = 'brin' "
+					"  AND i.indnatts = 1 "
+					"  AND a.attname = 'create_date' "
+					"  AND pg_catalog.pg_has_role(t.relowner, 'USAGE')",
+					true, 0) == SPI_OK_SELECT && SPI_processed > 0)
+	{
+		MemoryContext oldctx = MemoryContextSwitchTo(brin_worker_cxt);
+		uint64		nrows = SPI_processed;
+
+		schemas = palloc(nrows * sizeof(char *));
+		tables = palloc(nrows * sizeof(char *));
+		indexes = palloc(nrows * sizeof(char *));
+
+		for (uint64 r = 0; r < nrows; r++)
+		{
+			HeapTuple	tup = SPI_tuptable->vals[r];
+			TupleDesc	desc = SPI_tuptable->tupdesc;
+			char	   *schema_val = SPI_getvalue(tup, desc, 1);
+			char	   *table_val = SPI_getvalue(tup, desc, 2);
+			char	   *index_val = SPI_getvalue(tup, desc, 3);
+			char	   *ours;
+
+			if (schema_val == NULL || table_val == NULL || index_val == NULL)
+				continue;
+
+			/* The name run_brin_scan() gives this table, truncated alike. */
+			ours = psprintf("%s_create_date_brin_idx", table_val);
+			truncate_identifier(ours, strlen(ours), false);
+			if (strcmp(ours, index_val) != 0)
+				continue;		/* someone else's index: never dropped */
+
+			schemas[nleft] = pstrdup(schema_val);
+			tables[nleft] = pstrdup(table_val);
+			indexes[nleft] = pstrdup(index_val);
+			nleft++;
+		}
+		MemoryContextSwitchTo(oldctx);
+	}
+
+	SPI_finish();
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(brin_worker_cxt);
+
+	for (uint64 r = 0; r < nleft; r++)
+	{
+		if (ShutdownRequestPending)
+			break;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (brin_database_busy(dbname))
+			break;
+
+		(void) brin_drop_own_invalid_index(schemas[r], tables[r], indexes[r],
+										   dbname);
+	}
+}
+
+/*
+ * brin_report_unowned_tables
+ *		Log, once per run, the tables this worker leaves alone because the
+ *		database owner it runs as may not index them.
+ *
+ * The worker runs as the database owner (see DBBlueBrinWorkerMain()) and so
+ * only considers tables that role may index: its own, or those of a role it
+ * belongs to.  Where a DBA role owns the database and Odoo's role owns the
+ * tables -- a database a DBA created and Odoo filled, ownership changed
+ * afterwards, or a restore run as another role -- that leaves nothing, and
+ * without this message the feature would look broken: no index, and not one
+ * log line saying why.  A database owned by a superuser never logs it.
+ *
+ * Counted from pg_class and pg_attribute, which every role may read, rather
+ * than pg_stats as the candidates are: pg_stats hides the statistics of
+ * tables the current role may not read, and these are exactly such tables.
+ * Their correlation is therefore unknown, so every table with a create_date
+ * column, at least dbblue_brin_min_pages pages and no valid BRIN index on
+ * that column yet counts, and the message says just that.
+ *
+ * Must be called with SPI connected; it replaces SPI_tuptable.
+ */
+static void
+brin_report_unowned_tables(const char *dbname)
+{
+	Oid			argtypes[1] = {INT4OID};
+	Datum		args[1] = {Int32GetDatum(dbblue_brin_min_pages)};
+	uint64		nowners;
+	uint64		total = 0;
+	char	   *first_owner = NULL;
+	char	   *dbowner;
+	StringInfoData owners;
+
+	if (SPI_execute_with_args(
+							  "SELECT pg_catalog.pg_get_userbyid(c.relowner), count(*) "
+							  "FROM pg_catalog.pg_class c "
+							  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+							  "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+							  "WHERE a.attname = 'create_date' AND NOT a.attisdropped "
+							  "  AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+							  "  AND c.relkind IN ('r', 'm') "
+							  "  AND c.relpersistence <> 't' "
+							  "  AND c.relpages >= $1 "
+							  "  AND NOT pg_catalog.pg_has_role(c.relowner, 'USAGE') "
+							  "  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i "
+							  "                  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid "
+							  "                  JOIN pg_catalog.pg_am am ON am.oid = ic.relam "
+							  "                  WHERE i.indrelid = c.oid AND i.indisvalid "
+							  "                    AND am.amname = 'brin' "
+							  "                    AND a.attnum = ANY (i.indkey)) "
+							  "GROUP BY c.relowner "
+							  "ORDER BY count(*) DESC, 1",
+							  1, argtypes, args, NULL, true, 0) != SPI_OK_SELECT)
+		return;
+
+	nowners = SPI_processed;
+	if (nowners == 0)
+		return;
+
+	initStringInfo(&owners);
+	for (uint64 r = 0; r < nowners; r++)
+	{
+		char	   *owner = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 1);
+		char	   *count = SPI_getvalue(SPI_tuptable->vals[r], SPI_tuptable->tupdesc, 2);
+
+		if (owner == NULL || count == NULL)
+			continue;
+		if (first_owner == NULL)
+			first_owner = owner;
+		total += strtou64(count, NULL, 10);
+		appendStringInfo(&owners, "%s\"%s\" (%s)", owners.len > 0 ? ", " : "",
+						 owner, count);
+	}
+	if (total == 0)
+		return;
+
+	dbowner = GetUserNameFromId(GetUserId(), false);
+
+	ereport(LOG,
+			(errmsg_plural("dbblue BRIN: skipped %llu table in database \"%s\" that the database owner \"%s\" cannot index",
+						   "dbblue BRIN: skipped %llu tables in database \"%s\" that the database owner \"%s\" cannot index",
+						   (unsigned long) total,
+						   (unsigned long long) total, dbname, dbowner),
+			 errdetail("The worker runs as the database owner, so it indexes only tables owned by that role or by a role it belongs to. Skipped, by owner: %s; each has a create_date column, at least %d pages and no BRIN index on it.",
+					   owners.data, dbblue_brin_min_pages),
+			 (nowners == 1) ?
+			 errhint("Make \"%s\" the owner of the database with ALTER DATABASE ... OWNER TO, or grant role \"%s\" to \"%s\".",
+					 first_owner, first_owner, dbowner) :
+			 errhint("Make the tables' owner the owner of the database with ALTER DATABASE ... OWNER TO, or grant that role to \"%s\".",
+					 dbowner)));
+}
+
+/*
  * Run one scan cycle: find eligible create_date columns and create BRIN
  * indexes.  Each index creation runs in its own transaction to avoid
  * holding locks across the whole cycle.
@@ -477,6 +921,12 @@ run_brin_scan(const char *dbname)
 	uint64		ncandidates = 0;
 	MemoryContext oldctx;
 
+	/*
+	 * First clear what an interrupted build left on a table that is no
+	 * longer a candidate, which the per-table drop below would never reach.
+	 */
+	brin_drop_leftover_invalid_indexes(dbname);
+
 	/* ---- Phase 1: read pg_stats ---- */
 	StartTransactionCommand();
 	PushActiveSnapshot(GetTransactionSnapshot());
@@ -489,13 +939,39 @@ run_brin_scan(const char *dbname)
 		return;
 	}
 
-	ret = SPI_execute(
-		"SELECT DISTINCT schemaname, tablename "
-		"FROM pg_stats "
-		"WHERE attname = 'create_date' "
-		"  AND correlation > 0.9 "
-		"  AND schemaname NOT IN ('pg_catalog', 'information_schema')",
-		true, 0);
+	/*
+	 * Skip tables smaller than dbblue_brin_min_pages, by relpages as of their
+	 * last VACUUM or ANALYZE.  Every Odoo model has a create_date, and on a
+	 * small table it is almost always in insertion order, but a BRIN index
+	 * there is pure cost: with the default 128 pages per range it has a
+	 * single range and can skip nothing, while each CREATE INDEX CONCURRENTLY
+	 * waits for every older transaction.
+	 *
+	 * Only ordinary tables and materialized views, and no temporary tables:
+	 * pg_stats also lists foreign tables, partitioned parents and other
+	 * sessions' temporary tables, on which the build can only fail, and would
+	 * log a WARNING every cycle for as long as they exist.  Likewise only
+	 * tables the database owner, whom the worker runs as, may index.
+	 */
+	{
+		Oid			argtypes[1] = {INT4OID};
+		Datum		args[1] = {Int32GetDatum(dbblue_brin_min_pages)};
+
+		ret = SPI_execute_with_args(
+			"SELECT DISTINCT s.schemaname, s.tablename "
+			"FROM pg_stats s "
+			"JOIN pg_namespace n ON n.nspname = s.schemaname "
+			"JOIN pg_class c ON c.relnamespace = n.oid "
+			"                AND c.relname = s.tablename "
+			"WHERE s.attname = 'create_date' "
+			"  AND s.correlation > 0.9 "
+			"  AND s.schemaname NOT IN ('pg_catalog', 'information_schema') "
+			"  AND c.relkind IN ('r', 'm') "
+			"  AND c.relpersistence <> 't' "
+			"  AND pg_catalog.pg_has_role(c.relowner, 'USAGE') "
+			"  AND c.relpages >= $1",
+			1, argtypes, args, NULL, true, 0);
+	}
 
 	if (ret != SPI_OK_SELECT)
 	{
@@ -534,6 +1010,13 @@ run_brin_scan(const char *dbname)
 	}
 	MemoryContextSwitchTo(oldctx);
 
+	/*
+	 * Say why tables the database owner may not index are left alone; the
+	 * candidate query above never sees them.  The candidates are already
+	 * copied, so replacing SPI_tuptable is fine.
+	 */
+	brin_report_unowned_tables(dbname);
+
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
@@ -550,6 +1033,7 @@ run_brin_scan(const char *dbname)
 		bool		need_create = false;
 		bool		name_taken = false;
 		bool		created = false;
+		bool		need_autosummarize = false;
 
 		/*
 		 * Stop between tables on shutdown, so a long cycle does not delay
@@ -563,6 +1047,14 @@ run_brin_scan(const char *dbname)
 		CHECK_FOR_INTERRUPTS();
 
 		/*
+		 * Checked before every table, just ahead of its concurrent drop and
+		 * build, and the rest of this database is left for the next cycle
+		 * once it is busy.
+		 */
+		if (brin_database_busy(dbname))
+			break;
+
+		/*
 		 * The index name is reused across the check, the concurrent build and
 		 * the verification, each in a different transaction, so it is built in
 		 * the worker's own context rather than a transaction's.
@@ -570,6 +1062,22 @@ run_brin_scan(const char *dbname)
 		oldctx = MemoryContextSwitchTo(brin_worker_cxt);
 		indexname = psprintf("%s_create_date_brin_idx", tablename);
 		MemoryContextSwitchTo(oldctx);
+
+		/*
+		 * Cut the name to NAMEDATALEN - 1 bytes now, as CREATE INDEX would, so
+		 * the log messages show the name the index really gets.  With a table
+		 * name over 42 bytes the suffix would otherwise make it too long.
+		 */
+		truncate_identifier(indexname, strlen(indexname), false);
+
+		/*
+		 * Clear an INVALID index an earlier failed build left under this
+		 * name, from this worker or an older version of it, so the checks
+		 * below neither take it for the real one nor for a name conflict.
+		 */
+		if (!brin_drop_own_invalid_index(schemaname, tablename, indexname,
+										 dbname))
+			continue;
 
 		/*
 		 * ---- Check transaction ----
@@ -601,10 +1109,35 @@ run_brin_scan(const char *dbname)
 		}
 		else if (SPI_processed > 0)
 		{
-			/* Index exists — skip */
+			/*
+			 * Index exists -- skip, but give this worker's own index
+			 * autosummarize if it was built before the worker set it.  An
+			 * index someone else made, or one where autosummarize was set
+			 * either way by hand, is left alone.
+			 */
+			char	   *opt_sql;
+
 			ereport(DEBUG1,
 					(errmsg("dbblue BRIN: index already exists for %s.%s in database \"%s\", skipping",
 							schemaname, tablename, dbname)));
+
+			opt_sql = psprintf(
+				"SELECT 1 FROM pg_index i "
+				"JOIN pg_class ic ON ic.oid = i.indexrelid "
+				"JOIN pg_namespace n ON n.oid = ic.relnamespace "
+				"JOIN pg_class t ON t.oid = i.indrelid "
+				"JOIN pg_am am ON am.oid = ic.relam "
+				"WHERE n.nspname = %s AND ic.relname = %s "
+				"  AND t.relname = %s AND am.amname = 'brin' "
+				"  AND i.indisvalid "
+				"  AND NOT EXISTS (SELECT 1 FROM unnest(ic.reloptions) o "
+				"                  WHERE o LIKE 'autosummarize=%%')",
+				quote_literal_cstr(schemaname),
+				quote_literal_cstr(indexname),
+				quote_literal_cstr(tablename));
+			if (SPI_execute(opt_sql, true, 1) == SPI_OK_SELECT &&
+				SPI_processed > 0)
+				need_autosummarize = true;
 		}
 		else
 		{
@@ -646,6 +1179,25 @@ run_brin_scan(const char *dbname)
 			continue;
 		}
 
+		if (need_autosummarize)
+		{
+			char	   *alter_sql;
+
+			oldctx = MemoryContextSwitchTo(brin_worker_cxt);
+			alter_sql = psprintf("ALTER INDEX %s.%s SET (autosummarize = on)",
+								 quote_identifier(schemaname),
+								 quote_identifier(indexname));
+			MemoryContextSwitchTo(oldctx);
+
+			if (brin_try_concurrent_ddl(alter_sql,
+										"enable autosummarize on the",
+										schemaname, tablename, dbname))
+				ereport(LOG,
+						(errmsg("dbblue BRIN: enabled autosummarize on index %s on %s.%s in database \"%s\"",
+								indexname, schemaname, tablename, dbname)));
+			continue;
+		}
+
 		if (!need_create)
 			continue;
 
@@ -656,10 +1208,16 @@ run_brin_scan(const char *dbname)
 		 * build, in case the name was taken in between; the verification that
 		 * follows is what actually confirms the index now exists, so a silent
 		 * IF NOT EXISTS skip is reported honestly rather than as a success.
+		 *
+		 * autosummarize: without it, block ranges filled after the build stay
+		 * unsummarized, and so are read by every scan, until the next VACUUM
+		 * -- on an insert-mostly Odoo table up to about a fifth of it, and
+		 * the newest part, which Odoo's date filters ask for most.  With it,
+		 * autovacuum summarizes each range as soon as the next one starts.
 		 */
 		oldctx = MemoryContextSwitchTo(brin_worker_cxt);
 		create_sql = psprintf(
-			"CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s.%s USING brin (create_date)",
+			"CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s.%s USING brin (create_date) WITH (autosummarize = on)",
 			quote_identifier(indexname),
 			quote_identifier(schemaname),
 			quote_identifier(tablename));
@@ -669,7 +1227,14 @@ run_brin_scan(const char *dbname)
 				(errmsg("dbblue BRIN: creating index on %s.%s in database \"%s\"",
 						schemaname, tablename, dbname)));
 
-		brin_create_index_concurrently(create_sql);
+		if (!brin_try_concurrent_ddl(create_sql, "create",
+									 schemaname, tablename, dbname))
+		{
+			/* Don't leave the half-built index for Odoo's writes to maintain. */
+			(void) brin_drop_own_invalid_index(schemaname, tablename,
+											   indexname, dbname);
+			continue;
+		}
 
 		/*
 		 * ---- Verify transaction ----
@@ -726,10 +1291,21 @@ DBBlueBrinWorkerMain(Datum main_arg)
 {
 	Oid			dboid = DatumGetObjectId(main_arg);
 	const char *dbname = MyBgworkerEntry->bgw_extra;
+	Oid			dbowner;
 	sigjmp_buf	local_sigjmp_buf;
 
+	memcpy(&dbowner, MyBgworkerEntry->bgw_extra + NAMEDATALEN, sizeof(Oid));
+
+	/*
+	 * SIGTERM ends the worker at once, as it does a backend, even in the
+	 * middle of a concurrent build: a fast shutdown must not wait for a build
+	 * over a large table, nor DROP DATABASE give up while one runs.  The
+	 * INVALID index such a build leaves is dropped by the next worker in that
+	 * database, or in a copy of it, whether the feature is on there or not;
+	 * see brin_drop_leftover_invalid_indexes().
+	 */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 
 	/*
@@ -737,12 +1313,22 @@ DBBlueBrinWorkerMain(Datum main_arg)
 	 * rename in between must not redirect this worker somewhere else.
 	 * InitPostgres applies the database's own ALTER DATABASE settings, so
 	 * dbblue_create_brin below is this database's value.
+	 *
+	 * As the database's owner, not a superuser.  Odoo's role owns its
+	 * databases and their tables, and before Drop, Duplicate and Rename it
+	 * terminates every session in the database with pg_terminate_backend(),
+	 * which a non-superuser may not do to a superuser's process: the call
+	 * errors, which stops it signalling the sessions after this one too, and
+	 * the database stays in use.  As the owner, the worker can be terminated
+	 * by Odoo, and also can only index tables that role may.  The owner need
+	 * not be allowed to log in.
 	 */
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	BackgroundWorkerInitializeConnectionByOid(dboid, dbowner,
+											  BGWORKER_BYPASS_ROLELOGINCHECK);
 
 	/*
-	 * This worker connects as a superuser and runs DDL, so pin its search_path
-	 * to the system catalogs before it does anything.  Every object it names
+	 * This worker runs DDL, so pin its search_path to the system catalogs
+	 * before it does anything.  Every object it names
 	 * is schema-qualified, but a pinned path is defence in depth: no relation
 	 * or function an unprivileged user could create in a searched schema can
 	 * then shadow an unqualified name resolved here.  PGC_S_SESSION outlives
@@ -750,6 +1336,10 @@ DBBlueBrinWorkerMain(Datum main_arg)
 	 * this database's own settings, so this is the value that stands.
 	 */
 	SetConfigOption("search_path", "pg_catalog, pg_temp",
+					PGC_SUSET, PGC_S_SESSION);
+
+	/* Bound every wait of the concurrent builds; see BRIN_LOCK_TIMEOUT. */
+	SetConfigOption("lock_timeout", BRIN_LOCK_TIMEOUT,
 					PGC_SUSET, PGC_S_SESSION);
 
 	brin_worker_cxt = AllocSetContextCreate(TopMemoryContext,
@@ -786,23 +1376,32 @@ DBBlueBrinWorkerMain(Datum main_arg)
 	PG_exception_stack = &local_sigjmp_buf;
 
 	/*
+	 * A standby can neither create nor drop indexes; it will scan if it is
+	 * promoted.  Checked first, as both paths below may drop an index.
+	 */
+	if (RecoveryInProgress())
+		proc_exit(0);
+
+	/*
 	 * This is where the feature is actually switched on or off.  InitPostgres
 	 * has applied this database's ALTER DATABASE settings over the
 	 * cluster-wide value, so dbblue_create_brin now holds the effective value
-	 * for this database and nothing further needs resolving: a database that
-	 * has been turned off costs this one immediate exit.
+	 * for this database and nothing further needs resolving.  A database that
+	 * has been turned off still gets one thing: an INVALID index this worker
+	 * left is dropped, as an Odoo Duplicate made during a build copies it into
+	 * a database where the feature is off (see
+	 * brin_drop_leftover_invalid_indexes()).  Nothing is built there, and
+	 * when there is nothing to drop it costs one catalog query.
 	 */
 	if (!dbblue_create_brin)
 	{
+		if (!ShutdownRequestPending)
+			brin_drop_leftover_invalid_indexes(dbname);
 		ereport(DEBUG1,
-				(errmsg("dbblue BRIN: dbblue_create_brin is off in database \"%s\", nothing to do",
+				(errmsg("dbblue BRIN: dbblue_create_brin is off in database \"%s\", nothing to build",
 						dbname)));
 		proc_exit(0);
 	}
-
-	/* A standby cannot create indexes; it will scan if it is promoted. */
-	if (RecoveryInProgress())
-		proc_exit(0);
 
 	if (!ShutdownRequestPending)
 		run_brin_scan(dbname);
@@ -960,6 +1559,14 @@ DBBlueBrinLauncherMain(Datum main_arg)
 
 		if (ShutdownRequestPending)
 			break;
+
+		/*
+		 * A reload that arrived during the pass: act on it now.  Its latch
+		 * wake-up was used up while waiting for the worker, so sleeping here
+		 * would leave it pending until the naptime ran out.
+		 */
+		if (ConfigReloadPending)
+			continue;
 
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,

@@ -3,23 +3,33 @@
  * dbblue_index_advisor.c
  *	  dbblue auto index suggestion background worker.
  *
- * The advisor wakes up every dbblue_auto_index_suggestion_interval seconds
- * and performs one analysis pass over the workload of the database it is
- * connected to (dbblue_auto_index_suggestion_database):
+ * Every dbblue_auto_index_suggestion_interval seconds the advisor sweeps the
+ * cluster, and performs one analysis pass over the workload of each database
+ * where dbblue_auto_index_suggestion_enabled is on (see below for how that is
+ * set per database):
  *
- *	 1. Fetch the top-N queries by total execution time from
+ *	 1. Fetch the most expensive queries by total execution time from
  *		pg_stat_statements, restricted to the current database and to
- *		queries executed at least min_calls times.
+ *		queries executed at least min_calls times, and work down that list
+ *		until top_n_queries of them have had index candidates priced:
+ *		Odoo's batched saves, INSERTs and catalog queries yield none, and
+ *		do not use up the budget (see advisor_run_pass()).
  *	 2. For each query, run the raw parser and parse analysis
  *		(parse_analyze_varparams, so the $n placeholders left behind by
  *		pg_stat_statements' normalisation are accepted) and collect the
  *		columns of user tables appearing in WHERE / JOIN / HAVING
- *		predicates, GROUP BY and ORDER BY.
+ *		predicates, GROUP BY and ORDER BY.  A grouped SELECT whose
+ *		normalised text no longer parses -- the same expression with a
+ *		constant in its select list, GROUP BY and ORDER BY, as in Odoo's
+ *		grouped views -- is analysed as a simplified copy instead (see
+ *		advisor_simplify_grouped()).  Statements still not analysable are
+ *		counted, and reported once per pass.
  *	 3. Turn that column usage into candidate CREATE INDEX statements:
- *		one single-column candidate per referenced column plus one
- *		composite candidate per table (equality columns first, then
- *		grouping/ordering columns, range columns last), capped at
- *		max_index_columns keys.
+ *		one single-column candidate per referenced column plus, per table,
+ *		two composites capped at max_index_columns keys: equality columns
+ *		first, then grouping/ordering columns, range columns last; and
+ *		equality columns then the first range column.  A column with a
+ *		unique index of its own, such as Odoo's "id", is left out of both.
  *	 4. Discard candidates whose key list is already the leading prefix
  *		of an existing index.
  *	 5. Obtain the planner's baseline cost for the query with
@@ -75,11 +85,14 @@
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/pg_am.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_type.h"
@@ -88,9 +101,11 @@
 #include "libpq/pqsignal.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
@@ -104,8 +119,11 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/relcache.h"
 #include "utils/resowner.h"
+#include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -125,8 +143,26 @@ char	   *dbblue_auto_index_suggestion_database = NULL;
 /* Upper bound on candidates generated for one query. */
 #define ADVISOR_MAX_CANDIDATES		16
 
+/*
+ * A pass prices index candidates for up to top_n_queries statements, and
+ * reads at most this many times as many from pg_stat_statements to find
+ * them: statements that yield no candidate are passed over without counting
+ * (see advisor_run_pass()), and this bounds a pass whose workload is mostly
+ * such statements.
+ */
+#define ADVISOR_FETCH_FACTOR		4
+
 /* Name of the table suggestions are written to (in schema public). */
 #define ADVISOR_RESULT_TABLE		"dbblue_index_suggestions"
+
+/*
+ * Appended to a suggestion on a partitioned table, which cannot be indexed
+ * CONCURRENTLY.  An SQL comment, so the DDL still runs as stored.  No single
+ * quotes: it is also used inside an SQL literal.
+ */
+#define ADVISOR_PARTITIONED_NOTE \
+	"/* partitioned table: CONCURRENTLY is not possible here, so this blocks " \
+	"writes to the table until it finishes; run it in a maintenance window */"
 
 /*
  * One query pulled from pg_stat_statements.  Allocated in advisor_cxt so
@@ -173,6 +209,8 @@ typedef struct IndexCandidate
 	AttrNumber *keys;
 	List	   *colnames;		/* of char *, same order as keys */
 	char	   *ddl;			/* CREATE INDEX ON tab (col, ...) */
+	char	   *suggestion;	/* what is stored: ddl, or the REINDEX that
+								 * repairs an INVALID index under its name */
 } IndexCandidate;
 
 /*
@@ -199,6 +237,13 @@ static bool advisor_env_ready = false;
  */
 static char *advisor_pgss_schema = NULL;
 static char *advisor_hypopg_schema = NULL;
+
+/*
+ * The database's search_path as it was when the worker connected, before the
+ * worker pinned its own to pg_catalog.  Used only while parsing and planning
+ * workload queries, as their user.
+ */
+static char *advisor_query_search_path = NULL;
 
 /*
  * One database the launcher will start a worker in this sweep.  The name is
@@ -238,7 +283,10 @@ static void advisor_ensure_environment(void);
 static bool advisor_exec_in_subxact(const char *sql, const char *what);
 static void advisor_run_pass(void);
 static List *advisor_load_workload(void);
-static void advisor_process_entry(WorkloadEntry *entry);
+static char *advisor_process_entry(WorkloadEntry *entry, bool *priced);
+static RawStmt *advisor_simplify_grouped(RawStmt *raw);
+static List *advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
+									   char **analysed_text);
 static void collect_query_columns(Query *query, List **tables);
 static void collect_from_node(Query *query, Node *node, List **tables);
 static void classify_qual(Query *query, Node *clause, List **tables);
@@ -252,6 +300,7 @@ static bool existing_index_covers(Oid relid, int nkeys,
 static void advisor_prune_stale(TimestampTz pass_start);
 static double advisor_plan_cost(const char *query_text, Oid userid);
 static void advisor_evaluate_candidate(WorkloadEntry *entry,
+									   const char *query_text,
 									   IndexCandidate *cand,
 									   double baseline);
 static void advisor_store_suggestion(WorkloadEntry *entry,
@@ -310,34 +359,39 @@ dbblue_check_advisor_enabled(bool *newval, void **extra, GucSource source)
 
 /*
  * dbblue_check_advisor_database
- *		GUC check hook for dbblue_auto_index_suggestion_database.
+ *		GUC check hook for the obsolete dbblue_auto_index_suggestion_database.
  *
- * Now that this is reloadable, pointing it at a database that does not
- * exist puts the worker into a connect-FATAL/restart loop rather than
- * simply doing nothing, so warn as soon as the name is set -- whether or
- * not the advisor happens to be enabled at that moment.  Warning only
- * while the feature is on would miss the ordinary way this is configured,
- * which is to set the database first and switch the feature on afterwards:
- * neither step would say anything.
+ * The setting no longer selects anything: the index advisor is now enabled
+ * per database with dbblue_auto_index_suggestion_enabled.  It is retained
+ * only so that a postgresql.conf written for the single-database advisor
+ * still parses -- an unrecognized parameter there is a startup FATAL -- and
+ * a leftover value is ignored rather than honoured as a restriction.
  *
- * The name is deliberately not rejected, for the same reason
- * dbblue_check_advisor_enabled only warns.  A check hook cannot be
- * authoritative here: at server start it runs in the postmaster, which has
- * no catalog access, so a bad name in postgresql.conf is accepted
- * regardless and erroring out in a backend would only make the two paths
- * disagree.  Nor can the check stay true -- DROP DATABASE can invalidate an
- * already-accepted setting at any time -- which is why the worker treats a
- * missing database as a retryable condition at connect time rather than
- * trusting this.  Rejecting would also break the legitimate ordering of
- * configuring the setting before creating the database.
+ * Warn instead, so a stale value is visible, but not rejected: erroring out
+ * would turn an obsolete line in a config file into a failure to start.
+ *
+ * On a reload every process re-reads the configuration file and runs this
+ * hook, so warning in each would log one line per process.  As guc.c does
+ * for problems in the file, only the postmaster warns then; other processes
+ * log it at DEBUG3.  ALTER SYSTEM also validates with PGC_S_FILE, and sets
+ * AlterSystemValidating while it does, so its user is still warned.  This is
+ * the same rule as dbblue_check_brin_database(), and like it not based on
+ * IsTransactionState(): a backend in the middle of a transaction, as Odoo's
+ * connections are between the statements of a request, handles a reload
+ * inside one.
  */
 bool
 dbblue_check_advisor_database(char **newval, void **extra, GucSource source)
 {
+	int			elevel = WARNING;
+
 	if (*newval == NULL || **newval == '\0')
 		return true;
 
-	ereport(WARNING,
+	if (source == PGC_S_FILE && IsUnderPostmaster && !AlterSystemValidating)
+		elevel = DEBUG3;
+
+	ereport(elevel,
 			(errmsg("dbblue_auto_index_suggestion_database is obsolete and is ignored"),
 			 errdetail("The index advisor is now enabled per database."),
 			 errhint("Use ALTER DATABASE %s SET dbblue_auto_index_suggestion_enabled = on instead, and remove dbblue_auto_index_suggestion_database.",
@@ -622,6 +676,88 @@ advisor_extension_schema(const char *extname)
 }
 
 /*
+ * advisor_results_table_trusted
+ *		Is public.dbblue_index_suggestions safe for the advisor to write to as
+ *		superuser?  Warns and returns false if not.
+ *
+ * CREATE TABLE IF NOT EXISTS keeps whatever already has that name, and the
+ * advisor then inserts, updates and deletes there as superuser -- so triggers,
+ * rules, column defaults or index expressions on it run with superuser rights.
+ * The database owner can put such a table there before the advisor does, or
+ * own the advisor's after a pg_restore --no-owner, and then add them; the
+ * table would also show them the query text of every role.  So accept only an
+ * ordinary table owned by a superuser, as the advisor creates it, with no
+ * triggers or rules.  Checked before anything else touches it.
+ */
+static bool
+advisor_results_table_trusted(void)
+{
+	Oid			nspid = get_namespace_oid("public", true);
+	Oid			relid;
+	HeapTuple	tup;
+	Form_pg_class rel;
+	const char *problem = NULL;
+	char	   *owner = NULL;
+
+	CommandCounterIncrement();	/* see a table created just above */
+	relid = OidIsValid(nspid) ? get_relname_relid(ADVISOR_RESULT_TABLE, nspid)
+		: InvalidOid;
+	if (!OidIsValid(relid))
+		return false;			/* creating it failed, and was reported */
+
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	rel = (Form_pg_class) GETSTRUCT(tup);
+
+	if (rel->relkind != RELKIND_RELATION)
+		problem = "is not an ordinary table";
+	else if (!superuser_arg(rel->relowner))
+	{
+		owner = GetUserNameFromId(rel->relowner, true);
+		problem = "is not owned by a superuser";
+	}
+	ReleaseSysCache(tup);
+
+	/*
+	 * Look for triggers and rules themselves: pg_class.relhastriggers and
+	 * relhasrules mean "has or once had", and stay set until a VACUUM after
+	 * the last one is dropped.  read_only = false, for a fresh snapshot.
+	 */
+	if (problem == NULL)
+	{
+		char	   *sql = psprintf("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = %u),"
+								   "       EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class = %u)",
+								   relid, relid);
+
+		if (SPI_execute(sql, false, 1) != SPI_OK_SELECT || SPI_processed != 1)
+			problem = "could not be checked";
+		else
+		{
+			bool		isnull;
+
+			if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, 1, &isnull)))
+				problem = "has triggers";
+			else if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+												SPI_tuptable->tupdesc, 2, &isnull)))
+				problem = "has rules";
+		}
+		pfree(sql);
+	}
+
+	if (problem == NULL)
+		return true;
+
+	ereport(WARNING,
+			(errmsg("dbblue index advisor: public.%s in database \"%s\" %s; not writing suggestions",
+					ADVISOR_RESULT_TABLE, advisor_dbname, problem),
+			 owner ? errdetail("It is owned by \"%s\".", owner) : 0,
+			 errhint("The advisor writes to it as superuser.  Drop it so the advisor recreates it, or make it an ordinary table owned by a superuser, with no triggers or rules.")));
+	return false;
+}
+
+/*
  * advisor_ensure_environment
  *		Make sure pg_stat_statements, hypopg and the results table exist
  *		in the connected database.  Sets advisor_env_ready when all three
@@ -643,7 +779,7 @@ advisor_ensure_environment(void)
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: preparing environment");
 
-	pgss_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS pg_stat_statements",
+	pgss_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public",
 									  "installing pg_stat_statements");
 
 	/*
@@ -657,7 +793,7 @@ advisor_ensure_environment(void)
 	if (pgss_ok)
 		(void) advisor_exec_in_subxact("ALTER EXTENSION pg_stat_statements UPDATE",
 									   "upgrading pg_stat_statements");
-	hypopg_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS hypopg",
+	hypopg_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS hypopg SCHEMA public",
 										"installing hypopg");
 	table_ok = advisor_exec_in_subxact(
 									   "CREATE TABLE IF NOT EXISTS public." ADVISOR_RESULT_TABLE " ("
@@ -682,6 +818,10 @@ advisor_ensure_environment(void)
 									   ")",
 									   "creating results table");
 
+	/* Before the migrations below, which write to it as superuser too. */
+	if (table_ok)
+		table_ok = advisor_results_table_trusted();
+
 	/* Schema migration for tables created by older advisor versions. */
 	if (table_ok)
 	{
@@ -691,6 +831,35 @@ advisor_ensure_environment(void)
 		(void) advisor_exec_in_subxact("ALTER TABLE public." ADVISOR_RESULT_TABLE
 									   " ADD COLUMN IF NOT EXISTS queries_helped bigint NOT NULL DEFAULT 1",
 									   "migrating results table (queries_helped)");
+
+		/*
+		 * Older versions suggested CREATE INDEX CONCURRENTLY on partitioned
+		 * tables too, which can never run.  Rewrite those rows to the form
+		 * suggested now; where that form is already stored, drop the old row
+		 * instead, as suggested_index is unique.
+		 */
+#define ADVISOR_OLD_PARTITIONED_ROWS \
+	" FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c" \
+	" WHERE n.nspname = s.schema_name AND c.relnamespace = n.oid" \
+	"   AND c.relname = s.table_name AND c.relkind = 'p'" \
+	"   AND s.suggested_index LIKE 'CREATE INDEX CONCURRENTLY %'"
+#define ADVISOR_NEW_PARTITIONED_DDL \
+	"'CREATE INDEX ' || substr(s.suggested_index, length('CREATE INDEX CONCURRENTLY ') + 1)" \
+	" || ' ' || '" ADVISOR_PARTITIONED_NOTE "'"
+		(void) advisor_exec_in_subxact("DELETE FROM public." ADVISOR_RESULT_TABLE " s"
+									   " USING pg_catalog.pg_namespace n, pg_catalog.pg_class c"
+									   " WHERE n.nspname = s.schema_name AND c.relnamespace = n.oid"
+									   "   AND c.relname = s.table_name AND c.relkind = 'p'"
+									   "   AND s.suggested_index LIKE 'CREATE INDEX CONCURRENTLY %'"
+									   "   AND EXISTS (SELECT 1 FROM public." ADVISOR_RESULT_TABLE " s2"
+									   "               WHERE s2.suggested_index = " ADVISOR_NEW_PARTITIONED_DDL ")",
+									   "migrating results table (partitioned duplicates)");
+		(void) advisor_exec_in_subxact("UPDATE public." ADVISOR_RESULT_TABLE " s"
+									   " SET suggested_index = " ADVISOR_NEW_PARTITIONED_DDL
+									   ADVISOR_OLD_PARTITIONED_ROWS,
+									   "migrating results table (partitioned tables)");
+#undef ADVISOR_OLD_PARTITIONED_ROWS
+#undef ADVISOR_NEW_PARTITIONED_DDL
 	}
 
 	/*
@@ -1170,15 +1339,59 @@ collect_query_columns(Query *query, List **tables)
 /*
  * candidate_index_name
  *		Build a deterministic name for a suggested index:
- *		dbblue_<table>_<col1>_..._idx, hashed down when it would exceed
- *		NAMEDATALEN.
+ *		dbblue_<table>_<col1>_..._<hash>_idx.
  *
  * A stable name plus IF NOT EXISTS in the generated DDL makes running
  * a suggestion twice a no-op, instead of silently creating a duplicate
  * index the way an unnamed CREATE INDEX does.
+ *
+ * Joined with underscores alone, names are ambiguous, because Odoo's table
+ * and column names contain underscores too: sale_order_line (state) and
+ * sale_order (line_state) both came out as dbblue_sale_order_line_state_idx.
+ * Index names are unique per schema, so IF NOT EXISTS then skipped the second
+ * suggestion while reporting CREATE INDEX.  The hash covers the table and the
+ * column list, quoted so that their boundaries are unambiguous, which tells
+ * any two candidates apart; the readable prefix is cut to make room for it.
  */
 static char *
 candidate_index_name(const char *table_name, List *colnames)
+{
+	StringInfoData key;
+	StringInfoData buf;
+	ListCell   *lc;
+	uint32		hash;
+
+	initStringInfo(&key);
+	appendStringInfo(&key, "%s(", quote_identifier(table_name));
+	foreach(lc, colnames)
+		appendStringInfo(&key, "%s%s", lc == list_head(colnames) ? "" : ",",
+						 quote_identifier((char *) lfirst(lc)));
+	appendStringInfoChar(&key, ')');
+	hash = hash_bytes((const unsigned char *) key.data, key.len);
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "dbblue_%s", table_name);
+	foreach(lc, colnames)
+		appendStringInfo(&buf, "_%s", (char *) lfirst(lc));
+
+	/*
+	 * Leave room for "_<8 hex digits>_idx" (13 bytes) within NAMEDATALEN - 1,
+	 * cutting on a character boundary so a multibyte name is never split.
+	 */
+	buf.len = pg_mbcliplen(buf.data, buf.len, NAMEDATALEN - 1 - 13);
+	buf.data[buf.len] = '\0';
+	appendStringInfo(&buf, "_%08x_idx", hash);
+
+	return buf.data;
+}
+
+/*
+ * candidate_index_name_v1
+ *		The name earlier versions gave a suggestion, without the hash.  Used
+ *		only to find an INVALID index such a version's suggestion left behind.
+ */
+static char *
+candidate_index_name_v1(const char *table_name, List *colnames)
 {
 	StringInfoData buf;
 	ListCell   *lc;
@@ -1228,6 +1441,7 @@ add_candidate(List **candidates, Oid relid, int nkeys, const AttrNumber *keys)
 	char	   *schema_name;
 	char	   *table_name;
 	char	   *index_name;
+	bool		partitioned;
 	ListCell   *lc;
 	int			i;
 
@@ -1274,13 +1488,21 @@ add_candidate(List **candidates, Oid relid, int nkeys, const AttrNumber *keys)
 
 	index_name = candidate_index_name(table_name, cand->colnames);
 
+	partitioned = (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE);
+
 	initStringInfo(&ddl);
 	/*
 	 * Suggest CONCURRENTLY so that applying the recommendation on a live Odoo
 	 * table does not take a lock that blocks writes for the whole build.  The
 	 * DBA must run it outside a transaction block (a CONCURRENTLY restriction).
+	 *
+	 * Not on a partitioned table, which PostgreSQL never allows to be indexed
+	 * concurrently: the DDL would always fail, on exactly the large tables
+	 * dbblue_partition partitions.  There the plain form is suggested, with a
+	 * comment that it blocks writes; see ADVISOR_PARTITIONED_NOTE.
 	 */
-	appendStringInfo(&ddl, "CREATE INDEX CONCURRENTLY IF NOT EXISTS %s ON %s (",
+	appendStringInfo(&ddl, "CREATE INDEX %sIF NOT EXISTS %s ON %s (",
+					 partitioned ? "" : "CONCURRENTLY ",
 					 quote_identifier(index_name),
 					 quote_qualified_identifier(schema_name, table_name));
 	foreach(lc, cand->colnames)
@@ -1290,9 +1512,91 @@ add_candidate(List **candidates, Oid relid, int nkeys, const AttrNumber *keys)
 		appendStringInfoString(&ddl, quote_identifier((char *) lfirst(lc)));
 	}
 	appendStringInfoChar(&ddl, ')');
+	if (partitioned)
+		appendStringInfoString(&ddl, " " ADVISOR_PARTITIONED_NOTE);
+
+	/*
+	 * A concurrent build of this suggestion that failed -- cancelled,
+	 * deadlocked, out of disk -- leaves an INVALID index under this name.
+	 * IF NOT EXISTS then makes the DDL above a silent no-op, while the
+	 * coverage check, which counts only valid indexes, keeps suggesting it.
+	 * Store the repair instead: REINDEX CONCURRENTLY rebuilds it in place
+	 * without blocking writes, after which the suggestion is covered and
+	 * drops out.  (A partitioned table's plain CREATE INDEX is atomic and
+	 * leaves no such index.)  The CREATE INDEX stays in cand->ddl, as that is
+	 * what HypoPG is given to evaluate the candidate.
+	 */
 	cand->ddl = ddl.data;
+	cand->suggestion = cand->ddl;
+	if (!partitioned)
+	{
+		/* Under this name, or the one earlier versions gave. */
+		char	   *names[2];
+
+		names[0] = index_name;
+		names[1] = candidate_index_name_v1(table_name, cand->colnames);
+
+		for (i = 0; i < 2 && cand->suggestion == cand->ddl; i++)
+		{
+			Oid			indexoid = get_relname_relid(names[i],
+													 get_rel_namespace(relid));
+			HeapTuple	tup;
+
+			if (!OidIsValid(indexoid))
+				continue;
+			tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexoid));
+			if (!HeapTupleIsValid(tup))
+				continue;
+			if (((Form_pg_index) GETSTRUCT(tup))->indrelid == relid &&
+				!((Form_pg_index) GETSTRUCT(tup))->indisvalid)
+				cand->suggestion =
+					psprintf("REINDEX INDEX CONCURRENTLY %s",
+							 quote_qualified_identifier(schema_name, names[i]));
+			ReleaseSysCache(tup);
+		}
+	}
 
 	*candidates = lappend(*candidates, cand);
+}
+
+/*
+ * unique_key_columns
+ *		The columns of relid that a valid, non-partial unique index has as
+ *		its only key column: the primary key "id" of every Odoo table, and
+ *		any other column unique on its own.
+ */
+static Bitmapset *
+unique_key_columns(Oid relid)
+{
+	Bitmapset  *cols = NULL;
+	Relation	rel;
+	List	   *indexes;
+	ListCell   *lc;
+
+	rel = try_table_open(relid, AccessShareLock);
+	if (rel == NULL)
+		return NULL;
+
+	indexes = RelationGetIndexList(rel);
+	foreach(lc, indexes)
+	{
+		HeapTuple	tup = SearchSysCache1(INDEXRELID,
+										  ObjectIdGetDatum(lfirst_oid(lc)));
+		Form_pg_index idx;
+
+		if (!HeapTupleIsValid(tup))
+			continue;
+		idx = (Form_pg_index) GETSTRUCT(tup);
+		if (idx->indisunique && idx->indisvalid && idx->indnkeyatts == 1 &&
+			idx->indkey.values[0] != 0 &&
+			heap_attisnull(tup, Anum_pg_index_indpred, NULL))
+			cols = bms_add_member(cols, idx->indkey.values[0]);
+		ReleaseSysCache(tup);
+	}
+	list_free(indexes);
+	table_close(rel, AccessShareLock);
+
+	return cols;
 }
 
 /*
@@ -1300,13 +1604,26 @@ add_candidate(List **candidates, Oid relid, int nkeys, const AttrNumber *keys)
  *		Turn the per-table column usage of one query into a list of
  *		IndexCandidates.
  *
- * For every referenced column a single-column candidate is emitted, and
- * for every table with at least two usable columns one composite
- * candidate.  The composite follows the equality → group/sort → range
- * ordering rule: equality columns narrow the scan the most, ordering
- * columns can then satisfy GROUP BY / ORDER BY, and a range column stops
- * the b-tree from being useful for anything that follows it, so it goes
- * last.
+ * For every referenced column a single-column candidate is emitted, and for
+ * every table with at least two usable columns up to two composites:
+ *
+ * - equality → group/sort → range: equality columns narrow the scan the
+ *	 most, ordering columns can then satisfy GROUP BY / ORDER BY, and a range
+ *	 column stops the b-tree from being useful for anything that follows it,
+ *	 so it goes last;
+ * - equality → first range column, which the first loses whenever the
+ *	 ordering columns fill max_index_columns.  Odoo orders nearly every list
+ *	 by its model's default order -- "sequence, id" for stock.move -- so for
+ *	 "product = X and date in a range" the first composite became
+ *	 (product_id, sequence, id), and the index that answers the filter,
+ *	 (product_id, date), was never priced.  Both are priced with HypoPG, so
+ *	 the planner decides which serves the query better.
+ *
+ * A column with a unique index of its own -- above all the primary key "id",
+ * which Odoo appends to almost every ORDER BY as a tie-breaker -- is left out
+ * of the composites: after it no further column can narrow anything, and it
+ * only took a key slot from a column that could.  Its single-column
+ * candidate stays, and existing_index_covers() drops it.
  */
 static List *
 build_candidates(List *tables)
@@ -1318,7 +1635,9 @@ build_candidates(List *tables)
 	{
 		TableUsage *usage = (TableUsage *) lfirst(lc);
 		List	   *composite = NIL;
+		List	   *eq_range = NIL;
 		List	   *role_lists[4];
+		Bitmapset  *unique_cols = unique_key_columns(usage->relid);
 		ListCell   *lc2;
 		int			i;
 
@@ -1338,6 +1657,7 @@ build_candidates(List *tables)
 				AttrNumber	attno = (AttrNumber) lfirst_int(lc2);
 
 				if (!list_member_int(composite, (int) attno) &&
+					!bms_is_member(attno, unique_cols) &&
 					list_length(composite) <
 					dbblue_auto_index_suggestion_max_index_columns)
 					composite = lappend_int(composite, (int) attno);
@@ -1345,19 +1665,49 @@ build_candidates(List *tables)
 		}
 
 		/*
-		 * Emit the composite candidate before the single-column ones.  It is
-		 * usually the most valuable suggestion, and add_candidate enforces a
-		 * hard cap (ADVISOR_MAX_CANDIDATES); adding singles first could push
-		 * the composite past the cap on a wide, multi-column query.
+		 * The equality columns, keeping one key slot free, then the first
+		 * range column that is neither unique nor among them.
 		 */
-		if (list_length(composite) >= 2)
+		foreach(lc2, usage->range_cols)
 		{
-			int			nkeys = list_length(composite);
-			AttrNumber *keys = (AttrNumber *) palloc(nkeys * sizeof(AttrNumber));
+			AttrNumber	attno = (AttrNumber) lfirst_int(lc2);
 
-			i = 0;
-			foreach(lc2, composite)
-				keys[i++] = (AttrNumber) lfirst_int(lc2);
+			if (bms_is_member(attno, unique_cols) ||
+				list_member_int(usage->eq_cols, (int) attno))
+				continue;
+
+			foreach_int(eq, usage->eq_cols)
+			{
+				if (!bms_is_member(eq, unique_cols) &&
+					!list_member_int(eq_range, eq) &&
+					list_length(eq_range) <
+					dbblue_auto_index_suggestion_max_index_columns - 1)
+					eq_range = lappend_int(eq_range, eq);
+			}
+			if (eq_range != NIL)
+				eq_range = lappend_int(eq_range, (int) attno);
+			break;
+		}
+
+		/*
+		 * Emit the composites before the single-column ones.  They are
+		 * usually the most valuable suggestions, and add_candidate enforces a
+		 * hard cap (ADVISOR_MAX_CANDIDATES); adding singles first could push
+		 * a composite past the cap on a wide, multi-column query.  The second
+		 * is dropped there when it equals the first.
+		 */
+		for (i = 0; i < 2; i++)
+		{
+			List	   *keylist = (i == 0) ? composite : eq_range;
+			int			nkeys = list_length(keylist);
+			AttrNumber *keys;
+			int			k = 0;
+
+			if (nkeys < 2)
+				continue;
+			keys = (AttrNumber *) palloc(nkeys * sizeof(AttrNumber));
+			foreach(lc2, keylist)
+				keys[k++] = (AttrNumber) lfirst_int(lc2);
 
 			add_candidate(&candidates, usage->relid, nkeys, keys);
 			pfree(keys);
@@ -1375,6 +1725,8 @@ build_candidates(List *tables)
 		}
 
 		list_free(composite);
+		list_free(eq_range);
+		bms_free(unique_cols);
 	}
 
 	return candidates;
@@ -1435,6 +1787,29 @@ existing_index_covers(Oid relid, int nkeys, const AttrNumber *keys)
 }
 
 /*
+ * advisor_use_query_search_path
+ *		Switch search_path to the database's own (advisor_query_search_path)
+ *		for parsing or planning a workload query, whose unqualified names need
+ *		it.  Returns the GUC nest level to pass to AtEOXact_GUC(false, ...) to
+ *		switch back -- false, as VACUUM and ANALYZE do, so that a set_config()
+ *		run by the query's own code is undone too and cannot change how the
+ *		advisor's own superuser statements resolve.  An error unwinds it with
+ *		the enclosing subtransaction.
+ *		The caller runs the query as its own user in a restricted context, so
+ *		whatever that path resolves to runs with that user's rights.
+ */
+static int
+advisor_use_query_search_path(void)
+{
+	int			nestlevel = NewGUCNestLevel();
+
+	(void) set_config_option("search_path", advisor_query_search_path,
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+	return nestlevel;
+}
+
+/*
  * advisor_plan_cost
  *		Return the planner's estimated total cost for a query, or -1 if
  *		it cannot be planned.
@@ -1451,6 +1826,7 @@ advisor_plan_cost(const char *query_text, Oid userid)
 	int			ret;
 	Oid			save_userid;
 	int			save_sec_context;
+	int			nestlevel;
 
 	sql = psprintf("EXPLAIN (GENERIC_PLAN, COSTS ON, FORMAT JSON) %s",
 				   query_text);
@@ -1468,6 +1844,7 @@ advisor_plan_cost(const char *query_text, Oid userid)
 	 * the enclosing subtransaction's abort path restores it.  On success it
 	 * is restored explicitly right after the call.
 	 */
+	nestlevel = advisor_use_query_search_path();
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 	SetUserIdAndSecContext(userid,
 						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
@@ -1475,6 +1852,7 @@ advisor_plan_cost(const char *query_text, Oid userid)
 	ret = SPI_execute(sql, false, 0);
 
 	SetUserIdAndSecContext(save_userid, save_sec_context);
+	AtEOXact_GUC(false, nestlevel);
 
 	if ((ret == SPI_OK_UTILITY || ret == SPI_OK_SELECT) &&
 		SPI_processed > 0 && SPI_tuptable != NULL)
@@ -1525,7 +1903,7 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
 	values[2] = PointerGetDatum(construct_array_builtin(colnames,
 														list_length(cand->colnames),
 														TEXTOID));
-	values[3] = CStringGetTextDatum(cand->ddl);
+	values[3] = CStringGetTextDatum(cand->suggestion);
 	values[4] = Int64GetDatum(entry->queryid);
 	values[5] = CStringGetTextDatum(entry->query_text);
 	values[6] = Int64GetDatum(entry->calls);
@@ -1596,8 +1974,8 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
  *		spoil its siblings.
  */
 static void
-advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
-						   double baseline)
+advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
+						   IndexCandidate *cand, double baseline)
 {
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
@@ -1615,7 +1993,8 @@ advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
 		(void) SPI_execute(hypo_sql, false, 0);
 		pfree(hypo_sql);
 
-		hypo_cost = advisor_plan_cost(entry->query_text, entry->userid);
+		/* the text the baseline was priced on; see advisor_process_entry() */
+		hypo_cost = advisor_plan_cost(query_text, entry->userid);
 
 		if (hypo_cost >= 0.0 && hypo_cost < baseline)
 		{
@@ -1675,25 +2054,212 @@ advisor_evaluate_candidate(WorkloadEntry *entry, IndexCandidate *cand,
 }
 
 /*
+ * advisor_collect_select_columns
+ *		raw_expression_tree_walker callback: add each column reference of a
+ *		select list to the List ** context, once.  Not those inside a
+ *		subquery, which may name the subquery's own tables, nor "*".
+ */
+static bool
+advisor_collect_select_columns(Node *node, void *context)
+{
+	List	  **columns = (List **) context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+		return false;
+	if (IsA(node, ColumnRef))
+	{
+		ColumnRef  *cref = (ColumnRef *) node;
+
+		if (!IsA(llast(cref->fields), A_Star) &&
+			!list_member(*columns, cref))
+			*columns = lappend(*columns, cref);
+		return false;
+	}
+	return raw_expression_tree_walker(node, advisor_collect_select_columns,
+									  context);
+}
+
+/*
+ * advisor_simplify_grouped
+ *		A copy of a grouped SELECT that parse analysis accepts although
+ *		pg_stat_statements' normalisation broke the original, or NULL when
+ *		raw is not a plain grouped SELECT.
+ *
+ * pg_stat_statements replaces a constant with $n only where parse analysis
+ * recorded it.  An expression a query repeats in its select list, GROUP BY
+ * and ORDER BY is analysed once, so only one copy of its constant becomes
+ * $n, the copies then differ, and analysing the stored text fails with
+ * "must appear in the GROUP BY clause".  Odoo writes exactly that for its
+ * grouped views: date_trunc('month', date) in every pivot and graph grouped
+ * by month, name->>'en_US' for a translated field, code_store->>'1' for a
+ * company-dependent one.  Those reports are often the slowest statements of
+ * all, so they are worth analysing anyway.
+ *
+ * The copy keeps what decides which index helps -- FROM, WHERE, GROUP BY,
+ * HAVING, LIMIT -- and drops ORDER BY, which only sorts the grouped rows,
+ * and DISTINCT.  The select list, where the other mismatched copy may be,
+ * becomes count(*) and a count(col) for every column it read: those keep the
+ * planner reading the same columns, where count(*) alone could let it pick
+ * an index-only scan the real statement cannot use, and overstate an index.
+ * Without ORDER BY, an index that would also deliver the groups in order is
+ * valued a little lower, never higher.  A mismatch inside HAVING is not
+ * repaired, and analysing the copy then fails as well.
+ */
+static RawStmt *
+advisor_simplify_grouped(RawStmt *raw)
+{
+	SelectStmt *sel;
+	List	   *columns = NIL;
+	List	   *targets = NIL;
+	FuncCall   *count_star;
+	ResTarget  *rt;
+	RawStmt    *copy;
+	ListCell   *lc;
+
+	if (!IsA(raw->stmt, SelectStmt))
+		return NULL;
+	sel = (SelectStmt *) raw->stmt;
+	if (sel->op != SETOP_NONE || sel->groupClause == NIL ||
+		sel->intoClause != NULL)
+		return NULL;
+
+	(void) raw_expression_tree_walker((Node *) sel->targetList,
+									  advisor_collect_select_columns,
+									  &columns);
+
+	/* pg_catalog.count, whatever the search_path */
+	count_star = makeFuncCall(SystemFuncName("count"), NIL,
+							  COERCE_EXPLICIT_CALL, -1);
+	count_star->agg_star = true;
+	rt = makeNode(ResTarget);
+	rt->val = (Node *) count_star;
+	rt->location = -1;
+	targets = list_make1(rt);
+
+	foreach(lc, columns)
+	{
+		rt = makeNode(ResTarget);
+		rt->val = (Node *) makeFuncCall(SystemFuncName("count"),
+										list_make1(copyObject(lfirst(lc))),
+										COERCE_EXPLICIT_CALL, -1);
+		rt->location = -1;
+		targets = lappend(targets, rt);
+	}
+
+	copy = copyObject(raw);
+	sel = (SelectStmt *) copy->stmt;
+	sel->targetList = targets;
+	sel->sortClause = NIL;
+	sel->distinctClause = NIL;
+	return copy;
+}
+
+/*
+ * advisor_analyse_statement
+ *		Parse and analyse entry's text as the user who ran it, and return
+ *		the candidate indexes for it (NIL for a statement of a kind that is
+ *		not analysed).  Errors propagate to the caller.
+ *
+ * With simplify, a grouped SELECT is analysed as advisor_simplify_grouped()'s
+ * copy instead, and *analysed_text is set to SQL text for that copy, for
+ * advisor_plan_cost() to price; NIL is returned, and *analysed_text left
+ * alone, when it is not a grouped SELECT.  The text is deparsed in the same
+ * identity and search_path as the analysis: deparsing calls data types'
+ * output functions, and must name objects as they will be resolved.  $n
+ * placeholders that only the dropped clauses held leave a gap in the
+ * numbering, which EXPLAIN (GENERIC_PLAN) accepts.
+ */
+static List *
+advisor_analyse_statement(WorkloadEntry *entry, bool simplify,
+						  char **analysed_text)
+{
+	List	   *parsetree_list;
+	List	   *tables = NIL;
+	RawStmt    *raw;
+	Oid		   *paramtypes = NULL;
+	int			numparams = 0;
+	Query	   *query;
+	char	   *text = NULL;
+	Oid			save_userid;
+	int			save_sec_context;
+	int			nestlevel;
+
+	parsetree_list = pg_parse_query(entry->query_text);
+	if (list_length(parsetree_list) != 1)
+		return NIL;
+
+	raw = linitial_node(RawStmt, parsetree_list);
+	if (!IsA(raw->stmt, SelectStmt) &&
+		!IsA(raw->stmt, UpdateStmt) &&
+		!IsA(raw->stmt, DeleteStmt) &&
+		!IsA(raw->stmt, InsertStmt) &&
+		!IsA(raw->stmt, MergeStmt))
+		return NIL;
+
+	if (simplify)
+	{
+		raw = advisor_simplify_grouped(raw);
+		if (raw == NULL)
+			return NIL;
+	}
+
+	/*
+	 * Resolve the query's names as its own user would, with the database's
+	 * search_path, like advisor_plan_cost() plans it.  On error the
+	 * caller's subtransaction abort restores the identity and the GUCs.
+	 */
+	nestlevel = advisor_use_query_search_path();
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(entry->userid,
+						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
+	query = parse_analyze_varparams(raw, entry->query_text,
+									&paramtypes, &numparams, NULL);
+	if (simplify)
+		text = pg_get_querydef(query, false);
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+	AtEOXact_GUC(false, nestlevel);
+
+	collect_query_columns(query, &tables);
+	if (simplify)
+		*analysed_text = text;
+	return build_candidates(tables);
+}
+
+/*
  * advisor_process_entry
  *		Analyse one pg_stat_statements entry end-to-end inside its own
  *		transaction.
+ *
+ * Returns NULL, or, when the statement could not be analysed at all, why,
+ * allocated in advisor_cxt for advisor_run_pass() to report.  A statement of
+ * a kind that is not analysed, or one cheap enough to skip, is no failure.
+ * *priced is set to whether index candidates were priced for it, which is
+ * what counts toward top_n_queries.
  */
-static void
-advisor_process_entry(WorkloadEntry *entry)
+static char *
+advisor_process_entry(WorkloadEntry *entry, bool *priced)
 {
 	List	   *volatile candidates = NIL;
 	volatile double baseline;
+	char	   *volatile analysed_text = entry->query_text;
+	char	   *volatile not_analysed = NULL;
+	volatile bool grouping_error = false;
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
 	ListCell   *lc;
+
+	*priced = false;
 
 	if (strlen(entry->query_text) > ADVISOR_MAX_QUERY_LEN)
 	{
 		ereport(DEBUG1,
 				(errmsg("dbblue index advisor: queryid %lld skipped, text longer than %d bytes",
 						(long long) entry->queryid, ADVISOR_MAX_QUERY_LEN)));
-		return;
+		return MemoryContextStrdup(advisor_cxt,
+								   psprintf("its text is longer than %d bytes",
+											ADVISOR_MAX_QUERY_LEN));
 	}
 
 	SetCurrentStatementStartTimestamp();
@@ -1715,33 +2281,7 @@ advisor_process_entry(WorkloadEntry *entry)
 	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
-		List	   *parsetree_list;
-		List	   *tables = NIL;
-
-		parsetree_list = pg_parse_query(entry->query_text);
-
-		if (list_length(parsetree_list) == 1)
-		{
-			RawStmt    *raw = linitial_node(RawStmt, parsetree_list);
-
-			if (IsA(raw->stmt, SelectStmt) ||
-				IsA(raw->stmt, UpdateStmt) ||
-				IsA(raw->stmt, DeleteStmt) ||
-				IsA(raw->stmt, InsertStmt) ||
-				IsA(raw->stmt, MergeStmt))
-			{
-				Oid		   *paramtypes = NULL;
-				int			numparams = 0;
-				Query	   *query;
-
-				query = parse_analyze_varparams(raw, entry->query_text,
-												&paramtypes, &numparams,
-												NULL);
-
-				collect_query_columns(query, &tables);
-				candidates = build_candidates(tables);
-			}
-		}
+		candidates = advisor_analyse_statement(entry, false, NULL);
 
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldcxt);
@@ -1761,10 +2301,58 @@ advisor_process_entry(WorkloadEntry *entry)
 		ereport(DEBUG1,
 				(errmsg("dbblue index advisor: queryid %lld not analysable: %s",
 						(long long) entry->queryid, edata->message)));
+		not_analysed = MemoryContextStrdup(advisor_cxt, edata->message);
+		grouping_error = (edata->sqlerrcode == ERRCODE_GROUPING_ERROR);
 		FreeErrorData(edata);
 		candidates = NIL;
 	}
 	PG_END_TRY();
+
+	/*
+	 * A grouped SELECT that normalisation broke: analyse its simplified copy
+	 * instead, and price that copy below.  See advisor_simplify_grouped().
+	 */
+	if (grouping_error)
+	{
+		BeginInternalSubTransaction(NULL);
+		PG_TRY();
+		{
+			char	   *text = NULL;
+
+			candidates = advisor_analyse_statement(entry, true, &text);
+			if (text != NULL)
+			{
+				analysed_text = text;
+				not_analysed = NULL;
+				ereport(DEBUG1,
+						(errmsg("dbblue index advisor: queryid %lld analysed without its select list and ORDER BY: %s",
+								(long long) entry->queryid, text)));
+			}
+
+			ReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(oldcxt);
+			edata = CopyErrorData();
+			FlushErrorState();
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcxt);
+			CurrentResourceOwner = oldowner;
+
+			ereport(DEBUG1,
+					(errmsg("dbblue index advisor: queryid %lld not analysable, even simplified: %s",
+							(long long) entry->queryid, edata->message)));
+			not_analysed = MemoryContextStrdup(advisor_cxt, edata->message);
+			FreeErrorData(edata);
+			candidates = NIL;
+		}
+		PG_END_TRY();
+	}
 
 	/*
 	 * Drop candidates an existing index already covers.
@@ -1834,7 +2422,7 @@ advisor_process_entry(WorkloadEntry *entry)
 		BeginInternalSubTransaction(NULL);
 		PG_TRY();
 		{
-			baseline = advisor_plan_cost(entry->query_text, entry->userid);
+			baseline = advisor_plan_cost(analysed_text, entry->userid);
 			ReleaseCurrentSubTransaction();
 			MemoryContextSwitchTo(oldcxt);
 			CurrentResourceOwner = oldowner;
@@ -1853,6 +2441,9 @@ advisor_process_entry(WorkloadEntry *entry)
 			ereport(DEBUG1,
 					(errmsg("dbblue index advisor: queryid %lld baseline EXPLAIN failed: %s",
 							(long long) entry->queryid, edata->message)));
+			not_analysed = MemoryContextStrdup(advisor_cxt,
+											   psprintf("EXPLAIN failed: %s",
+														edata->message));
 			FreeErrorData(edata);
 			baseline = -1.0;
 		}
@@ -1874,6 +2465,8 @@ advisor_process_entry(WorkloadEntry *entry)
 
 		if (baseline > 0.0)
 		{
+			*priced = true;
+
 			ereport(DEBUG1,
 					(errmsg("dbblue index advisor: queryid %lld: %d candidate(s), baseline cost %.2f",
 							(long long) entry->queryid,
@@ -1883,7 +2476,7 @@ advisor_process_entry(WorkloadEntry *entry)
 			{
 				if (ShutdownRequestPending)
 					break;
-				advisor_evaluate_candidate(entry,
+				advisor_evaluate_candidate(entry, analysed_text,
 										   (IndexCandidate *) lfirst(lc),
 										   baseline);
 			}
@@ -1894,13 +2487,17 @@ advisor_process_entry(WorkloadEntry *entry)
 	PopActiveSnapshot();
 	CommitTransactionCommand();
 	pgstat_report_activity(STATE_IDLE, NULL);
+
+	return not_analysed;
 }
 
 /*
  * advisor_load_workload
- *		Read the top-N most expensive statements of the connected
- *		database from pg_stat_statements.  The returned list and its
- *		entries live in advisor_cxt.
+ *		Read the most expensive statements of the connected database from
+ *		pg_stat_statements, most total time first: ADVISOR_FETCH_FACTOR
+ *		times top_n_queries of them, for advisor_run_pass() to work down
+ *		until top_n_queries have had candidates priced.  The returned list
+ *		and its entries live in advisor_cxt.
  */
 static List *
 advisor_load_workload(void)
@@ -1917,16 +2514,30 @@ advisor_load_workload(void)
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: reading pg_stat_statements");
 
+	/*
+	 * Leave out statements run by a superuser, unless that superuser owns the
+	 * database.  Planning runs code (the planner folds immutable functions),
+	 * and each statement is planned as the role that ran it, but under the
+	 * database's search_path and with the function bodies of today, not those
+	 * it ran with: for another superuser's statement, that runs the database
+	 * owner's code as superuser.  A superuser that owns the database, such as
+	 * Odoo connecting as a superuser "odoo", already controls that
+	 * search_path and that code, so planning its statements runs nothing it
+	 * does not run itself.
+	 */
 	sql = psprintf("SELECT queryid, calls, total_exec_time, query, userid "
 				   "FROM %s.pg_stat_statements "
 				   "WHERE dbid = %u AND toplevel "
+				   "AND (userid NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolsuper) "
+				   "     OR userid = (SELECT datdba FROM pg_catalog.pg_database WHERE oid = dbid)) "
 				   "AND queryid IS NOT NULL AND calls >= %d "
 				   "ORDER BY total_exec_time DESC "
 				   "LIMIT %d",
 				   advisor_pgss_schema,
 				   MyDatabaseId,
 				   dbblue_auto_index_suggestion_min_calls,
-				   dbblue_auto_index_suggestion_top_n_queries);
+				   dbblue_auto_index_suggestion_top_n_queries *
+				   ADVISOR_FETCH_FACTOR);
 
 	ret = SPI_execute(sql, true, 0);
 	if (ret != SPI_OK_SELECT)
@@ -2013,6 +2624,28 @@ advisor_prune_stale(TimestampTz pass_start)
 				(errmsg("dbblue index advisor: removed " UINT64_FORMAT " stale suggestion(s) from database \"%s\"",
 						(uint64) SPI_processed, advisor_dbname)));
 
+	/*
+	 * Drop a suggestion whose columns are the leading columns of another
+	 * suggestion on the same table: a B-tree on (company_id, state) also
+	 * serves a query on company_id alone, so (company_id) beside it would
+	 * cost every write a second index for little gain.  Only a leading prefix
+	 * counts -- (state) is not served by it and stays -- and a REINDEX that
+	 * repairs an INVALID index is kept.  Every row left is from this pass.
+	 */
+	ret = SPI_execute("DELETE FROM public." ADVISOR_RESULT_TABLE " s"
+					  " WHERE s.suggested_index NOT LIKE 'REINDEX%'"
+					  "   AND EXISTS (SELECT 1 FROM public." ADVISOR_RESULT_TABLE " l"
+					  "               WHERE l.schema_name = s.schema_name"
+					  "                 AND l.table_name = s.table_name"
+					  "                 AND cardinality(l.index_columns) > cardinality(s.index_columns)"
+					  "                 AND l.index_columns[1:cardinality(s.index_columns)] = s.index_columns)",
+					  false, 0);
+
+	if (ret == SPI_OK_DELETE && SPI_processed > 0)
+		ereport(LOG,
+				(errmsg("dbblue index advisor: removed " UINT64_FORMAT " suggestion(s) covered by a longer one on the same table from database \"%s\"",
+						(uint64) SPI_processed, advisor_dbname)));
+
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
@@ -2029,23 +2662,70 @@ advisor_run_pass(void)
 	List	   *entries;
 	ListCell   *lc;
 	TimestampTz pass_start = GetCurrentTimestamp();
+	int			nfailed = 0;
+	int			nexamined = 0;
+	int			npriced = 0;
+	int64		first_failed_queryid = 0;
+	char	   *first_failed_reason = NULL;
 
 	advisor_pass_start = pass_start;
 
 	entries = advisor_load_workload();
 
 	ereport(LOG,
-			(errmsg("dbblue index advisor: analysing %d statement(s) from pg_stat_statements in database \"%s\"",
-					list_length(entries), advisor_dbname)));
+			(errmsg("dbblue index advisor: analysing pg_stat_statements in database \"%s\": %d statement(s) read, index candidates to be priced for up to %d",
+					advisor_dbname, list_length(entries),
+					dbblue_auto_index_suggestion_top_n_queries)));
 
+	/*
+	 * Work down the list, most total time first, until top_n_queries
+	 * statements have had candidates priced.  Only those count: in an Odoo
+	 * database many of the most expensive statements yield none -- the
+	 * ORM's batched saves (UPDATE ... FROM (VALUES ...)), INSERTs, catalog
+	 * queries -- and counting them used up most of the budget before the
+	 * slow reads an index could help were reached.  Those cost little here,
+	 * as only a statement with candidates is planned with HypoPG.
+	 */
 	foreach(lc, entries)
 	{
-		if (ShutdownRequestPending)
+		WorkloadEntry *entry = (WorkloadEntry *) lfirst(lc);
+		char	   *reason;
+		bool		priced;
+
+		if (ShutdownRequestPending ||
+			npriced >= dbblue_auto_index_suggestion_top_n_queries)
 			break;
 		CHECK_FOR_INTERRUPTS();
 
-		advisor_process_entry((WorkloadEntry *) lfirst(lc));
+		reason = advisor_process_entry(entry, &priced);
+		nexamined++;
+		if (priced)
+			npriced++;
+		if (reason != NULL && nfailed++ == 0)
+		{
+			first_failed_queryid = entry->queryid;
+			first_failed_reason = reason;
+		}
 	}
+
+	if (nexamined > npriced)
+		ereport(LOG,
+				(errmsg("dbblue index advisor: priced index candidates for %d of %d statement(s) examined in database \"%s\"",
+						npriced, nexamined, advisor_dbname),
+				 errdetail("The others yielded no candidate to price: statements that only insert rows, Odoo's batched saves, catalog queries, statements existing indexes already serve, and those below dbblue_auto_index_suggestion_min_baseline_cost; they do not count toward dbblue_auto_index_suggestion_top_n_queries.")));
+
+	/*
+	 * Say so once a pass when statements could not be analysed, as no index
+	 * is suggested for them.  Each is logged at DEBUG1 only, and without
+	 * this an admin seeing no suggestion would take it that no index helps.
+	 */
+	if (nfailed > 0)
+		ereport(LOG,
+				(errmsg("dbblue index advisor: %d of %d statement(s) in database \"%s\" could not be analysed",
+						nfailed, nexamined, advisor_dbname),
+				 errdetail("The first, queryid %lld: %s",
+						   (long long) first_failed_queryid, first_failed_reason),
+				 errhint("No index is suggested for them. Set log_min_messages to debug1 to see each one.")));
 
 	/*
 	 * Prune only after a complete pass; an interrupted pass must not wipe
@@ -2091,7 +2771,13 @@ DbblueIndexAdvisorMain(Datum main_arg)
 	sigjmp_buf	local_sigjmp_buf;
 
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
-	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+	/*
+	 * SIGTERM ends the worker at once, as it does a backend, even in the
+	 * middle of a pass: a fast shutdown, DROP DATABASE and Odoo's Drop,
+	 * Duplicate and Rename must not wait for hundreds of EXPLAINs.  The
+	 * database owner may send it too; see pg_signal_backend().
+	 */
+	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 
 	advisor_dbname = MyBgworkerEntry->bgw_extra;
@@ -2171,6 +2857,22 @@ DbblueIndexAdvisorMain(Datum main_arg)
 	 */
 	SetConfigOption("lock_timeout", "5s", PGC_SUSET, PGC_S_SESSION);
 
+	/*
+	 * Pin search_path for the advisor's own statements, which run as the
+	 * bootstrap superuser.  Otherwise the database owner decides how their
+	 * unqualified names resolve -- with ALTER DATABASE ... SET search_path, or
+	 * by planting public.quote_ident(name), an exact match that wins over
+	 * pg_catalog.quote_ident(text) -- and the next pass runs that code as
+	 * superuser.  The value in force at connect time is kept for parsing and
+	 * planning the workload queries, whose unqualified table names need it;
+	 * those run as their own user, see advisor_use_query_search_path().
+	 */
+	advisor_query_search_path = MemoryContextStrdup(TopMemoryContext,
+													GetConfigOption("search_path",
+																	false, false));
+	SetConfigOption("search_path", "pg_catalog, pg_temp",
+					PGC_SUSET, PGC_S_SESSION);
+
 	advisor_ensure_environment();
 
 	if (!advisor_env_ready)
@@ -2199,6 +2901,7 @@ DbblueIndexAdvisorLauncherMain(Datum main_arg)
 
 	/* volatile: assigned in the error handler below and read after it. */
 	volatile TimestampTz next_run = 0;
+	TimestampTz last_sweep = 0;		/* start of the latest sweep, 0 = none */
 
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
@@ -2265,16 +2968,28 @@ DbblueIndexAdvisorLauncherMain(Datum main_arg)
 
 		if (ConfigReloadPending)
 		{
+			bool		old_enabled = dbblue_auto_index_suggestion_enabled;
+			int			old_interval = dbblue_auto_index_suggestion_interval;
+
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 
 			/*
-			 * The cluster-wide dbblue_auto_index_suggestion_enabled is the
-			 * default for every database without a setting of its own, and
-			 * the interval itself may have changed, so re-evaluate at once
-			 * rather than at the end of the current interval.
+			 * Move the schedule only for what concerns the advisor: a sweep
+			 * runs hundreds of EXPLAINs per database, and tooling may reload
+			 * every few minutes for unrelated reasons.  The cluster-wide
+			 * dbblue_auto_index_suggestion_enabled is the default for every
+			 * database without a setting of its own, so a change to it sweeps
+			 * at once.  A new interval counts from the last sweep -- at once
+			 * if that is already overdue.  A per-database ALTER DATABASE ...
+			 * SET needs no reload: the worker reads it at the next sweep.
 			 */
-			next_run = 0;
+			if (dbblue_auto_index_suggestion_enabled != old_enabled)
+				next_run = 0;
+			else if (dbblue_auto_index_suggestion_interval != old_interval &&
+					 last_sweep != 0)
+				next_run = TimestampTzPlusMilliseconds(last_sweep,
+													   (int64) dbblue_auto_index_suggestion_interval * 1000);
 		}
 
 		interval_ms = (int64) dbblue_auto_index_suggestion_interval * 1000;
@@ -2310,6 +3025,7 @@ DbblueIndexAdvisorLauncherMain(Datum main_arg)
 				 * than this either: the value is read by the worker, at
 				 * connect time, on every sweep.
 				 */
+				last_sweep = GetCurrentTimestamp();
 				databases = advisor_get_database_list();
 
 				foreach(lc, databases)
@@ -2335,6 +3051,14 @@ DbblueIndexAdvisorLauncherMain(Datum main_arg)
 
 		if (ShutdownRequestPending)
 			break;
+
+		/*
+		 * A reload that arrived during the pass: act on it now.  Its latch
+		 * wake-up was used up while waiting for the worker, so sleeping here
+		 * would leave it pending until the naptime ran out.
+		 */
+		if (ConfigReloadPending)
+			continue;
 
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,

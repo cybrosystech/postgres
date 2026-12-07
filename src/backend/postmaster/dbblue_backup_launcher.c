@@ -54,6 +54,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
 #include "common/string.h"
 #include "executor/spi.h"
 #include "lib/stringinfo.h"
@@ -64,11 +65,14 @@
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/dbblue_backup_launcher.h"
+#include "postmaster/dbblue_create_standby.h"
 #include "postmaster/interrupt.h"
 #include "postmaster/postmaster.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -88,6 +92,7 @@ int			dbblue_backup_interval = 86400;
 int			dbblue_backup_naptime = 300;
 int			dbblue_backup_retention_count = 7;
 int			dbblue_backup_timeout = 3600;
+bool		dbblue_backup_session = false;
 int			dbblue_backup_min_free_space = 2048;	/* MB; 0 disables */
 
 /* Permissions for per-database backup subdirectories; not a GUC. */
@@ -122,6 +127,12 @@ int			dbblue_backup_min_free_space = 2048;	/* MB; 0 disables */
  * backed up at all, while each timeout's own WARNING reads like a one-off.
  */
 #define DBBLUE_BACKUP_TIMEOUT_WARN_AFTER	5
+
+/*
+ * After this many backups in a row of one database that other sessions
+ * stopped, warn that it is not being backed up; see BackupStopState.
+ */
+#define DBBLUE_BACKUP_STOPS_WARN_AFTER		5
 
 /* stop_reason of a dump stopped by dbblue_backup_timeout */
 static const char *const timed_out_reason = "stopped: exceeded dbblue_backup_timeout";
@@ -163,8 +174,9 @@ monotonic_seconds(void)
 }
 
 /*
- * pg_dump writes to <dbname>_<time>.dump.partial, which is renamed to
- * <dbname>_<time>.dump only once the dump is complete and on disk.  So a file
+ * pg_dump writes to <dbname>_<time>.dump.partial, <time> being its start in
+ * UTC (20261025T003000Z), which is renamed to <dbname>_<time>.dump only once
+ * the dump is complete and on disk.  So a file
  * ending in .dump is always a whole backup, and one ending in .dump.partial
  * is a dump that never finished (the worker was killed mid-dump, e.g. by a
  * crash-restart, before it could clean up); remove_partial_dumps() deletes
@@ -287,6 +299,73 @@ typedef struct BackupRetryState
 static HTAB *retry_state = NULL;	/* in TopMemoryContext */
 
 /*
+ * Backups of a database that other sessions stopped, in a row.
+ *
+ * Each such stop is rightly not a failure (see dump_terminated_by_other): an
+ * Odoo Duplicate, Drop or Rename ends every session in the database, the
+ * dump's included, and the next cycle backs it up.  So it is kept out of
+ * BackupRetryState, writes no row to dbblue_backup_history and only logs at
+ * LOG.  But when the stops never end -- an integration or a module altering
+ * one of the database's tables more often than its dump takes -- the
+ * database is not being backed up at all, while the history still shows the
+ * last good backup as the newest and nothing else says so.  So after
+ * DBBLUE_BACKUP_STOPS_WARN_AFTER stops in a row, warn, and again each time
+ * the count doubles.  Any attempt that runs to its end, successful or
+ * failed, ends the run.  Kept apart from retry_state, whose entries make a
+ * database wait out a retry delay: a stop must not.
+ */
+typedef struct BackupStopState
+{
+	char		dbname[NAMEDATALEN];	/* hash key */
+	int			stops;			/* attempts in a row stopped by others */
+	int			next_warn_at;	/* the count to warn at next */
+} BackupStopState;
+
+static HTAB *stop_state = NULL;	/* in TopMemoryContext */
+
+/*
+ * Listed databases skipped because they do not exist, or do not accept
+ * connections or are templates: what was last warned about each, and when.
+ * Each is warned about once, then once a day while it lasts, rather than
+ * every cycle -- an Odoo Rename or Drop of a listed database used to log a
+ * WARNING every naptime, 288 a day -- and again after a reload, which is what
+ * an administrator does after editing dbblue_backup_databases.
+ */
+typedef enum SkipReason
+{
+	SKIP_NONE,					/* backed up normally: forget it */
+	SKIP_MISSING,				/* does not exist */
+	SKIP_NO_CONNECT,			/* does not accept connections, or a template */
+} SkipReason;
+
+typedef struct SkipWarning
+{
+	char		dbname[NAMEDATALEN];	/* hash key */
+	SkipReason	reason;			/* what was warned about */
+	TimestampTz warned_at;		/* and when */
+} SkipWarning;
+
+static HTAB *skip_warnings = NULL;	/* in TopMemoryContext */
+
+/*
+ * Set once a pg_dump was refused because the server is shutting down: a
+ * smart shutdown, which waits for client sessions -- pg_dump's included --
+ * to end and only then stops this worker.  Also set once a pg_dump was
+ * stopped because this worker is shutting down, as in a fast shutdown.  No
+ * more backups are tried until then, and none of this is recorded as a
+ * failure.
+ */
+static bool server_shutting_down = false;
+
+/*
+ * Set when the last pg_dump was terminated by another session -- typically
+ * Odoo, as the database's owner, ending every session in the database before
+ * dropping, duplicating or renaming it (see dbblue_backup_session).  That
+ * attempt is not a failure of the database's backups, so it is not counted.
+ */
+static bool dump_terminated_by_other = false;
+
+/*
  * What report_unmanaged_backups() last logged (-1 = nothing yet), and when:
  * it logs only when that changes, or once a day as a reminder.
  */
@@ -301,10 +380,13 @@ static List *load_backup_candidates(List *specs);
 static TimestampTz run_backup_cycle(void);
 static void backup_launcher_quickdie(SIGNAL_ARGS);
 static void reload_configuration(void);
+static bool should_warn_skipped(const char *dbname, SkipReason reason);
+static bool database_exists(const char *dbname);
 static void warn_if_backup_database_listed(void);
 static int64 retry_delay_secs(int failures);
 static void note_backup_result(const char *dbname, bool ok,
 							   TimestampTz last_backup_at);
+static void note_backup_stopped(const char *dbname, TimestampTz last_backup_at);
 static bool backup_one_database(const char *dbname, int64 last_backup_size);
 static void apply_retention(const char *dbname);
 static void prune_resolved_failures(const char *dbname);
@@ -1127,6 +1209,15 @@ BackupLauncherMain(Datum main_arg)
 				 * managing its own history table.  This never blocks on
 				 * the pg_dump subprocess itself (dbblue_backup_timeout
 				 * does that); it only protects the SPI bookkeeping.
+				 *
+				 * So a lock on the history table held open for longer --
+				 * which superusers and members of pg_write_all_data or
+				 * pg_maintain can take (LockTableAclCheck()) -- stops every
+				 * cycle at lock_timeout, and a dump that finishes meanwhile
+				 * is removed, as its row cannot be recorded.  This is
+				 * documented for administrators, with how to find the
+				 * session, rather than worked around: those roles can
+				 * change or delete the history rows anyway.
 				 */
 				SetConfigOption("lock_timeout", "5s", PGC_SUSET, PGC_S_SESSION);
 
@@ -1155,6 +1246,19 @@ BackupLauncherMain(Datum main_arg)
 				SetConfigOption("default_transaction_read_only", "off",
 								PGC_SUSET, PGC_S_SESSION);
 
+				/*
+				 * Never wait for a synchronous standby.  With one down, a
+				 * commit to the history table would wait in
+				 * SyncRepWaitForLSN(), which ends only on die() or a query
+				 * cancel, not on this launcher's SIGTERM: no backup would be
+				 * taken while the standby is down -- when one matters most --
+				 * and pg_ctl stop -m fast would hang.  The history rows are
+				 * this launcher's own bookkeeping; the backup file does not
+				 * depend on them reaching the standby.
+				 */
+				SetConfigOption("synchronous_commit", "local",
+								PGC_SUSET, PGC_S_SESSION);
+
 				launcher_connected = true;
 			}
 
@@ -1171,6 +1275,23 @@ BackupLauncherMain(Datum main_arg)
 			if (environment_ready && schema_ready)
 			{
 				TimestampTz now = GetCurrentTimestamp();
+
+				/*
+				 * next_run is never set more than a naptime ahead, so if it is
+				 * further away now, the system clock has been set back -- e.g.
+				 * by NTP correcting a hardware clock kept in local time.
+				 * Waiting for it would pause every backup for the size of the
+				 * step, so run a cycle now; that also corrects history rows
+				 * dated in the future (fix_future_dated_rows()).  A minute of
+				 * slack keeps a small step from being reported.
+				 */
+				if (next_run != 0 &&
+					next_run - now > ((int64) dbblue_backup_naptime + 60) * USECS_PER_SEC)
+				{
+					ereport(LOG,
+							(errmsg("dbblue backup launcher: the system clock was set back, so running a backup cycle now")));
+					next_run = 0;
+				}
 
 				if (next_run == 0 || now >= next_run)
 				{
@@ -1206,6 +1327,33 @@ BackupLauncherMain(Datum main_arg)
 		}
 		else
 		{
+			/*
+			 * A standby built by DBblue has backups off: it shares our
+			 * dbblue_backup_directory and a copy of our backup history, so
+			 * once promoted it would write into, and prune, the old
+			 * primary's backups (see dbblue_create_standby.c).  But promoted,
+			 * it is the primary, and nothing backs it up.  Say so, once and
+			 * then daily, so that a failover does not go on without backups
+			 * unnoticed.  A promoted standby keeps its cluster_name.
+			 */
+			if (!dbblue_backup_enabled && !RecoveryInProgress() &&
+				cluster_name != NULL &&
+				strcmp(cluster_name, DBBLUE_STANDBY_NAME) == 0)
+			{
+				static TimestampTz promoted_warned_at = 0;
+				TimestampTz now = GetCurrentTimestamp();
+
+				if (promoted_warned_at == 0 || now < promoted_warned_at ||
+					now >= promoted_warned_at + (int64) SECS_PER_DAY * USECS_PER_SEC)
+				{
+					promoted_warned_at = now;
+					ereport(WARNING,
+							(errmsg("dbblue backup launcher: this server was promoted from a DBblue standby, but dbblue_backup_enabled is off, so no backups are being taken"),
+							 errdetail("DBblue turns backups off on the standby it builds, as it shares the primary's backup folder. This is logged again once a day."),
+							 errhint("To back it up, set dbblue_backup_directory to a folder of its own and dbblue_backup_enabled = on with ALTER SYSTEM, then restart the server.")));
+				}
+			}
+
 			/* Disabled (or a standby): re-verify everything once re-enabled. */
 			schema_ready = false;
 			environment_ready = false;
@@ -1485,6 +1633,7 @@ create_history_objects(void)
 	if (SPI_execute("CREATE TABLE IF NOT EXISTS dbblue.dbblue_backup_history ("
 					"  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
 					"  database_name text NOT NULL,"
+					"  database_oid oid,"
 					"  backup_started_at timestamptz NOT NULL,"
 					"  backup_finished_at timestamptz,"
 					"  status text NOT NULL,"
@@ -1514,6 +1663,37 @@ create_history_objects(void)
 						dbblue_backup_database),
 				 errhint("Drop the conflicting object so the launcher can create its own table.")));
 		return false;
+	}
+
+	/*
+	 * database_oid tells which database a row is about, not just its name: a
+	 * database dropped and created again under the same name -- as Odoo does
+	 * for its db_name when it is missing -- is another database, and must not
+	 * take over the history of the first.  Retention would otherwise prune
+	 * the dropped database's dumps, maybe the only copy of its data left, to
+	 * make room for backups of the new one.  Added once to a table from
+	 * before it existed: rows of a database that exists now are taken to be
+	 * of that database, those of one that does not stay NULL, for good.
+	 */
+	if (SPI_execute("SELECT 1 FROM pg_catalog.pg_attribute "
+					"WHERE attrelid = 'dbblue.dbblue_backup_history'::pg_catalog.regclass "
+					"  AND attname = 'database_oid' AND NOT attisdropped",
+					false, 1) != SPI_OK_SELECT)	/* not read-only: must see the CREATE above */
+		return false;
+	if (SPI_processed == 0)
+	{
+		if (SPI_execute("ALTER TABLE dbblue.dbblue_backup_history ADD COLUMN database_oid oid",
+						false, 0) != SPI_OK_UTILITY ||
+			SPI_execute("UPDATE dbblue.dbblue_backup_history h SET database_oid = d.oid "
+						"FROM pg_catalog.pg_database d WHERE d.datname = h.database_name",
+						false, 0) != SPI_OK_UPDATE)
+		{
+			ereport(WARNING,
+					(errmsg("dbblue backup launcher: failed to add column database_oid to dbblue.dbblue_backup_history")));
+			return false;
+		}
+		ereport(LOG,
+				(errmsg("dbblue backup launcher: added column database_oid to dbblue.dbblue_backup_history")));
 	}
 
 	if (SPI_execute("CREATE INDEX IF NOT EXISTS dbblue_backup_history_db_status_idx "
@@ -1767,16 +1947,16 @@ load_backup_candidates(List *specs)
 							   "SELECT w.dbname, d.oid, d.datallowconn, d.datistemplate,"
 							   "       (SELECT max(h.backup_started_at)"
 							   "        FROM dbblue.dbblue_backup_history h"
-							   "        WHERE h.database_name = w.dbname"
+							   "        WHERE h.database_name = w.dbname AND h.database_oid = d.oid"
 							   "          AND h.status = 'success') AS last_backup_at,"
 							   "       (SELECT h.file_size_bytes"
 							   "        FROM dbblue.dbblue_backup_history h"
-							   "        WHERE h.database_name = w.dbname"
+							   "        WHERE h.database_name = w.dbname AND h.database_oid = d.oid"
 							   "          AND h.status = 'success'"
 							   "        ORDER BY h.backup_started_at DESC LIMIT 1) AS last_backup_size,"
 							   "       (SELECT h.file_path"
 							   "        FROM dbblue.dbblue_backup_history h"
-							   "        WHERE h.database_name = w.dbname"
+							   "        WHERE h.database_name = w.dbname AND h.database_oid = d.oid"
 							   "          AND h.status = 'success'"
 							   "        ORDER BY h.backup_started_at DESC LIMIT 1) AS last_backup_path"
 							   " FROM wanted w"
@@ -1875,7 +2055,7 @@ run_backup_cycle(void)
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (ShutdownRequestPending)
+		if (ShutdownRequestPending || server_shutting_down)
 			break;
 
 		if (ConfigReloadPending)
@@ -1895,9 +2075,12 @@ run_backup_cycle(void)
 
 		if (!OidIsValid(cand->dboid))
 		{
-			ereport(WARNING,
-					(errmsg("dbblue backup launcher: configured database \"%s\" does not exist, skipping",
-							cand->dbname)));
+			if (should_warn_skipped(cand->dbname, SKIP_MISSING))
+				ereport(WARNING,
+						(errmsg("dbblue backup launcher: configured database \"%s\" does not exist, skipping",
+								cand->dbname),
+						 errdetail("It is not being backed up. This is logged again once a day while it lasts, or after a configuration reload."),
+						 errhint("If it was renamed, put its new name in dbblue_backup_databases.")));
 			continue;
 		}
 
@@ -1914,11 +2097,16 @@ run_backup_cycle(void)
 
 		if (!cand->allowconn || cand->istemplate)
 		{
-			ereport(WARNING,
-					(errmsg("dbblue backup launcher: configured database \"%s\" does not accept connections or is a template, skipping",
-							cand->dbname)));
+			if (should_warn_skipped(cand->dbname, SKIP_NO_CONNECT))
+				ereport(WARNING,
+						(errmsg("dbblue backup launcher: configured database \"%s\" does not accept connections or is a template, skipping",
+								cand->dbname),
+						 errdetail("It is not being backed up. This is logged again once a day while it lasts, or after a configuration reload.")));
 			continue;
 		}
+
+		/* Usable again: should it be skipped later, warn at once. */
+		(void) should_warn_skipped(cand->dbname, SKIP_NONE);
 
 		now = GetCurrentTimestamp();
 		if (cand->last_backup_at != 0 &&
@@ -1938,6 +2126,13 @@ run_backup_cycle(void)
 		{
 			BackupRetryState *rs = hash_search(retry_state, cand->dbname,
 											   HASH_FIND, NULL);
+
+			/*
+			 * A failure time in the future was recorded while the clock was
+			 * ahead: count the wait from now, not from that time.
+			 */
+			if (rs != NULL && rs->last_failure_at > now)
+				rs->last_failure_at = now;
 
 			if (rs != NULL &&
 				now < rs->last_failure_at +
@@ -1973,10 +2168,21 @@ run_backup_cycle(void)
 						 errhint("If the backup disk is not mounted, this backup is being written to another disk.")));
 		}
 
-		note_backup_result(cand->dbname,
-						   backup_one_database(cand->dbname,
-											   cand->last_backup_size),
-						   cand->last_backup_at);
+		{
+			bool		ok = backup_one_database(cand->dbname,
+												 cand->last_backup_size);
+
+			/*
+			 * Refused for the shutdown, or ended by another session: not a
+			 * failure of this database's backups.  The latter is counted,
+			 * though, as a run of them means it is not being backed up.
+			 */
+			if (!server_shutting_down && !dump_terminated_by_other)
+				note_backup_result(cand->dbname, ok, cand->last_backup_at);
+			else if (dump_terminated_by_other)
+				note_backup_stopped(cand->dbname, cand->last_backup_at);
+			dump_terminated_by_other = false;
+		}
 	}
 
 	return next_due;
@@ -2032,6 +2238,13 @@ reload_configuration(void)
 	if (dbblue_backup_enabled && launcher_connected)
 		warn_if_backup_database_listed();
 
+	/* Warn again about every skipped database at the next cycle. */
+	if (skip_warnings != NULL)
+	{
+		hash_destroy(skip_warnings);
+		skip_warnings = NULL;
+	}
+
 	if (retry_state != NULL)
 	{
 		HASH_SEQ_STATUS status;
@@ -2051,6 +2264,50 @@ reload_configuration(void)
 								   "dbblue backup launcher: configuration reloaded, retrying %ld failing databases at the next cycle",
 								   n, n)));
 	}
+}
+
+/*
+ * should_warn_skipped
+ *		Whether to warn now that listed database dbname is skipped for
+ *		reason: the first time, when the reason changes, and once a day
+ *		while it lasts (see SkipWarning).  SKIP_NONE, for a database that is
+ *		usable, forgets it and returns false.
+ */
+static bool
+should_warn_skipped(const char *dbname, SkipReason reason)
+{
+	SkipWarning *sw;
+	bool		found;
+	TimestampTz now = GetCurrentTimestamp();
+
+	if (reason == SKIP_NONE)
+	{
+		if (skip_warnings != NULL)
+			(void) hash_search(skip_warnings, dbname, HASH_REMOVE, NULL);
+		return false;
+	}
+
+	if (skip_warnings == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = NAMEDATALEN;
+		ctl.entrysize = sizeof(SkipWarning);
+		ctl.hcxt = TopMemoryContext;
+		skip_warnings = hash_create("dbblue backup skip warnings", 16, &ctl,
+									HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	}
+
+	sw = hash_search(skip_warnings, dbname, HASH_ENTER, &found);
+
+	/* A warned_at in the future means the clock was set back: warn now. */
+	if (found && sw->reason == reason && now >= sw->warned_at &&
+		now < sw->warned_at + (int64) SECS_PER_DAY * USECS_PER_SEC)
+		return false;
+
+	sw->reason = reason;
+	sw->warned_at = now;
+	return true;
 }
 
 /*
@@ -2081,6 +2338,21 @@ note_backup_result(const char *dbname, bool ok, TimestampTz last_backup_at)
 {
 	BackupRetryState *rs;
 	bool		found;
+
+	/* An attempt that ran to its end ends a run of stopped ones. */
+	if (stop_state != NULL)
+	{
+		BackupStopState *ss = hash_search(stop_state, dbname, HASH_FIND, NULL);
+
+		if (ss != NULL)
+		{
+			if (ok && ss->stops >= DBBLUE_BACKUP_STOPS_WARN_AFTER)
+				ereport(LOG,
+						(errmsg("dbblue backup launcher: backed up database \"%s\" again, after %d attempts stopped by other sessions",
+								dbname, ss->stops)));
+			(void) hash_search(stop_state, dbname, HASH_REMOVE, NULL);
+		}
+	}
 
 	if (ok)
 	{
@@ -2143,6 +2415,55 @@ note_backup_result(const char *dbname, bool ok, TimestampTz last_backup_at)
 						   rs->failures, dbname, rs->failures,
 						   (long long) retry_delay_secs(rs->failures)),
 			 errhint("Once the cause is fixed, a configuration reload (SELECT pg_reload_conf()) retries it at the next cycle.")));
+}
+
+/*
+ * note_backup_stopped
+ *		Count a backup of dbname that another session stopped, and warn once
+ *		such stops keep it from being backed up; see BackupStopState.
+ *		last_backup_at is the start of its last successful backup (0 if
+ *		none), for that warning.
+ */
+static void
+note_backup_stopped(const char *dbname, TimestampTz last_backup_at)
+{
+	BackupStopState *ss;
+	bool		found;
+
+	if (stop_state == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = NAMEDATALEN;
+		ctl.entrysize = sizeof(BackupStopState);
+		ctl.hcxt = TopMemoryContext;
+		stop_state = hash_create("dbblue backup stop state", 16, &ctl,
+								 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	}
+
+	ss = hash_search(stop_state, dbname, HASH_ENTER, &found);
+	if (!found)
+	{
+		ss->stops = 0;
+		ss->next_warn_at = DBBLUE_BACKUP_STOPS_WARN_AFTER;
+	}
+	if (ss->stops < INT_MAX)
+		ss->stops++;
+
+	if (ss->stops < ss->next_warn_at)
+		return;
+	ss->next_warn_at = (ss->next_warn_at <= INT_MAX / 2) ?
+		ss->next_warn_at * 2 : INT_MAX;
+
+	ereport(WARNING,
+			(errmsg("dbblue backup launcher: the last %d backup attempts of database \"%s\" were all stopped by other sessions; %s",
+					ss->stops, dbname,
+					last_backup_at != 0 ?
+					psprintf("its newest backup is from %s",
+							 timestamptz_to_str(last_backup_at)) :
+					"it has never been backed up"),
+			 errdetail("Each attempt was ended by a session dropping, copying or renaming the database, or altering one of its tables while the dump held it, as a module upgrade or an integration that changes the schema does. Such a stop is not counted as a failed backup and writes no row to dbblue.dbblue_backup_history, so nothing else reports it."),
+			 errhint("Find what keeps altering the database's tables or ending its sessions, and let a backup run to its end in between. This is logged again each time the count doubles.")));
 }
 
 /*
@@ -2506,6 +2827,14 @@ read_dump_errors(void)
  * Called just before dbname is dumped again.  Only this worker writes these
  * files, and it dumps one database at a time, so none of them can belong to
  * a dump still in progress.
+ *
+ * That holds only while no other running server uses the same
+ * dbblue_backup_directory -- e.g. a promoted standby with backups turned on
+ * while the old primary still runs, or two servers on one network folder.
+ * Such sharing is documented as unsupported rather than locked out: this
+ * would then delete the other server's dump in progress, two dumps started
+ * in the same second would share a file, and a promoted standby's copy of
+ * the history would let its retention delete the primary's dumps.
  */
 static void
 remove_partial_dumps(const char *dbdir, const char *dbname)
@@ -2591,9 +2920,15 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 		return false;
 	}
 
+	/*
+	 * Name the dump by its start in UTC, marked with a Z.  Local time
+	 * repeats an hour at the daylight-saving fall-back, so with hourly
+	 * backups the second dump in that hour got the first one's name and
+	 * replaced it; UTC never repeats.
+	 */
 	now_t = time(NULL);
-	(void) localtime_r(&now_t, &lt);
-	strftime(timebuf, sizeof(timebuf), "%Y%m%d_%H%M%S", &lt);
+	(void) gmtime_r(&now_t, &lt);
+	strftime(timebuf, sizeof(timebuf), "%Y%m%dT%H%M%SZ", &lt);
 
 	/*
 	 * Every path this backup uses, checked for length before anything is
@@ -2777,6 +3112,13 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 
 		initStringInfo(&conninfo);
 		append_conninfo_dbname(&conninfo, dbname);
+
+		/*
+		 * Mark the session as this backup's, so that the database's owner
+		 * may end it -- Odoo does, before Drop, Duplicate and Rename -- as it
+		 * could not end a superuser's session otherwise.
+		 */
+		appendStringInfoString(&conninfo, " options='-c dbblue_backup_session=on'");
 		appendStringInfoString(&cmd, " -- ");
 		ok &= append_shell_quoted(&cmd, conninfo.data);
 		pfree(conninfo.data);
@@ -2825,6 +3167,26 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 			unlink(partfile);
 			record_backup_history(dbname, started_at, "failed", NULL, 0,
 								  "pg_dump exited successfully but produced no output file");
+			apply_retention(dbname);
+			return false;
+		}
+
+		/*
+		 * Never replace an existing dump.  rename() would do so silently, and
+		 * the history row of the dump it replaced would then name this one,
+		 * for retention to delete when that row ages out.  With UTC names
+		 * this launcher cannot reuse a name, so a file already there was put
+		 * there by something else.
+		 */
+		if (lstat(outfile, &statbuf) == 0)
+		{
+			ereport(WARNING,
+					(errmsg("dbblue backup launcher: not saving the backup of database \"%s\": \"%s\" already exists",
+							dbname, outfile),
+					 errdetail("A backup never replaces an existing file; it will be tried again under a new name.")));
+			unlink(partfile);
+			record_backup_history(dbname, started_at, "failed", NULL, 0,
+								  "a file with the backup's name already exists");
 			apply_retention(dbname);
 			return false;
 		}
@@ -2900,6 +3262,93 @@ backup_one_database(const char *dbname, int64 last_backup_size)
 		const char *reason = stop_reason != NULL ? stop_reason :
 			dump_errors != NULL ? dump_errors :
 			wait_result_to_str(rc);
+
+		/*
+		 * Stopped because this worker is shutting down: a fast shutdown, the
+		 * default of pg_ctl stop and of service scripts, signals this worker
+		 * and pg_dump's server session at the same time (or this worker alone
+		 * was terminated).  This worker then kills the dump itself (see
+		 * run_backup_command()), unless the server ended its session first;
+		 * either way, the database is backed up once backups resume.  So it
+		 * is logged, not recorded or counted as a failure, as a smart
+		 * shutdown is below.  A dump this worker stopped for another reason
+		 * (a timeout, low disk space, a cancel) is still a failure.
+		 */
+		if (stop_reason == NULL && ShutdownRequestPending)
+		{
+			ereport(LOG,
+					(errmsg("dbblue backup launcher: shutting down, so the backup of database \"%s\" was stopped; it is not counted as a failure",
+							dbname)));
+			server_shutting_down = true;
+			unlink(partfile);
+			return false;
+		}
+
+		/*
+		 * Refused because a smart shutdown is waiting for the client
+		 * sessions to end (see server_shutting_down).  The text is the
+		 * server's, in its lc_messages; in another language this is
+		 * recorded as an ordinary failure, as it was before.
+		 */
+		/*
+		 * Ended by another session, not by this worker or a shutdown: the
+		 * database's owner ending every session in it, as Odoo does before
+		 * Drop, Duplicate and Rename (see dbblue_backup_session), or a
+		 * session that waited deadlock_timeout for a lock this dump holds,
+		 * such as odoo -u altering a table (see ProcSleep()).  After a
+		 * Drop or Rename the name is gone, which is certain; otherwise go by
+		 * pg_dump's error -- the server's message if it got it, libpq's when
+		 * the connection was cut mid-COPY.  A crash would also cut it, but
+		 * restarts this worker too, so never gets here.
+		 *
+		 * Two errors are stops by another session too, though no one ended
+		 * the dump's: a deadlock, which pg_dump, only ever reading, can only
+		 * be in with a session changing tables, as odoo -u does, the server
+		 * picking the dump to end; and a relation dropped since the dump's
+		 * snapshot, which pg_dump still lists but can no longer open, as
+		 * when odoo -u drops and creates again the SQL view of a report.
+		 * Neither says anything is wrong with the backups, so neither may
+		 * raise the retry delay; and should one keep coming back, the
+		 * warning after DBBLUE_BACKUP_STOPS_WARN_AFTER stops says so.
+		 *
+		 * The messages are in English only; in another language these are
+		 * counted as failures, as a Duplicate is.
+		 */
+		if (stop_reason == NULL && !ShutdownRequestPending)
+		{
+			bool		gone = !database_exists(dbname);
+
+			if (gone ||
+				(dump_errors != NULL &&
+				 (strstr(dump_errors, "terminating connection due to administrator command") != NULL ||
+				  strstr(dump_errors, "server closed the connection unexpectedly") != NULL ||
+				  strstr(dump_errors, "deadlock detected") != NULL ||
+				  strstr(dump_errors, "could not open relation with OID") != NULL)))
+			{
+				if (gone)
+					ereport(LOG,
+							(errmsg("dbblue backup launcher: database \"%s\" was dropped or renamed while it was being backed up; this is not counted as a failed backup",
+									dbname)));
+				else
+					ereport(LOG,
+							(errmsg("dbblue backup launcher: the backup of database \"%s\" was stopped by another session, such as one dropping, copying or renaming the database or altering one of its tables; it is not counted as a failure",
+									dbname)));
+				dump_terminated_by_other = true;
+				unlink(partfile);
+				return false;
+			}
+		}
+
+		if (stop_reason == NULL && dump_errors != NULL &&
+			strstr(dump_errors, "the database system is shutting down") != NULL)
+		{
+			ereport(LOG,
+					(errmsg("dbblue backup launcher: the server is shutting down, so not backing up database \"%s\" or any other until it has restarted",
+							dbname)));
+			server_shutting_down = true;
+			unlink(partfile);
+			return false;
+		}
 
 		ereport(WARNING,
 				(errmsg("dbblue backup launcher: backing up database \"%s\" failed: %s",
@@ -3062,9 +3511,11 @@ prune_resolved_failures(const char *dbname)
 	static const char *sql =
 		"DELETE FROM dbblue.dbblue_backup_history "
 		"WHERE database_name = $1 AND status = 'failed' "
+		"  AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = $1) "
 		"  AND backup_started_at < "
 		"      (SELECT max(backup_started_at) FROM dbblue.dbblue_backup_history "
-		"       WHERE database_name = $1 AND status = 'success')";
+		"       WHERE database_name = $1 AND status = 'success' "
+		"         AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = $1))";
 	Oid			argtypes[1] = {TEXTOID};
 	Datum		values[1];
 
@@ -3115,11 +3566,12 @@ record_backup_history(const char *dbname, TimestampTz started_at,
 	 */
 	static const char *sql =
 		"INSERT INTO dbblue.dbblue_backup_history "
-		"(id, database_name, backup_started_at, backup_finished_at, status, "
-		" file_path, file_size_bytes, error_message) "
+		"(id, database_name, database_oid, backup_started_at, backup_finished_at, "
+		" status, file_path, file_size_bytes, error_message) "
 		"OVERRIDING SYSTEM VALUE "
 		"VALUES ((SELECT coalesce(max(id), 0) + 1 FROM dbblue.dbblue_backup_history), "
-		"        $1, $2, now(), $3, $4, $5, $6)";
+		"        $1, (SELECT oid FROM pg_catalog.pg_database WHERE datname = $1), "
+		"        $2, now(), $3, $4, $5, $6)";
 	static const Oid argtypes[6] = {TEXTOID, TIMESTAMPTZOID, TEXTOID, TEXTOID, INT8OID, TEXTOID};
 	Datum		values[6];
 	char		nulls[7] = "      ";	/* SPI convention: ' ' = not null, 'n' = null */
@@ -3345,6 +3797,7 @@ enforce_retention(const char *dbname, const char *status)
 	static const char *select_sql =
 		"SELECT id, file_path FROM dbblue.dbblue_backup_history "
 		"WHERE database_name = $1 AND status = $2 "
+		"  AND database_oid = (SELECT oid FROM pg_catalog.pg_database WHERE datname = $1) "
 		"ORDER BY backup_finished_at DESC "
 		"OFFSET $3";
 	static const Oid select_argtypes[3] = {TEXTOID, TEXTOID, INT8OID};
@@ -3491,8 +3944,19 @@ enforce_retention(const char *dbname, const char *status)
  *	- dumps of a database that was dropped, or removed from
  *	  dbblue_backup_databases (retention leaves those alone: they may be
  *	  the only copy left);
+ *	- dumps of an earlier database of a name still backed up, one dropped
+ *	  and created again, as Odoo's Drop and Restore does: the new database
+ *	  is another one (see database_oid), and the old dumps may hold work
+ *	  done after the dump that was restored;
  *	- dumps in an earlier dbblue_backup_directory (retention only removes
  *	  files in the current one).
+ *
+ * Only dumps the history lists, so not those it no longer does: after
+ * dbblue_backup_database changes (the history lives there), or the server is
+ * restored from a base backup or to a point in time (the history goes back
+ * with it), or a .dump.partial of a database since removed from the list.
+ * Those are documented for administrators to delete by hand rather than
+ * found by scanning the backup directory.
  *
  * Checked every cycle, but logged only when the list has changed since it was
  * last logged (so also right after every start), or a day after that, as a
@@ -3504,13 +3968,14 @@ report_unmanaged_backups(void)
 {
 	/*
 	 * Every successful backup, and whether its database is still backed up
-	 * (exists and is configured).  Which of them are leftovers is decided in
-	 * C below, with the same checks retention uses, so that the two always
-	 * agree.
+	 * (exists and is configured), or a database of its name is but it is not
+	 * that one.  Which of them are leftovers is decided in C below, with the
+	 * same checks retention uses, so that the two always agree.
 	 */
 	static const char *sql =
 		"SELECT h.database_name, h.file_path,"
-		"       (d.oid IS NOT NULL AND h.database_name = ANY ($1)) AS managed"
+		"       (d.oid IS NOT NULL AND h.database_oid = d.oid AND h.database_name = ANY ($1)) AS managed,"
+		"       (d.oid IS NOT NULL AND h.database_oid IS DISTINCT FROM d.oid AND h.database_name = ANY ($1)) AS replaced"
 		" FROM dbblue.dbblue_backup_history h"
 		"      LEFT JOIN pg_catalog.pg_database d ON d.datname = h.database_name"
 		" WHERE h.status = 'success' AND h.file_path IS NOT NULL"
@@ -3555,6 +4020,7 @@ report_unmanaged_backups(void)
 			char	   *dbname = SPI_getvalue(tuple, tupdesc, 1);
 			char	   *path = SPI_getvalue(tuple, tupdesc, 2);
 			bool		managed = DatumGetBool(SPI_getbinval(tuple, tupdesc, 3, &isnull));
+			bool		replaced = DatumGetBool(SPI_getbinval(tuple, tupdesc, 4, &isnull));
 			char		safe_path[MAXPGPATH];
 			struct stat st;
 			bool		in_current_dir;
@@ -3581,10 +4047,15 @@ report_unmanaged_backups(void)
 			if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
 				continue;
 
-			appendStringInfo(&files, "%s%s (%lld bytes): %s",
-							 count > 0 ? "\n" : "", path, (long long) st.st_size,
-							 in_current_dir ? "database no longer backed up"
-							 : "in an earlier dbblue_backup_directory");
+			appendStringInfo(&files, "%s%s (%lld bytes): ",
+							 count > 0 ? "\n" : "", path, (long long) st.st_size);
+			if (!in_current_dir)
+				appendStringInfoString(&files, "in an earlier dbblue_backup_directory");
+			else if (replaced)
+				appendStringInfo(&files, "from an earlier database named \"%s\"",
+								 dbname);
+			else
+				appendStringInfoString(&files, "database no longer backed up");
 			count++;
 			bytes += st.st_size;
 		}
@@ -3618,6 +4089,48 @@ report_unmanaged_backups(void)
 	PG_END_TRY();
 
 	MemoryContextSwitchTo(oldcxt);
+}
+
+/*
+ * database_exists
+ *		Is there (still) a database named dbname?  Run between transactions.
+ */
+static bool
+database_exists(const char *dbname)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	bool		exists;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	exists = OidIsValid(get_database_oid(dbname, true));
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(oldcxt);
+	return exists;
+}
+
+/*
+ * assign_dbblue_backup_session
+ *		Mark this backend's PGPROC as a DBblue backup session, or unmark it,
+ *		for pg_signal_backend() to see (PROC_IS_DBBLUE_BACKUP).  The setting
+ *		is superuser-only, so only the backup launcher's pg_dump sets it.
+ */
+void
+assign_dbblue_backup_session(bool newval, void *extra)
+{
+	/* The postmaster, and a process not yet in the proc array, have none. */
+	if (!IsUnderPostmaster || MyProc == NULL)
+		return;
+	if (newval == ((MyProc->statusFlags & PROC_IS_DBBLUE_BACKUP) != 0))
+		return;
+
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+	if (newval)
+		MyProc->statusFlags |= PROC_IS_DBBLUE_BACKUP;
+	else
+		MyProc->statusFlags &= ~PROC_IS_DBBLUE_BACKUP;
+	ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+	LWLockRelease(ProcArrayLock);
 }
 
 /*

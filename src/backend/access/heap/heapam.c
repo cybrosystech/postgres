@@ -364,8 +364,11 @@ static void
 initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 {
 	ParallelBlockTableScanDesc bpscan = NULL;
-	bool		allow_strat;
+	BlockNumber nblocks;
+	bool		had_strat = scan->rs_strategy != NULL;
+	bool		use_strat;
 	bool		allow_sync;
+	bool		rebuild_stream;
 
 	/*
 	 * Determine the number of blocks we have to scan.
@@ -381,10 +384,10 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	if (scan->rs_base.rs_parallel != NULL)
 	{
 		bpscan = (ParallelBlockTableScanDesc) scan->rs_base.rs_parallel;
-		scan->rs_nblocks = bpscan->phs_nblocks;
+		nblocks = bpscan->phs_nblocks;
 	}
 	else
-		scan->rs_nblocks = RelationGetNumberOfBlocks(scan->rs_base.rs_rd);
+		nblocks = RelationGetNumberOfBlocks(scan->rs_base.rs_rd);
 
 	/*
 	 * If the table is large relative to NBuffers, use a bulk-read access
@@ -399,26 +402,46 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	 * if you change this, consider changing that one, too.
 	 */
 	if (!RelationUsesLocalBuffers(scan->rs_base.rs_rd) &&
-		scan->rs_nblocks > NBuffers / 4)
+		nblocks > NBuffers / 4)
 	{
-		allow_strat = (scan->rs_base.rs_flags & SO_ALLOW_STRAT) != 0;
+		use_strat = (scan->rs_base.rs_flags & SO_ALLOW_STRAT) != 0;
 		allow_sync = (scan->rs_base.rs_flags & SO_ALLOW_SYNC) != 0;
 	}
 	else
-		allow_strat = allow_sync = false;
+		use_strat = allow_sync = false;
 
-	if (allow_strat)
+	/*
+	 * Reset the stream before reinitializing state used by its callback. A
+	 * stream keeps the strategy passed at creation and sizes its buffer queue
+	 * accordingly, so end it instead when strategy use changes.
+	 */
+	rebuild_stream = scan->rs_read_stream && had_strat != use_strat;
+	if (scan->rs_read_stream)
+	{
+		if (rebuild_stream)
+		{
+			read_stream_end(scan->rs_read_stream);
+			scan->rs_read_stream = NULL;
+		}
+		else
+			read_stream_reset(scan->rs_read_stream);
+	}
+
+	if (use_strat)
 	{
 		/* During a rescan, keep the previous strategy object. */
-		if (scan->rs_strategy == NULL)
+		if (!had_strat)
 			scan->rs_strategy = GetAccessStrategy(BAS_BULKREAD);
 	}
 	else
 	{
-		if (scan->rs_strategy != NULL)
+		if (had_strat)
 			FreeAccessStrategy(scan->rs_strategy);
 		scan->rs_strategy = NULL;
 	}
+
+	/* Publish the new size only after the old stream has been reset. */
+	scan->rs_nblocks = nblocks;
 
 	if (scan->rs_base.rs_parallel != NULL)
 	{
@@ -495,6 +518,53 @@ initscan(HeapScanDesc scan, ScanKey key, bool keep_startblock)
 	 */
 	if (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN)
 		pgstat_count_heap_scan(scan->rs_base.rs_rd);
+
+	if (scan->rs_read_stream == NULL)
+	{
+		if (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN ||
+			scan->rs_base.rs_flags & SO_TYPE_TIDRANGESCAN)
+		{
+			ReadStreamBlockNumberCB cb;
+
+			if (scan->rs_base.rs_parallel)
+				cb = heap_scan_stream_read_next_parallel;
+			else
+				cb = heap_scan_stream_read_next_serial;
+
+			/* ---
+			 * It is safe to use batchmode as the only locks taken by `cb`
+			 * are never taken while waiting for IO:
+			 * - SyncScanLock is used in the non-parallel case
+			 * - in the parallel case, only spinlocks and atomics are used
+			 * ---
+			 */
+			scan->rs_read_stream =
+				read_stream_begin_relation(READ_STREAM_SEQUENTIAL |
+										   READ_STREAM_USE_BATCHING,
+										   scan->rs_strategy,
+										   scan->rs_base.rs_rd,
+										   MAIN_FORKNUM,
+										   cb,
+										   scan,
+										   0);
+		}
+		else if (scan->rs_base.rs_flags & SO_TYPE_BITMAPSCAN)
+		{
+			scan->rs_read_stream =
+				read_stream_begin_relation(READ_STREAM_DEFAULT |
+										   READ_STREAM_USE_BATCHING,
+										   scan->rs_strategy,
+										   scan->rs_base.rs_rd,
+										   MAIN_FORKNUM,
+										   bitmapheap_stream_read_next,
+										   scan,
+										   sizeof(TBMIterateResult));
+		}
+
+		if (scan->rs_read_stream && scan->rs_base.rs_instrument)
+			read_stream_enable_stats(scan->rs_read_stream,
+									 &scan->rs_base.rs_instrument->io);
+	}
 }
 
 /*
@@ -1208,7 +1278,10 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	scan->rs_base.rs_nkeys = nkeys;
 	scan->rs_base.rs_flags = flags;
 	scan->rs_base.rs_parallel = parallel_scan;
-	scan->rs_base.rs_instrument = NULL;
+	if (flags & SO_SCAN_INSTRUMENT)
+		scan->rs_base.rs_instrument = palloc0_object(TableScanInstrumentation);
+	else
+		scan->rs_base.rs_instrument = NULL;
 	scan->rs_strategy = NULL;	/* set in initscan */
 	scan->rs_cbuf = InvalidBuffer;
 
@@ -1274,60 +1347,8 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	else
 		scan->rs_base.rs_key = NULL;
 
-	initscan(scan, key, false);
-
 	scan->rs_read_stream = NULL;
-
-	/*
-	 * Set up a read stream for sequential scans and TID range scans. This
-	 * should be done after initscan() because initscan() allocates the
-	 * BufferAccessStrategy object passed to the read stream API.
-	 */
-	if (scan->rs_base.rs_flags & SO_TYPE_SEQSCAN ||
-		scan->rs_base.rs_flags & SO_TYPE_TIDRANGESCAN)
-	{
-		ReadStreamBlockNumberCB cb;
-
-		if (scan->rs_base.rs_parallel)
-			cb = heap_scan_stream_read_next_parallel;
-		else
-			cb = heap_scan_stream_read_next_serial;
-
-		/* ---
-		 * It is safe to use batchmode as the only locks taken by `cb`
-		 * are never taken while waiting for IO:
-		 * - SyncScanLock is used in the non-parallel case
-		 * - in the parallel case, only spinlocks and atomics are used
-		 * ---
-		 */
-		scan->rs_read_stream = read_stream_begin_relation(READ_STREAM_SEQUENTIAL |
-														  READ_STREAM_USE_BATCHING,
-														  scan->rs_strategy,
-														  scan->rs_base.rs_rd,
-														  MAIN_FORKNUM,
-														  cb,
-														  scan,
-														  0);
-	}
-	else if (scan->rs_base.rs_flags & SO_TYPE_BITMAPSCAN)
-	{
-		scan->rs_read_stream = read_stream_begin_relation(READ_STREAM_DEFAULT |
-														  READ_STREAM_USE_BATCHING,
-														  scan->rs_strategy,
-														  scan->rs_base.rs_rd,
-														  MAIN_FORKNUM,
-														  bitmapheap_stream_read_next,
-														  scan,
-														  sizeof(TBMIterateResult));
-	}
-
-	/* enable read stream instrumentation */
-	if ((flags & SO_SCAN_INSTRUMENT) && (scan->rs_read_stream != NULL))
-	{
-		scan->rs_base.rs_instrument = palloc0_object(TableScanInstrumentation);
-		read_stream_enable_stats(scan->rs_read_stream,
-								 &scan->rs_base.rs_instrument->io);
-	}
+	initscan(scan, key, false);
 
 	scan->rs_vmbuffer = InvalidBuffer;
 
@@ -1378,14 +1399,6 @@ heap_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	 * SO_TYPE_BITMAPSCAN would be cleaned up here, but it does not hold any
 	 * additional data vs a normal HeapScan
 	 */
-
-	/*
-	 * The read stream is reset on rescan. This must be done before
-	 * initscan(), as some state referred to by read_stream_reset() is reset
-	 * in initscan().
-	 */
-	if (scan->rs_read_stream)
-		read_stream_reset(scan->rs_read_stream);
 
 	/*
 	 * reinitialize scan descriptor
@@ -2775,19 +2788,50 @@ RelationSupportsRawBulkInsert(Relation rel)
  * the two writers both start at block 0 and silently overwrite each other,
  * losing rows.
  *
- * Every buffer-managed insert records a target block on the relcache entry
- * (RelationGetBufferForTuple -> RelationSetTargetBlock), which this path never
- * does, so a target block that has become valid is a reliable, cheap signal
- * that such a second writer exists.  It is a hard error: a CTAS / matview
- * refresh is a single transaction, so erroring rolls the whole load back and
- * discards the partially written relation rather than leaving silently
- * corrupted contents behind.  The ordinary case -- a SELECT that does not write
- * to its own target -- never trips this and keeps the fast path.
+ * The authoritative signal is the physical length of the relation.  A
+ * buffer-managed writer can only get a page of its own by extending the
+ * relation, and ExtendBufferedRelBy() grows the file right away
+ * (smgrzeroextend()), long before its buffer is written out.  This path
+ * extends the file only from smgr_bulk_flush(), which keeps the bulk writer's
+ * idea of the relation size in step.  So as long as we are the sole writer,
+ * the file is exactly as long as the bulk writer believes; if it is longer,
+ * someone else has claimed blocks that we are about to write, and a later
+ * flush would clobber them (or they would clobber ours).  smgrnblocks() asks
+ * the kernel for the size outside of recovery, so neither a relcache
+ * invalidation nor a PROCSIGNAL_BARRIER_SMGRRELEASE (DROP DATABASE, DROP
+ * TABLESPACE, ALTER DATABASE SET TABLESPACE) can hide the extension.
+ *
+ * The relation's insertion target block is checked as well: every
+ * buffer-managed insert sets it (RelationGetBufferForTuple ->
+ * RelationSetTargetBlock) and this path never does, so it also catches a
+ * second writer that slipped a row into one of the pages we have already
+ * flushed.  It is only a hint, though: it lives in the SMgrRelation and is
+ * reset whenever that is released or closed, which is why it cannot be relied
+ * on alone.
+ *
+ * This must be called before every smgr_bulk_write() and smgr_bulk_finish(),
+ * the only places our pages can reach the file.  The file length is compared
+ * whenever that call is going to flush (check_file_length): then no write of
+ * ours can happen after a second writer's extension went unnoticed.  Pages
+ * that are only queued don't touch the file, so skipping the comparison for
+ * them is safe, and it keeps the cost at one lseek() per flush rather than
+ * per page.
+ *
+ * It is a hard error: a CTAS / matview refresh is a single transaction, so
+ * erroring rolls the whole load back and discards the partially written
+ * relation rather than leaving silently corrupted contents behind.  The
+ * ordinary case -- a SELECT that does not write to its own target -- never
+ * trips this and keeps the fast path.
  */
-static inline void
-heap_raw_bulk_insert_check_sole_writer(Relation relation)
+static void
+heap_raw_bulk_insert_check_sole_writer(HeapRawBulkInsertState state,
+									   bool check_file_length)
 {
-	if (RelationGetTargetBlock(relation) != InvalidBlockNumber)
+	Relation	relation = state->rel;
+
+	if (RelationGetTargetBlock(relation) != InvalidBlockNumber ||
+		(check_file_length &&
+		 RelationGetNumberOfBlocks(relation) != smgr_bulk_get_relsize(state->bulkstate)))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot bulk-load relation \"%s\" that is being modified by the same command",
@@ -2864,12 +2908,6 @@ heap_raw_bulk_insert_tuple(HeapRawBulkInsertState state, TupleTableSlot *slot)
 
 	AssertHasSnapshotForToast(relation);
 
-	/*
-	 * Bail out if a buffer-managed writer has touched this relation since the
-	 * load began; continuing would silently overwrite its rows (or ours).
-	 */
-	heap_raw_bulk_insert_check_sole_writer(relation);
-
 	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
 	slot->tts_tableOid = RelationGetRelid(relation);
 	tuple->t_tableOid = slot->tts_tableOid;
@@ -2909,7 +2947,14 @@ heap_raw_bulk_insert_tuple(HeapRawBulkInsertState state, TupleTableSlot *slot)
 
 		if (len + state->saveFreeSpace > pageFreeSpace)
 		{
-			/* Doesn't fit on the current page: flush it, start a new one */
+			/*
+			 * Doesn't fit on the current page: flush it, start a new one.
+			 * First bail out if a buffer-managed writer has touched this
+			 * relation since the load began; handing the page to the bulk
+			 * writer could then overwrite its rows (or have ours overwritten).
+			 */
+			heap_raw_bulk_insert_check_sole_writer(state,
+												   smgr_bulk_write_will_flush(state->bulkstate));
 			smgr_bulk_write(state->bulkstate, state->blockno, state->buffer, true);
 			state->buffer = NULL;
 			page = NULL;
@@ -2981,12 +3026,13 @@ void
 heap_raw_bulk_insert_end(HeapRawBulkInsertState state)
 {
 	/*
-	 * A buffer-managed writer may have touched the relation after the last
-	 * tuple was handed to us, which heap_raw_bulk_insert_tuple() could not
-	 * have seen.  Catch it here, before flushing our final page over whatever
-	 * that writer left behind.
+	 * A buffer-managed writer may have touched the relation since the last
+	 * page was handed to the bulk writer, which heap_raw_bulk_insert_tuple()
+	 * could not have seen.  Catch it here, before the pages still queued in
+	 * the bulk writer and our final page are flushed over whatever that
+	 * writer left behind.
 	 */
-	heap_raw_bulk_insert_check_sole_writer(state->rel);
+	heap_raw_bulk_insert_check_sole_writer(state, true);
 
 	if (state->buffer != NULL)
 		smgr_bulk_write(state->bulkstate, state->blockno, state->buffer, true);

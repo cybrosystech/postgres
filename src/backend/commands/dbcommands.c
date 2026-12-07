@@ -36,6 +36,7 @@
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_database.h"
@@ -110,6 +111,7 @@ typedef struct CreateDBRelInfo
 	RelFileLocator rlocator;	/* physical relation identifier */
 	Oid			reloid;			/* relation oid */
 	bool		permanent;		/* relation is permanent or unlogged */
+	bool		mainfork_page_std;	/* main fork has standard page layout */
 } CreateDBRelInfo;
 
 
@@ -227,7 +229,9 @@ CreateDatabaseUsingWalLog(Oid src_dboid, Oid dst_dboid,
 		LockRelationId(&dstrelid, AccessShareLock);
 
 		/* Copy relation storage from source to the destination. */
-		CreateAndCopyRelationData(srcrlocator, dstrlocator, relinfo->permanent);
+		CreateAndCopyRelationDataExtended(srcrlocator, dstrlocator,
+								  relinfo->permanent,
+								  relinfo->mainfork_page_std);
 
 		/* Release the relation locks. */
 		UnlockRelationId(&srcrelid, AccessShareLock);
@@ -458,6 +462,19 @@ ScanSourceDatabasePgClassTuple(HeapTupleData *tuple, Oid tbid, Oid dbid,
 	Assert(classForm->relpersistence != RELPERSISTENCE_TEMP);
 	relinfo->permanent =
 		(classForm->relpersistence == RELPERSISTENCE_PERMANENT) ? true : false;
+
+	/*
+	 * Heap tables and B-tree indexes are common cases whose main forks are
+	 * known to use the standard page layout. Other access methods may do so
+	 * as well, but some, such as GIN, have legacy page formats that differ
+	 * from their current format. Keep the classification conservative by
+	 * limiting it to heap and B-tree.
+	 */
+	relinfo->mainfork_page_std =
+		(RELKIND_HAS_TABLE_AM(classForm->relkind) &&
+		 classForm->relam == HEAP_TABLE_AM_OID) ||
+		(classForm->relkind == RELKIND_INDEX &&
+		 classForm->relam == BTREE_AM_OID);
 
 	return relinfo;
 }
@@ -1045,10 +1062,18 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 			collate_str = defGetString(collateEl);
 			if (pg_strcasecmp(collate_str, "C") == 0)
 			{
-				/* Check if template is template0 (or NULL) and encoding is utf8 (or NULL) */
-				bool template_ok = (templateEl == NULL ||
-									 (templateEl->arg &&
-									  pg_strcasecmp(defGetString(templateEl), "template0") == 0));
+				/*
+				 * TEMPLATE template0 must be named explicitly.  Without it the
+				 * caller asked for template1, and substituting template0 would
+				 * silently drop whatever the administrator installed there
+				 * (extensions, schemas, seed data) behind a NOTICE that only
+				 * mentions the collation.  Leave that case to standard
+				 * PostgreSQL: it either copies template1 or reports the
+				 * collation mismatch and points at template0.  Encoding may
+				 * still be omitted (template0 is cloned with UTF8 forced).
+				 */
+				bool template_ok = (templateEl != NULL && templateEl->arg &&
+									pg_strcasecmp(defGetString(templateEl), "template0") == 0);
 				bool encoding_ok = (encodingEl == NULL || encoding == PG_UTF8);
 
 				if (template_ok && encoding_ok)
@@ -1065,7 +1090,18 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 		dblocale = "C.UTF-8";
 		/* Clear the collateEl so it doesn't override our defaults */
 		collateEl = NULL;
-		dbcollate = NULL;
+
+		/*
+		 * Use "C" for LC_COLLATE and LC_CTYPE rather than inheriting
+		 * template0's OS locale (e.g. en_IN).  With the builtin provider
+		 * neither decides comparison or case mapping -- C.UTF-8 does -- but
+		 * the backend still loads them at connect time and pg_dump -C writes
+		 * them out, so an inherited OS locale would tie the database to hosts
+		 * that have it installed.  "C" exists on every platform and matches
+		 * any encoding (template0 may be non-UTF8 while we force UTF8 here).
+		 */
+		dbcollate = "C";
+		dbctype = "C";
 
 		/*
 		 * Report what was substituted.  The two branches above are different
@@ -1098,7 +1134,7 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 			ereport(NOTICE,
 					(errmsg("database \"%s\" will use the builtin \"C.UTF-8\" locale instead of the requested libc \"C\" collation",
 							dbname),
-					 errdetail("The builtin locale orders text the same way but applies Unicode case and character rules, where libc \"C\" is limited to ASCII."),
+					 errdetail("The builtin locale orders text the same way, and takes its Unicode case and character rules from PostgreSQL rather than from the operating system's locales."),
 					 errhint("Set dbblue_default_builtin_locale to off, or name LOCALE_PROVIDER explicitly, to keep the requested collation.")));
 	}
 
@@ -1167,7 +1203,7 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 		dblocprovider = src_locprovider;
 	if (dblocale == NULL && dblocprovider == src_locprovider)
 		dblocale = src_locale;
-	if (dbicurules == NULL)
+	if (dbicurules == NULL && dblocprovider == COLLPROVIDER_ICU)
 		dbicurules = src_icurules;
 
 	/* Some encodings are client only */

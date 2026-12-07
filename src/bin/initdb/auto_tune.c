@@ -22,12 +22,20 @@
 #include <limits.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysmacros.h>
+#endif
 
 #ifdef WIN32
 #include <windows.h>
 #endif
 
+#include "access/xlog_internal.h"
 #include "auto_tune.h"
+#include "fe_utils/sysinfo.h"
 
 #define KB_PER_MB			1024
 #define KB_PER_GB			(1024 * 1024)
@@ -47,6 +55,31 @@
  * the fleet past it just means an admin may want to raise max_worker_processes.
  */
 #define RESERVED_BGWORKER_SLOTS		12
+
+/*
+ * Ceiling for the tuned shared_buffers, work_mem and maintenance_work_mem on
+ * a 32-bit build.  There the server accepts at most MAX_KILOBYTES =
+ * INT_MAX / 1024 kB for work_mem and maintenance_work_mem, 1 kB short of
+ * 2 GB, so a 2 GB value would make the server reject postgresql.conf and
+ * initdb fail.  The cap is 1 GB rather than just under MAX_KILOBYTES, for a
+ * clear margin below that limit.
+ * shared_buffers gets the same cap: a 32-bit process cannot map much more
+ * than that, and a larger value would be refused by initdb's shared memory
+ * probe and replaced with 128 MB.  A 64-bit build has no such ceiling.
+ */
+#if SIZEOF_SIZE_T > 4
+#define MAX_TUNED_MEMORY_KB	INT_MAX
+#else
+#define MAX_TUNED_MEMORY_KB	KB_PER_GB
+#endif
+
+/*
+ * A parallel hash join keeps its shared hash table in dynamic shared memory,
+ * up to work_mem * hash_mem_multiplier (default 2) for each participant.  When
+ * /dev/shm cannot hold that many at once, see auto_tune_compute().
+ */
+#define HASH_MEM_MULTIPLIER			2
+#define PARALLEL_HASH_CONCURRENCY	4
 
 /*
  * Detect total physical RAM.  Returns 0 on failure.
@@ -102,82 +135,6 @@ read_cgroup_limit(const char *path, uint64 *limit)
 
 	*limit = (uint64) val;
 	return true;
-}
-
-/*
- * Find this process's path within a cgroup hierarchy by parsing
- * /proc/self/cgroup, whose lines are "<id>:<controllers>:<path>".  Pass
- * controller = NULL for the cgroup v2 unified hierarchy (the line with an
- * empty controller field, "0::<path>"), or a controller name such as
- * "memory" for a v1 hierarchy.  Returns false if there is no such line.
- */
-static bool
-find_cgroup_path(const char *controller, char *relpath, size_t relpath_size)
-{
-	FILE	   *fp;
-	char		line[MAXPGPATH];
-	bool		found = false;
-
-	fp = fopen("/proc/self/cgroup", "r");
-	if (fp == NULL)
-		return false;
-
-	while (!found && fgets(line, sizeof(line), fp) != NULL)
-	{
-		char	   *controllers;
-		char	   *path;
-
-		/* Split "<id>:<controllers>:<path>" in place. */
-		controllers = strchr(line, ':');
-		if (controllers == NULL)
-			continue;
-		*controllers++ = '\0';
-		path = strchr(controllers, ':');
-		if (path == NULL)
-			continue;
-		*path++ = '\0';
-		path[strcspn(path, "\n")] = '\0';
-
-		if (controller == NULL)
-		{
-			/* v2 unified hierarchy: the controller field is empty. */
-			if (controllers[0] != '\0')
-				continue;
-		}
-		else
-		{
-			/*
-			 * v1: the field is a comma-separated controller list, so match
-			 * a whole element rather than a substring ("memory" must not
-			 * match "hugetlb,memory_foo").
-			 */
-			char	   *tok = controllers;
-			bool		match = false;
-
-			while (*tok != '\0')
-			{
-				size_t		len = strcspn(tok, ",");
-
-				if (strncmp(tok, controller, len) == 0 &&
-					controller[len] == '\0')
-				{
-					match = true;
-					break;
-				}
-				tok += len;
-				if (*tok == ',')
-					tok++;
-			}
-			if (!match)
-				continue;
-		}
-
-		strlcpy(relpath, path, relpath_size);
-		found = true;
-	}
-
-	fclose(fp);
-	return found;
 }
 
 /*
@@ -244,7 +201,7 @@ detect_cgroup_memory_limit(uint64 *limit)
 	 * path relative to the namespace root, which is exactly how the
 	 * hierarchy is mounted, so the two compose directly.
 	 */
-	if (find_cgroup_path(NULL, relpath, sizeof(relpath)))
+	if (get_cgroup_path(NULL, relpath, sizeof(relpath)))
 	{
 		if (scan_cgroup_hierarchy("/sys/fs/cgroup", "memory.max",
 								  relpath, limit))
@@ -252,7 +209,7 @@ detect_cgroup_memory_limit(uint64 *limit)
 	}
 
 	/* cgroup v1, whose memory controller mounts in its own subdirectory. */
-	if (find_cgroup_path("memory", relpath, sizeof(relpath)))
+	if (get_cgroup_path("memory", relpath, sizeof(relpath)))
 	{
 		if (scan_cgroup_hierarchy("/sys/fs/cgroup/memory",
 								  "memory.limit_in_bytes", relpath, limit))
@@ -270,180 +227,6 @@ detect_cgroup_memory_limit(uint64 *limit)
 		return true;
 
 	return false;
-}
-
-/*
- * Turn a CFS quota/period pair (both in microseconds) into a whole CPU count.
- * Rounds up, so a fractional allowance such as 1.5 CPUs still tunes as 2, and
- * never returns less than 1.  Returns 0 for "no limit" (quota <= 0), which both
- * cgroup versions use to mean unconfined.
- */
-static int
-cpus_from_cfs(long long quota_us, long long period_us)
-{
-	long long	cpus;
-
-	if (quota_us <= 0 || period_us <= 0)
-		return 0;
-
-	cpus = (quota_us + period_us - 1) / period_us;	/* ceil */
-	if (cpus < 1)
-		cpus = 1;
-	if (cpus > INT_MAX)
-		cpus = INT_MAX;
-	return (int) cpus;
-}
-
-/*
- * Read a cgroup v2 cpu.max file, whose single line is "<quota> <period>" with
- * quota either a microsecond count or the literal "max" (no limit).  Sets
- * *cpus to the whole-CPU allowance and returns true only when a real limit is
- * present, so an unlimited level is skipped and the scan keeps looking upward.
- */
-static bool
-read_cgroup_cpu_v2(const char *path, int *cpus)
-{
-	FILE	   *fp;
-	char		quota[64];
-	long long	period;
-	long long	q;
-	int			n;
-
-	fp = fopen(path, "r");
-	if (fp == NULL)
-		return false;
-	n = fscanf(fp, "%63s %lld", quota, &period);
-	fclose(fp);
-
-	if (n != 2 || strcmp(quota, "max") == 0)
-		return false;
-	if (sscanf(quota, "%lld", &q) != 1)
-		return false;
-
-	*cpus = cpus_from_cfs(q, period);
-	return (*cpus > 0);
-}
-
-/*
- * Read a cgroup v1 cpu controller directory, whose quota and period live in
- * separate files (cpu.cfs_quota_us is -1 when unconfined).  Same contract as
- * read_cgroup_cpu_v2.
- */
-static bool
-read_cgroup_cpu_v1(const char *dir, int *cpus)
-{
-	char		path[MAXPGPATH];
-	FILE	   *fp;
-	long long	quota;
-	long long	period;
-
-	snprintf(path, MAXPGPATH, "%s/cpu.cfs_quota_us", dir);
-	fp = fopen(path, "r");
-	if (fp == NULL)
-		return false;
-	if (fscanf(fp, "%lld", &quota) != 1)
-	{
-		fclose(fp);
-		return false;
-	}
-	fclose(fp);
-
-	snprintf(path, MAXPGPATH, "%s/cpu.cfs_period_us", dir);
-	fp = fopen(path, "r");
-	if (fp == NULL)
-		return false;
-	if (fscanf(fp, "%lld", &period) != 1)
-	{
-		fclose(fp);
-		return false;
-	}
-	fclose(fp);
-
-	*cpus = cpus_from_cfs(quota, period);
-	return (*cpus > 0);
-}
-
-/*
- * Walk a cpu cgroup hierarchy from this process's cgroup up to the root,
- * keeping the smallest CPU allowance found: a quota on any ancestor binds just
- * as tightly as one on the leaf.  relpath is consumed in place.  Returns 0 if
- * no level carries a quota.
- */
-static int
-scan_cgroup_cpu(const char *root, bool v2, char *relpath)
-{
-	char		dir[MAXPGPATH];
-	int			best = 0;
-
-	for (;;)
-	{
-		int			cpus = 0;
-		bool		found;
-
-		snprintf(dir, MAXPGPATH, "%s%s", root, relpath);
-		if (v2)
-		{
-			char		path[MAXPGPATH];
-
-			snprintf(path, MAXPGPATH, "%s/cpu.max", dir);
-			found = read_cgroup_cpu_v2(path, &cpus);
-		}
-		else
-			found = read_cgroup_cpu_v1(dir, &cpus);
-
-		if (found && cpus > 0 && (best == 0 || cpus < best))
-			best = cpus;
-
-		/* Stop once we have just examined the hierarchy root itself. */
-		if (relpath[0] == '\0')
-			break;
-		{
-			char	   *slash = strrchr(relpath, '/');
-
-			if (slash == NULL)
-				break;
-			*slash = '\0';
-		}
-	}
-
-	return best;
-}
-
-/*
- * Detect the CPU allowance a cgroup CPU quota imposes on this process, as a
- * whole CPU count, or 0 when unconfined or indeterminable.  This is the CPU
- * counterpart of detect_cgroup_memory_limit(): initdb is very often run inside
- * a container pinned to a fraction of the host's cores, where the online count
- * would over-size every worker and parallelism setting.
- */
-static int
-detect_cgroup_cpu_limit(void)
-{
-	char		relpath[MAXPGPATH];
-	int			cpus;
-
-	/* cgroup v2 unified hierarchy. */
-	if (find_cgroup_path(NULL, relpath, sizeof(relpath)))
-	{
-		cpus = scan_cgroup_cpu("/sys/fs/cgroup", true, relpath);
-		if (cpus > 0)
-			return cpus;
-	}
-
-	/* cgroup v1, whose cpu controller mounts in its own subdirectory. */
-	if (find_cgroup_path("cpu", relpath, sizeof(relpath)))
-	{
-		cpus = scan_cgroup_cpu("/sys/fs/cgroup/cpu", false, relpath);
-		if (cpus > 0)
-			return cpus;
-	}
-
-	/* Last resort: a container's own cpu.max bind-mounted at the root. */
-	cpus = 0;
-	if (read_cgroup_cpu_v2("/sys/fs/cgroup/cpu.max", &cpus) && cpus > 0)
-		return cpus;
-
-	return 0;
 }
 
 #endif							/* __linux__ */
@@ -485,33 +268,11 @@ detect_total_ram(bool *from_cgroup)
 }
 
 /*
- * Detect the number of online CPUs on the host.  Returns 0 on failure.
- */
-static int
-detect_online_cpus(void)
-{
-#ifdef WIN32
-	SYSTEM_INFO si;
-
-	GetSystemInfo(&si);
-	if (si.dwNumberOfProcessors > 0)
-		return (int) si.dwNumberOfProcessors;
-	return 0;
-#else
-#ifdef _SC_NPROCESSORS_ONLN
-	long		n = sysconf(_SC_NPROCESSORS_ONLN);
-
-	if (n > 0)
-		return (int) n;
-#endif
-	return 0;
-#endif
-}
-
-/*
  * Detect the number of CPUs this cluster may actually use: the online count,
- * or a cgroup CPU quota when one applies and is the tighter of the two.  Sets
- * *from_cgroup so initdb can say which it used.  Returns 0 on failure.
+ * lowered to the CPUs the process may run on (its affinity, as set by taskset
+ * or "docker run --cpuset-cpus", which the server inherits), or a cgroup CPU
+ * quota when one applies and is tighter still.  Sets *from_cgroup so initdb
+ * can say when it used the quota.  Returns 0 on failure.
  *
  * As with memory, the quota is the ceiling that matters for sizing a long-lived
  * cluster, not whatever load average happens to hold during initdb.
@@ -519,13 +280,17 @@ detect_online_cpus(void)
 static int
 detect_cpu_count(bool *from_cgroup)
 {
-	int			cpus = detect_online_cpus();
+	int			cpus = get_online_cpus();
+	int			affinity = get_affinity_cpus();
 
 	*from_cgroup = false;
 
+	if (affinity > 0 && (cpus == 0 || affinity < cpus))
+		cpus = affinity;
+
 #if defined(__linux__)
 	{
-		int			limit = detect_cgroup_cpu_limit();
+		int			limit = get_cgroup_cpu_limit();
 
 		if (limit > 0 && (cpus == 0 || limit < cpus))
 		{
@@ -538,42 +303,160 @@ detect_cpu_count(bool *from_cgroup)
 	return cpus;
 }
 
+#if defined(__linux__)
 /*
- * Best-effort SSD detection.  On Linux, /sys/block/<dev>/queue/rotational
- * exposes 0 for SSD/NVMe and 1 for spinning disks.  Anywhere we cannot
- * determine the answer, we assume SSD: that is the right default for the
- * hardware most clusters now run on, and the cost of being wrong is just
- * a slightly aggressive random_page_cost.
+ * Is the disk whose sysfs directory is dir a virtual one?  A virtual disk's
+ * rotational flag describes the emulated controller, not the storage behind
+ * it: virtio (vd*) and Xen (xvd*) disks, and the SCSI disks of QEMU, VMware,
+ * Hyper-V/Azure and Google Cloud, report "rotational" even on SSD storage.
  */
 static bool
-detect_ssd(void)
+is_virtual_disk(const char *dir)
 {
-#if defined(__linux__)
-	const char *candidates[] = {
-		"/sys/block/nvme0n1/queue/rotational",
-		"/sys/block/sda/queue/rotational",
-		"/sys/block/vda/queue/rotational",
-		"/sys/block/xvda/queue/rotational",
-		NULL
-	};
+	static const char *const vendors[] = {"QEMU", "VMware", "Msft", "Google", NULL};
+	const char *name = last_dir_separator(dir);
+	char		path[MAXPGPATH];
+	char		vendor[64];
+	FILE	   *fp;
 	int			i;
 
-	for (i = 0; candidates[i] != NULL; i++)
-	{
-		FILE	   *fp = fopen(candidates[i], "r");
-		int			val;
+	name = name ? name + 1 : dir;
+	if (strncmp(name, "vd", 2) == 0 || strncmp(name, "xvd", 3) == 0)
+		return true;
 
-		if (fp == NULL)
-			continue;
-		if (fscanf(fp, "%d", &val) == 1)
+	snprintf(path, sizeof(path), "%s/device/vendor", dir);
+	if ((fp = fopen(path, "r")) == NULL)
+		return false;
+	if (fgets(vendor, sizeof(vendor), fp) == NULL)
+		vendor[0] = '\0';
+	fclose(fp);
+	for (i = 0; vendors[i] != NULL; i++)
+		if (strncmp(vendor, vendors[i], strlen(vendors[i])) == 0)
+			return true;
+	return false;
+}
+
+/*
+ * Is the block device whose sysfs directory is dir rotational?  Returns 1 if
+ * so, 0 if not, -1 if unknown.  A partition is judged by its disk, and a
+ * device-mapper (LVM) or md (RAID) device by the devices under it: rotational
+ * if any of them is, since the slowest one sets the pace.
+ */
+static int
+block_device_rotational(const char *dir, int depth)
+{
+	char		path[MAXPGPATH];
+	char		real[PATH_MAX];	/* realpath() needs PATH_MAX */
+	DIR		   *d;
+	struct dirent *de;
+	FILE	   *fp;
+	int			result = -1;
+	int			val;
+
+	if (depth > 8)
+		return -1;
+
+	/* A partition: use the disk it belongs to, its parent directory. */
+	snprintf(path, sizeof(path), "%s/partition", dir);
+	if (access(path, F_OK) == 0)
+	{
+		snprintf(path, sizeof(path), "%s/..", dir);
+		if (realpath(path, real) == NULL)
+			return -1;
+		return block_device_rotational(real, depth + 1);
+	}
+
+	/* LVM, RAID and the like: look at the devices underneath. */
+	snprintf(path, sizeof(path), "%s/slaves", dir);
+	if ((d = opendir(path)) != NULL)
+	{
+		while ((de = readdir(d)) != NULL)
 		{
-			fclose(fp);
-			return val == 0;
+			int			r;
+
+			if (de->d_name[0] == '.')
+				continue;
+			snprintf(path, sizeof(path), "%s/slaves/%s", dir, de->d_name);
+			if (realpath(path, real) == NULL)
+				continue;
+			r = block_device_rotational(real, depth + 1);
+			if (r == 1)
+			{
+				result = 1;
+				break;
+			}
+			if (r == 0)
+				result = 0;
 		}
-		fclose(fp);
+		closedir(d);
+		if (result != -1)
+			return result;
+	}
+
+	if (is_virtual_disk(dir))
+		return 0;
+
+	snprintf(path, sizeof(path), "%s/queue/rotational", dir);
+	if ((fp = fopen(path, "r")) == NULL)
+		return -1;
+	if (fscanf(fp, "%d", &val) != 1)
+		val = -1;
+	fclose(fp);
+	return val < 0 ? -1 : (val != 0);
+}
+#endif
+
+/*
+ * Best-effort SSD detection for the disk holding the data directory.  On
+ * Linux, find the block device of data_dir and read its rotational flag,
+ * through partitions, LVM and RAID (block_device_rotational()), and store the
+ * device's name in device.  A rotating disk is reported only for a physical
+ * disk that says so; a virtual disk, a filesystem without a single block
+ * device (overlayfs, btrfs, NFS, ...), or anything else we cannot determine
+ * is assumed to be an SSD, which is what most clusters now run on.
+ */
+static bool
+detect_ssd(const char *data_dir, char *device, size_t devlen)
+{
+	device[0] = '\0';
+#if defined(__linux__)
+	{
+		struct stat st;
+		char		path[MAXPGPATH];
+		char		real[PATH_MAX];	/* realpath() needs PATH_MAX */
+		int			r;
+
+		if (data_dir == NULL || stat(data_dir, &st) != 0)
+			return true;
+		snprintf(path, sizeof(path), "/sys/dev/block/%u:%u",
+				 major(st.st_dev), minor(st.st_dev));
+		if (realpath(path, real) == NULL)
+			return true;
+		strlcpy(device, last_dir_separator(real) + 1, devlen);
+		r = block_device_rotational(real, 0);
+		if (r >= 0)
+			return r == 0;
 	}
 #endif
 	return true;
+}
+
+/*
+ * Size of /dev/shm in bytes, or 0 if unknown.  With the posix
+ * dynamic_shared_memory_type, Linux's default, dynamic shared memory
+ * segments are files there.  Docker gives a container a 64 MB /dev/shm
+ * unless --shm-size says otherwise, whatever its --memory limit.
+ */
+static uint64
+detect_dev_shm_size(void)
+{
+#if defined(__linux__)
+	struct statvfs st;
+
+	if (statvfs("/dev/shm", &st) == 0)
+		return (uint64) st.f_frsize * st.f_blocks;
+#endif
+	return 0;
 }
 
 /*
@@ -590,19 +473,21 @@ clamp_int(int v, int lo, int hi)
 }
 
 /*
- * Round a kB value to a unit a human reads at a glance: whole gigabytes
- * once the value reaches 1 GB, whole megabytes below that (never below
- * 1 MB).  Every tuned memory setting goes through this so initdb reports
- * and writes them as "<n>GB"/"<n>MB" rather than an unwieldy raw kB count.
+ * Round a kB value to a unit a human reads at a glance.  Every tuned memory
+ * setting goes through this, so initdb reports and writes them as
+ * "<n>GB"/"<n>MB" rather than an unwieldy raw kB count:
  *
- * Sub-GB values round down, so a formula's result is never inflated past
- * what the host can back.  At or above 1 GB we round to the *nearest* GB
- * instead: flooring there would throw away up to 1023 MB, which on the
- * settings this tunes (shared_buffers, maintenance_work_mem) is a real
- * loss rather than a rounding artifact.
+ *   below 1 GB    down to a whole megabyte (never below 1 MB);
+ *   1 GB to 8 GB  down to a multiple of 256 MB;
+ *   8 GB and up   to the nearest gigabyte, at most about 6% either way.
  *
- * Both a whole MB and a whole GB are multiples of BLCKSZ (8 kB), which
- * shared_buffers requires.
+ * Below 8 GB a whole gigabyte is too coarse either way: rounding to the
+ * nearest one would turn 1.5 GB, a quarter of a 6 GB host, into 2 GB, a
+ * third of it, and flooring would throw away up to 1023 MB.  Rounding down
+ * there keeps each setting at or just under the share its formula gives.
+ *
+ * Whole megabytes, 256 MB and whole gigabytes are all multiples of BLCKSZ
+ * (8 kB), which shared_buffers requires.
  */
 static int
 round_memory_kb(int kb)
@@ -611,13 +496,16 @@ round_memory_kb(int kb)
 		return KB_PER_MB;
 	if (kb < KB_PER_GB)
 		return (kb / KB_PER_MB) * KB_PER_MB;
+	if (kb < 8 * KB_PER_GB)
+		return (kb / (256 * KB_PER_MB)) * (256 * KB_PER_MB);
 
 	/* int64 so the rounding bias cannot overflow near INT_MAX kB. */
 	return (int) ((((int64) kb + KB_PER_GB / 2) / KB_PER_GB) * KB_PER_GB);
 }
 
 AutoTuneSettings
-auto_tune_compute(int max_connections)
+auto_tune_compute(int max_connections, const char *data_dir,
+				  int wal_segment_size_mb, int max_wal_size_mb)
 {
 	AutoTuneSettings s;
 	uint64		ram_bytes;
@@ -633,7 +521,7 @@ auto_tune_compute(int max_connections)
 
 	ram_bytes = detect_total_ram(&ram_from_cgroup);
 	cpus = detect_cpu_count(&cpu_from_cgroup);
-	ssd = detect_ssd();
+	ssd = detect_ssd(data_dir, s.storage_device, sizeof(s.storage_device));
 
 	if (ram_bytes == 0 || cpus <= 0 || max_connections <= 0)
 	{
@@ -666,6 +554,7 @@ auto_tune_compute(int max_connections)
 	shared_kb = ram_kb / 4;
 	if (shared_kb < 128 * KB_PER_MB)
 		shared_kb = 128 * KB_PER_MB;
+	shared_kb = Min(shared_kb, MAX_TUNED_MEMORY_KB);
 	s.shared_buffers_kb = round_memory_kb(shared_kb);
 
 	/* Planner hint: combined OS + PG cache. */
@@ -674,10 +563,12 @@ auto_tune_compute(int max_connections)
 	/*
 	 * maintenance_work_mem: governs VACUUM, CREATE INDEX, ALTER TABLE.
 	 * Odoo's module updates create/rebuild many indexes, so be generous.
-	 * RAM/16 capped at 2 GB matches PGTune.
+	 * RAM/16 capped at 2 GB matches PGTune; 1 GB on 32-bit builds, see
+	 * MAX_TUNED_MEMORY_KB.
 	 */
 	s.maintenance_work_mem_kb = round_memory_kb(clamp_int(ram_kb / 16, KB_PER_MB,
-														2 * KB_PER_GB));
+														Min(2 * KB_PER_GB,
+															MAX_TUNED_MEMORY_KB)));
 
 	/*
 	 * Parallelism.  Odoo rarely benefits from very wide parallel workers
@@ -725,15 +616,47 @@ auto_tune_compute(int max_connections)
 		work_mem_kb = (ram_kb - s.shared_buffers_kb) / divisor;
 		if (work_mem_kb < 4 * KB_PER_MB)
 			work_mem_kb = 4 * KB_PER_MB;	/* never below upstream default */
+		work_mem_kb = Min(work_mem_kb, MAX_TUNED_MEMORY_KB);
 		s.work_mem_kb = round_memory_kb(work_mem_kb);
 	}
 
-	/* Storage cost model. */
-	s.random_page_cost = ssd ? 1.1 : 4.0;
-	s.effective_io_concurrency = ssd ? 200 : 2;
+	/*
+	 * min_dynamic_shared_memory: a parallel hash join's shared hash table can
+	 * take work_mem * HASH_MEM_MULTIPLIER per participant from dynamic shared
+	 * memory, which by default is files in /dev/shm.  In a container /dev/shm
+	 * is often 64 MB, too small even for one such join at the work_mem above,
+	 * and the query fails with "No space left on device".  When /dev/shm
+	 * cannot hold PARALLEL_HASH_CONCURRENCY of them, reserve that much at
+	 * startup inside the main shared memory segment instead, which is
+	 * anonymous memory bounded by the container's memory limit, not by
+	 * /dev/shm; segments then come from there first.  Capped at RAM/16.
+	 */
+	s.dev_shm_bytes = detect_dev_shm_size();
+	if (s.dev_shm_bytes > 0)
+	{
+		int64		need_kb = (int64) s.work_mem_kb * HASH_MEM_MULTIPLIER *
+			(parallel_per_gather + 1) * PARALLEL_HASH_CONCURRENCY;
+
+		if (s.dev_shm_bytes / 1024 < (uint64) need_kb)
+		{
+			need_kb = Min(need_kb, ram_kb / 16);
+			need_kb = Min(need_kb, MAX_TUNED_MEMORY_KB / 4);
+			s.min_dynamic_shared_memory_mb =
+				round_memory_kb((int) need_kb) / KB_PER_MB;
+		}
+	}
+
+	/*
+	 * Storage cost model.  A rotating disk keeps the upstream default
+	 * effective_io_concurrency (16, DEFAULT_EFFECTIVE_IO_CONCURRENCY) rather
+	 * than going below it, so a wrong guess never reads ahead less than an
+	 * untuned server.
+	 */
+	s.random_page_cost = ssd ? "1.1" : "4.0";
+	s.effective_io_concurrency = ssd ? 200 : 16;
 
 	/* Smooth checkpoints over the full interval. */
-	s.checkpoint_completion_target = 0.9;
+	s.checkpoint_completion_target = "0.9";
 
 	/*
 	 * WAL sizing: Odoo writes constantly (every business action is a
@@ -745,7 +668,30 @@ auto_tune_compute(int max_connections)
 	 */
 	s.max_wal_size_mb = clamp_int((int) ((int64) ram_kb / 4 / KB_PER_MB),
 								  1024, 8192);
+
+	/*
+	 * A max_wal_size given with initdb -c replaces this one in
+	 * postgresql.conf, so derive min_wal_size and max_slot_wal_keep_size
+	 * below from it, not from a value the server will never use.
+	 */
+	if (max_wal_size_mb > 0)
+		s.max_wal_size_mb = max_wal_size_mb;
 	s.min_wal_size_mb = s.max_wal_size_mb / 4;
+
+	/*
+	 * Never below what initdb writes untuned, DEFAULT_MIN_WAL_SEGS and
+	 * DEFAULT_MAX_WAL_SEGS segments.  The server requires at least two
+	 * segments of each, which with --wal-segsize of 256 MB or more the RAM
+	 * based values above can miss, and initdb would fail.  With the default
+	 * 16 MB segments those floors are 80 MB and 1 GB, below the values above.
+	 * A max_wal_size given with -c is written as given, so it is kept as it
+	 * is here too.
+	 */
+	s.min_wal_size_mb = Max(s.min_wal_size_mb,
+							DEFAULT_MIN_WAL_SEGS * wal_segment_size_mb);
+	if (max_wal_size_mb <= 0)
+		s.max_wal_size_mb = Max(s.max_wal_size_mb,
+								DEFAULT_MAX_WAL_SEGS * wal_segment_size_mb);
 
 	/*
 	 * Cap the WAL a replication slot may hold back.  The default of -1 lets a

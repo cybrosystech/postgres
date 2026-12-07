@@ -16,6 +16,7 @@ SUBDIRS = \
 		citext		\
 		cube		\
 		dbblue_columnar	\
+		dbblue_partition \
 		dblink		\
 		dict_int	\
 		dict_xsyn	\

@@ -158,6 +158,10 @@ static const struct
 		.fn_addr = AuditPrunerMain
 	},
 	{
+		.fn_name = "DbblueAuditLogSetupMain",
+		.fn_addr = DbblueAuditLogSetupMain
+	},
+	{
 		.fn_name = "ApplyWorkerMain",
 		.fn_addr = ApplyWorkerMain
 	},

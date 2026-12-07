@@ -73,8 +73,9 @@ A standby that is behind still answers queries, but with old data. So the worker
 **fences** it: it restarts the standby with `hot_standby = off`. A fenced standby keeps
 streaming and replaying, but refuses every connection with
 `FATAL: the database system is not accepting connections`. Odoo cannot connect, and
-reads from the primary instead. Once the standby has caught up, the worker restarts it
-open again.
+reads from the primary instead. Once the standby has caught up, and has been fenced for
+at least 2 minutes, the worker restarts it open again. The 2 minutes keep writes that
+come in waves, such as `odoo -u all`, from restarting it in every lull.
 
 The worker fences the standby when any of these happens:
 
@@ -85,8 +86,9 @@ The worker fences the standby when any of these happens:
 | Replay stopped, or not streaming at all, even if not far behind | 60 seconds without progress |
 
 While fenced, the port file is removed and the slot no longer holds back VACUUM on the
-primary. Each fence and unfence is a restart, so it drops open replica connections.
-Odoo retries the replica about 20 minutes after a failed connection.
+primary. Each fence and unfence is a restart, so it drops open replica connections, and
+a request running on the replica at that moment fails. Odoo retries the replica about
+20 minutes after a failed connection.
 
 ---
 
@@ -98,6 +100,12 @@ Odoo retries the replica about 20 minutes after a failed connection.
   while it is down or behind.
 - Before every build the worker checks that the copy fits and leaves a margin. If it
   does not, it warns once and waits.
+- **That is the only time free space is checked.** Once running, the standby grows with
+  the database: on the same filesystem, every 1 GB the database grows uses 2 GB, and
+  nothing warns as the margin runs out. When the disk is full, the primary stops (it
+  PANICs on a WAL write), as any PostgreSQL server does. **Watch the free disk space.**
+  If it runs low, set `dbblue_create_standby = off`: the standby stops and no longer
+  grows. Its files stay; delete the standby directory to get that space back.
 
 **Memory.**
 - The standby takes **half** of the primary's `shared_buffers`, `work_mem` and
@@ -151,6 +159,12 @@ else, set `dbblue_standby_directory` first. The directory must:
   (`<dir>.building`) and possibly the standby's log go next to it. For a disk mounted
   at a root-owned `/mnt/disk2`, use `/mnt/disk2/pg/standby` with `/mnt/disk2/pg` owned
   by the server's user, not `/mnt/disk2/standby`.
+- sit in a directory **no other user can write to** (not group- or world-writable, so
+  not `/tmp` or a shared folder). The marker, log and PID file next to the standby are
+  opened by name, following symbolic links: another user able to create files there
+  could plant a link, and have the server overwrite or append to any file of the
+  server's user, such as `postgresql.conf`. The default location, beside the data
+  directory, is safe.
 
 ---
 
@@ -171,12 +185,19 @@ What happens in Odoo:
   replica.
 - **Writes** always go to the primary.
 - **Fallback:** if the replica refuses a connection (fenced, restarting, down), Odoo
-  falls back to the primary and tries the replica again about **20 minutes** later.
-  Users see no error.
+  sends new requests to the primary and tries the replica again about **20 minutes**
+  later. A list or report already running on the replica when the standby restarts
+  (fence, unfence, pause, off or a crash) fails with an error; running it again works.
 
-**Read-after-write.** A replica is always a moment behind. Within
-`dbblue_standby_max_lag` (64 MB by default), a record just saved may not appear on a
-list view refresh for a short while. Lower `dbblue_standby_max_lag` if that matters.
+**Reading just after a change.** The standby applies each change a moment after the
+primary commits it: usually within a few milliseconds, sometimes a few hundred. Right
+after a button, Odoo reloads the record, and that reload is a read, so it goes to the
+standby. If it gets there first, the user may see the old state (an order still showing
+"Quotation" after Confirm), or a red notification that a just-created record "cannot be
+found" (an invoice opened right after Create Invoice). Reloading the page shows the
+right data. `dbblue_standby_max_lag` does not change this: it takes a standby out of
+service when it is far behind for seconds, not for these milliseconds. If your users
+cannot accept this, leave `db_replica_host` unset for that Odoo server.
 
 **If the port changes**, the worker warns:
 
@@ -185,7 +206,18 @@ WARNING: dbblue create standby: standby moves from port 5433 to port 5434, as po
 HINT:    Set Odoo's db_replica_port to 5434.
 ```
 
-Update `db_replica_port` and restart Odoo. Until then, Odoo falls back to the primary.
+Update `db_replica_port` and restart Odoo. This only happens when the old port was taken
+while the standby was down (paused, rebuilding, or the server stopped). Until you update
+it, Odoo still connects to the old port:
+- nothing there, or a server that does not accept Odoo's login to that database: Odoo
+  logs `Failed to open a readonly cursor` and falls back to the primary.
+- **another PostgreSQL server with a database of the same name that accepts Odoo's
+  login**, such as a staging copy of production: Odoo's read-only pages **silently show
+  that server's data**.
+
+So when you create another cluster on the same host, do not give it the standby's port,
+even while the standby is down: it is the `port` line in the standby directory's
+`postgresql.auto.conf`. Treat the `standby moves from port` warning as urgent.
 
 ---
 
@@ -206,7 +238,7 @@ WAL.
 
 | Event | What happens |
 |---|---|
-| Standby crashes | Restarted within about 10 s, same port |
+| Standby crashes | Restarted within about 10 s, same port. If a query of the crashed standby is still running, starts fail until it ends: after a few retries 10 s apart, the retries back off from 1 minute up to an hour (a reload retries at once) |
 | Primary restarts | Standby stopped first, started again with the primary, same port |
 | Primary crashes or immediate stop | Standby keeps running; picked up again when the primary starts |
 | Standby far behind, or replay stopped | Fenced until caught up (see above) |
@@ -314,6 +346,13 @@ and overwrite its files, so `CREATE TABLESPACE` is refused while the feature is 
 `paused`. If you need the tablespace, set `dbblue_create_standby = off` first. The
 standby is then not rebuilt for as long as a tablespace exists.
 
+**"cannot create a tablespace while the standby of dbblue_create_standby may still be running"**
+After `off`, the worker first stops the standby, then drops replication slot
+`dbblue_standby`. Until the slot is gone the standby may still be replaying, so
+`CREATE TABLESPACE` is still refused. This normally takes a moment; wait for
+`dropping replication slot "dbblue_standby"` in the server log and try again. If the slot
+stays, the standby could not be stopped: the log says why, and the worker retries.
+
 **Restarting the worker.** It has no database connection, so `pg_terminate_backend()`
 cannot reach it. Use `kill <pid>` (SIGTERM). The standby stops, and both come back
 within a minute. To retry a failure at once, `SELECT pg_reload_conf();` is enough.
@@ -365,3 +404,83 @@ deletes data it cannot prove is its own.
   beside the primary's data directory. Clusters elsewhere are seen only while they run.
 - **Cluster tools.** Dropping or upgrading a cluster leaves the standby's files behind
   (see Cleanup).
+- **Stopping the server while an interrupted build is cleared.** A build cut short (a
+  crash, or a stop during the copy) leaves a partial copy, which the worker deletes
+  when the server next starts (`clearing "…", left behind by a build that was
+  interrupted` in the log). A stop that arrives during that delete waits for it to
+  finish. On a slow or busy disk, deleting a large copy can take longer than the service
+  manager's stop timeout (120 s in `dbblue@.service`), and the server is then killed:
+  nothing committed is lost, but the next start runs crash recovery and finishes the
+  delete. Avoid stopping the server until the log shows the standby being built again.
+- **Restoring the primary from a physical backup deletes the standby.** A base backup
+  (`pg_basebackup`, pgBackRest, Barman) does not contain replication slots. A primary
+  restored from one is still recognised by its standby, but has no `dbblue_standby` slot,
+  so within seconds of its start the worker stops the standby and deletes it to build a
+  new one (`replication slot "dbblue_standby" does not exist, rebuilding the standby` in
+  the log). If the standby outlived the damage to the primary, it holds everything up to
+  that moment, newer than the backup, and that is lost. **Before starting a primary
+  restored from a physical backup:**
+  - if you need the newer data, do not start the restored primary: promote the standby
+    (`pg_ctl promote -D <standby directory>`) and point Odoo's `db_port` at its port;
+  - otherwise, stop the standby and move its directory aside
+    (`pg_ctl stop -D <standby directory>`, then `mv <standby directory>
+    <standby directory>.old`); a new standby is built when the primary starts.
+
+  DBblue's own backups are `pg_dump` files restored with `pg_restore`, which does not
+  affect the standby.
+- **A frozen standby holds the primary up.** A standby that stops or crashes is no
+  problem. One whose processes are still there but do nothing is: for example after
+  `kill -STOP`, with a debugger (`gdb`, `strace`) attached to one of them, or with
+  `dbblue_standby_directory` on a separate mount (an NFS share, a network or cloud
+  volume) that stops answering. Its connection stays open, the primary's WAL sender
+  blocks writing to it, and the WAL its slot holds back keeps growing. Once that passes
+  `max_slot_wal_keep_size` (initdb's auto-tune sets one), the checkpoint that must drop
+  the slot waits for that WAL sender for good. Signs:
+  - `CHECKPOINT` does not return, and the log shows
+    `terminating process … to release replication slot "dbblue_standby"` with nothing
+    after it;
+  - `pg_wal` keeps growing;
+  - the worker logs that the standby is behind and that it is restarting it, then
+    `pg_ctl stop failed`, again and again: a frozen standby cannot act on a stop;
+  - stopping the primary does not finish.
+
+  With no slot limit (`-1`), checkpoints go on, but `pg_wal` grows until the standby
+  answers again or the disk is full. The worker does not kill the standby itself. To
+  release the primary, resume the standby's processes or end them. It is only a read
+  copy: it loses nothing, and runs crash recovery when the worker starts it again.
+
+  ```
+  PID=$(head -1 <standby directory>/postmaster.pid)
+  kill -CONT $PID $(pgrep -P $PID)    # paused with kill -STOP: resume it
+                                      # (with a debugger attached: detach it)
+  kill -KILL $(pgrep -P $PID) $PID    # otherwise: end it
+  ```
+
+  Ending the standby's processes, the walreceiver among them, closes the connection and
+  frees the primary at once. A process waiting on a disk that does not answer ends only
+  once the disk does. Keep the standby on a reliable local disk, and don't leave a
+  debugger attached to a standby process.
+- **Standby log with `logging_collector` off.** The standby's log is normally kept like
+  the primary's: in the same `log_directory` with the collector on (as
+  `dbblue-createcluster` sets it), or next to the primary's log file when the primary
+  logs to a file (Debian's `pg_ctlcluster`), where the same logrotate rule covers it.
+  But with the collector off and the primary logging to the journal or a pipe (a systemd
+  unit that runs `postgres` directly, such as `dbblue@.service`, or Docker), the
+  standby writes its whole log, including every query it logs, to
+  `<data directory>_standby.log`. Nothing rotates that file, as with any server started
+  with `pg_ctl -l`, and it is on the data disk. If you turn the collector off, add a
+  logrotate rule for it, for example `/etc/logrotate.d/dbblue-standby`:
+
+  ```
+  /var/lib/dbblue/clusters/*_standby.log {
+      su dbblue dbblue
+      weekly
+      rotate 4
+      copytruncate
+      compress
+      missingok
+      notifempty
+  }
+  ```
+
+  `copytruncate` is needed, as the standby keeps the file open.

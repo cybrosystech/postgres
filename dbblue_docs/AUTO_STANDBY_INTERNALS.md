@@ -671,7 +671,8 @@ LAG CHECK, first, for BEHIND, STALLED and DISCONNECTED:
 
 CAUGHT_UP or BEHIND:
     stalled_since = 0
-    if (fenced && CAUGHT_UP):
+    if (fenced && CAUGHT_UP
+        && fenced for ≥ DBBLUE_STANDBY_MIN_FENCE_MS (2 min)):
         LOG "has caught up ..., restarting it to accept connections again"
         return true                               // → unfence
     return false
@@ -723,6 +724,9 @@ far behind (a quiet database).
 
 - Each arrow is a **restart** (`stop_standby()` then the start path), so open replica
   connections are dropped.
+- The way back to OPEN also waits until the standby has been fenced for at least
+  `DBBLUE_STANDBY_MIN_FENCE_MS` (2 minutes), counted from the first tick that sees it
+  fenced, so that writes in waves do not restart it in every lull.
 - A disconnected fenced standby **stays fenced** until it can stream again.
 - A restart often fixes a stall by itself: a replay paused with `pg_wal_replay_pause()`
   does not survive a restart.
@@ -1174,6 +1178,7 @@ All at the top of `dbblue_create_standby.c`.
 | `DBBLUE_STANDBY_STALL_MS` | 60 s | stall/disconnect fence; idle-slot xmin release |
 | `DBBLUE_STANDBY_LAG_MS` | 10 s | how long a standby must stay over `max_lag` before it is fenced |
 | `DBBLUE_STANDBY_UNSTREAMED_LAG_MS` | 30 s | the same for a standby that does not stream, measured from the slot |
+| `DBBLUE_STANDBY_MIN_FENCE_MS` | 2 min | how long a fenced standby stays fenced at least before it is let back in |
 | `DBBLUE_STANDBY_SLOT_RELEASE_MS` | 5 s | wait for slot release before drop |
 | `DBBLUE_STANDBY_STOP_WAIT_MS` | 60 s | shutdown wait for the standby |
 | `DBBLUE_STANDBY_OUTPUT_LINES` / `_LINE_MAX` / `_SCAN` | 5 / 512 B / 64 KB | failure excerpt |
@@ -1408,3 +1413,4 @@ operator-facing limitations (same host only, no tablespaces, and so on) are in
 | A **`SIGQUIT` right after `fork()`** in `run_command()` is not passed to the new command. | The postmaster crashes in the microseconds between `fork()` and setting `command_pgid`. | `pg_basebackup` or `pg_ctl` keeps running unsupervised. | A microsecond window, only during a crash. |
 | `standby_apply_lsn()` reads the **walsender's PID outside the slot lock**. | That walsender exits and another reuses its slot at that moment. | One check reads another standby's replay position. | PostgreSQL's own views read it the same way; the next check is right. |
 | An **unreadable `postgresql.auto.conf`** on the standby reads as "limits not set". | `standby_limits_behind()` can't open the file (too many open files, say). | One unnecessary restart of the standby. | Needs a failure to open a small file; the restart is harmless. |
+| A **frozen standby** is never killed: `stop_standby()` and `stop_standby_at_shutdown()` only ask for a fast shutdown, and give up after 60 s. | The standby's processes are stopped (`kill -STOP`, a debugger) or stuck on a separate mount that hangs, while the primary writes. | The primary's WAL sender blocks writing to it; the checkpoint that must invalidate the slot past `max_slot_wal_keep_size` waits for it for good, `pg_wal` grows, and the primary cannot stop. The operator resumes or kills the standby by hand (see [AUTO_STANDBY.md](AUTO_STANDBY.md), Known limitations). | Very rare with Odoo, where the standby normally shares the primary's host and disk (review finding SBY-N2, December 2026). The fix, tested: when a fast stop has waited its whole 60 s, SIGKILL the standby's children (each is its own process group, so found by parent PID in `/proc`) and then its postmaster. |

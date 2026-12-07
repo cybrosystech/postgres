@@ -1,0 +1,1148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DBblue Phase 1 Feature Guide</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=block" rel="stylesheet">
+<style>
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/files/inter-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/files/inter-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/files/inter-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/files/inter-latin-700-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 800; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/inter@5.0.18/files/inter-latin-800-normal.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.0.20/files/jetbrains-mono-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 500; font-display: block; src: url('https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.0.20/files/jetbrains-mono-latin-500-normal.woff2') format('woff2'); }
+
+
+:root {
+  --navy: #0a1a33;
+  --navy-2: #10284d;
+  --blue: #1d64e0;
+  --blue-d: #1550b8;
+  --blue-50: #eef4ff;
+  --blue-100: #dbe7ff;
+  --ink: #15233b;
+  --body: #2c3a50;
+  --muted: #5d6c83;
+  --line: #e2e8f1;
+  --panel: #f6f9fd;
+  --green: #0b8a5f;
+  --green-50: #e6f6ef;
+  --amber: #a5620b;
+  --amber-50: #fdf3e2;
+  --violet: #5b3fd1;
+  --violet-50: #f0ecff;
+}
+
+@page {
+  size: A4;
+  margin: 13mm 14mm 15mm 14mm;
+  @bottom-left {
+    content: "DBblue \00B7  Phase 1 Feature Guide";
+    font: 400 7.5pt 'Inter', sans-serif;
+    color: #8a97ab;
+    letter-spacing: 0.02em;
+  }
+  @bottom-right {
+    content: counter(page);
+    font: 600 7.5pt 'Inter', sans-serif;
+    color: #8a97ab;
+  }
+}
+@page cover {
+  margin: 0;
+  @bottom-left { content: none; }
+  @bottom-right { content: none; }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body {
+  margin: 0;
+  font-family: 'Inter', 'Ubuntu', 'DejaVu Sans', sans-serif;
+  font-size: 9pt;
+  line-height: 1.45;
+  color: var(--body);
+  background: #fff;
+  font-feature-settings: "cv11", "ss01";
+}
+code, pre { font-family: 'JetBrains Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace; font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+h1, h2, h3, h4 { color: var(--ink); margin: 0; font-weight: 700; letter-spacing: -0.01em; }
+p { margin: 0 0 6pt; }
+a { color: var(--blue); text-decoration: none; }
+
+/* ---------- Cover ---------- */
+.cover {
+  page: cover;
+  height: 297mm;
+  width: 210mm;
+  position: relative;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 85% 18%, rgba(61,132,255,0.55) 0, rgba(61,132,255,0) 42%),
+    radial-gradient(circle at 10% 95%, rgba(29,100,224,0.45) 0, rgba(29,100,224,0) 45%),
+    linear-gradient(160deg, var(--navy) 0%, var(--navy-2) 60%, #0d3270 100%);
+  color: #fff;
+  padding: 26mm 20mm 20mm;
+  break-after: page;
+  display: flex;
+  flex-direction: column;
+}
+.cover .grid-lines {
+  position: absolute; inset: 0;
+  background-image:
+    linear-gradient(rgba(255,255,255,0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,0.045) 1px, transparent 1px);
+  background-size: 12mm 12mm;
+  mask-image: linear-gradient(180deg, rgba(0,0,0,0.9), rgba(0,0,0,0.15));
+}
+.cover > * { position: relative; }
+.brand { display: flex; align-items: center; gap: 10pt; }
+.brand .mark {
+  width: 34pt; height: 34pt; border-radius: 9pt;
+  background: linear-gradient(140deg, #4f8dff, #1d64e0 55%, #1442a0);
+  box-shadow: 0 6pt 18pt rgba(29,100,224,0.45), inset 0 1pt 0 rgba(255,255,255,0.35);
+  display: grid; place-items: center;
+}
+.brand .mark svg { width: 20pt; height: 20pt; }
+.brand .word { font-size: 19pt; font-weight: 800; letter-spacing: -0.02em; }
+.brand .word span { color: #7fb0ff; }
+.cover .eyebrow {
+  margin-top: 46mm;
+  font-size: 9pt; font-weight: 600; letter-spacing: 0.18em; text-transform: uppercase;
+  color: #8fb8ff;
+}
+.cover h1 {
+  color: #fff; font-size: 40pt; line-height: 1.05; font-weight: 800; letter-spacing: -0.035em;
+  margin-top: 8pt;
+}
+.cover h1 .accent { color: #8fb8ff; }
+.cover .lede {
+  margin-top: 14pt; max-width: 135mm;
+  font-size: 12.5pt; line-height: 1.5; color: #c9d8f2; font-weight: 400;
+}
+.cover .stats {
+  margin-top: auto;
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 0;
+  border-top: 1px solid rgba(255,255,255,0.16);
+  padding-top: 14pt;
+}
+.cover .stat { padding-right: 10pt; }
+.cover .stat + .stat { border-left: 1px solid rgba(255,255,255,0.12); padding-left: 12pt; }
+.cover .stat b { display: block; font-size: 22pt; font-weight: 800; color: #fff; letter-spacing: -0.02em; line-height: 1.1; }
+.cover .stat span { display: block; font-size: 8pt; color: #a9bfe3; margin-top: 3pt; line-height: 1.35; }
+.cover .foot {
+  margin-top: 14pt; display: flex; justify-content: space-between;
+  font-size: 8pt; color: #8aa3cc;
+}
+
+/* ---------- Generic page sections ---------- */
+.page-break { break-before: page; }
+.kicker {
+  font-size: 7.8pt; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--blue);
+}
+h2.title { font-size: 18pt; letter-spacing: -0.025em; margin: 3pt 0 6pt; line-height: 1.15; }
+.intro { font-size: 9.8pt; line-height: 1.5; color: var(--body); max-width: 165mm; }
+
+.pillars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8pt; margin: 9pt 0 10pt; }
+.pillar {
+  border: 1px solid var(--line); border-radius: 8pt; padding: 8pt 10pt;
+  background: linear-gradient(180deg, #fff, var(--panel));
+}
+.pillar .ic {
+  width: 18pt; height: 18pt; border-radius: 5pt; background: var(--blue-50);
+  display: grid; place-items: center; margin-bottom: 4pt;
+}
+.pillar .ic svg { width: 12pt; height: 12pt; stroke: var(--blue); }
+.pillar h4 { font-size: 9.6pt; margin-bottom: 3pt; }
+.pillar p { font-size: 8pt; color: var(--muted); margin: 0; line-height: 1.45; }
+
+/* ---------- At a glance table ---------- */
+table.glance { width: 100%; border-collapse: collapse; font-size: 8.1pt; }
+table.glance th {
+  text-align: left; font-size: 7.2pt; text-transform: uppercase; letter-spacing: 0.1em;
+  color: var(--muted); font-weight: 700; padding: 0 8pt 5pt; border-bottom: 1.5px solid var(--ink);
+}
+table.glance td { padding: 2.1pt 7pt; border-bottom: 1px solid var(--line); vertical-align: middle; }
+table.glance tr.group td {
+  padding-top: 5pt; padding-bottom: 1pt; border-bottom: none;
+  font-size: 7.4pt; font-weight: 700; color: var(--blue); text-transform: uppercase; letter-spacing: 0.12em;
+}
+table.glance td.f { font-weight: 600; color: var(--ink); white-space: nowrap; }
+table.glance td.n { color: var(--muted); width: 18pt; font-variant-numeric: tabular-nums; }
+table.glance td.d { white-space: nowrap; width: 1%; }
+table.glance tr { break-inside: avoid; }
+
+.badge {
+  display: inline-block; font-size: 6.9pt; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 2pt 6pt; border-radius: 20pt; line-height: 1.3; white-space: nowrap;
+}
+.badge.on { background: var(--green-50); color: var(--green); }
+.badge.opt { background: var(--blue-50); color: var(--blue-d); }
+.badge.exp { background: var(--amber-50); color: var(--amber); }
+.badge.ext { background: var(--violet-50); color: var(--violet); }
+
+/* ---------- Section divider ---------- */
+.section-head {
+  margin-top: 4pt;
+  border-radius: 10pt;
+  padding: 11pt 14pt 10pt;
+  background: linear-gradient(135deg, var(--navy) 0%, #12336a 100%);
+  color: #fff; margin-bottom: 9pt;
+  position: relative; overflow: hidden;
+}
+.section-head::after {
+  content: ""; position: absolute; right: -30pt; top: -40pt; width: 160pt; height: 160pt;
+  border-radius: 50%; background: radial-gradient(circle, rgba(79,141,255,0.45), rgba(79,141,255,0) 70%);
+}
+.section-head .kicker { color: #8fb8ff; }
+.section-head h2 { color: #fff; font-size: 15.5pt; margin-top: 3pt; letter-spacing: -0.02em; }
+.section-head p { color: #c4d4ee; margin: 3pt 0 0; font-size: 8.8pt; max-width: 150mm; }
+
+/* ---------- Feature card ---------- */
+.feature {
+  border: 1px solid var(--line);
+  border-radius: 9pt;
+  padding: 10pt 12pt 9pt;
+  margin-bottom: 8pt;
+  break-inside: avoid;
+  background: #fff;
+}
+.feature > header { display: flex; align-items: flex-start; gap: 9pt; margin-bottom: 6pt; }
+.feature .num {
+  flex: none; width: 24pt; height: 24pt; border-radius: 7pt;
+  background: var(--blue); color: #fff; font-weight: 800; font-size: 9pt;
+  display: grid; place-items: center; font-variant-numeric: tabular-nums;
+}
+.feature .titles { flex: 1; }
+.feature h3 { font-size: 12pt; line-height: 1.2; letter-spacing: -0.015em; }
+.feature .tagline { font-size: 8.7pt; color: var(--muted); margin: 1.5pt 0 0; line-height: 1.35; }
+.feature .badges { display: flex; gap: 4pt; flex: none; margin-top: 2pt; }
+
+.cols { display: grid; grid-template-columns: 1fr 1.1fr; gap: 14pt; }
+.feature h4 {
+  font-size: 7.3pt; text-transform: uppercase; letter-spacing: 0.12em; color: var(--blue);
+  margin: 0 0 4pt; font-weight: 700;
+}
+.feature p { font-size: 8.4pt; line-height: 1.42; margin-bottom: 0; }
+.feature ul { margin: 0; padding-left: 0; list-style: none; }
+.feature li { position: relative; padding-left: 10pt; margin-bottom: 2pt; font-size: 8.3pt; line-height: 1.38; }
+.feature li::before {
+  content: ""; position: absolute; left: 1pt; top: 4.6pt; width: 4pt; height: 4pt; border-radius: 50%;
+  background: var(--blue);
+}
+.feature .use { margin-top: 6pt; }
+pre {
+  margin: 0; padding: 6pt 9pt;
+  background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--blue);
+  border-radius: 5pt; font-size: 7.3pt; line-height: 1.42; color: #1b2a44;
+  white-space: pre-wrap; word-break: break-word;
+}
+pre .c { color: #7a879b; }
+pre .k { color: var(--blue-d); font-weight: 500; }
+pre .s { color: #0b7a55; }
+code { font-size: 0.9em; background: var(--blue-50); color: #17407f; padding: 0.5pt 3pt; border-radius: 3pt; }
+pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+.note {
+  margin-top: 6pt; font-size: 8pt; color: var(--muted); line-height: 1.4;
+  padding-top: 5pt; border-top: 1px dashed var(--line);
+}
+.note b { color: var(--ink); font-weight: 600; }
+.split { display: grid; grid-template-columns: 1fr 1fr; gap: 10pt; margin-top: 8pt; }
+
+/* ---------- Closing ---------- */
+.closing { break-before: page; }
+.callout {
+  border-radius: 10pt; padding: 14pt 16pt; background: var(--blue-50); border: 1px solid var(--blue-100);
+  margin: 10pt 0 12pt;
+}
+.callout h3 { font-size: 12pt; margin-bottom: 5pt; }
+.facts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8pt 14pt; margin-top: 10pt; }
+.fact { display: flex; gap: 8pt; align-items: flex-start; }
+.fact .tick {
+  flex: none; width: 14pt; height: 14pt; border-radius: 50%; background: var(--green-50);
+  display: grid; place-items: center; margin-top: 1pt;
+}
+.fact .tick svg { width: 8pt; height: 8pt; stroke: var(--green); }
+.fact p { margin: 0; font-size: 8.9pt; }
+.fact b { color: var(--ink); }
+
+.keep { break-inside: avoid; }
+.section-gap { height: 6pt; }
+table.mini { width: 100%; border-collapse: collapse; font-size: 8.3pt; margin-top: 2pt; }
+table.mini th { text-align: left; font-size: 7pt; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); padding: 0 6pt 4pt 0; border-bottom: 1px solid var(--line); font-weight: 700; }
+table.mini td { padding: 4pt 6pt 4pt 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.mini td:first-child { white-space: nowrap; }
+table.mini td.old { color: var(--muted); white-space: nowrap; }
+.legend { display: flex; flex-wrap: wrap; gap: 6pt 14pt; margin-top: 7pt; font-size: 7.8pt; color: var(--muted); align-items: center; }
+.legend span.badge { margin-right: 3pt; }
+pre .p { color: #7a879b; user-select: none; }
+pre .o { color: #3d5a80; }
+
+/* measuring mode (screen only): body at print content width */
+html.measure body { width: 182mm; }
+
+.stack { margin-top: 10pt; }
+.stack h4 { margin: 10pt 0 5pt; }
+.stack pre { font-size: 7.8pt; padding: 8pt 11pt; }
+
+</style>
+</head>
+<body>
+<!-- ===================== COVER ===================== -->
+<section class="cover">
+  <div class="grid-lines"></div>
+  <div class="brand">
+    <div class="mark">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.8"/><path d="M4.5 5.5v6.5c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8V5.5"/><path d="M4.5 12v6.5c0 1.6 3.4 2.8 7.5 2.8s7.5-1.2 7.5-2.8V12"/></svg>
+    </div>
+    <div class="word">DB<span>blue</span></div>
+  </div>
+
+  <div class="eyebrow">Phase 1 &nbsp;·&nbsp; Feature Guide</div>
+  <h1>The PostgreSQL that <span class="accent">tunes, protects and maintains itself.</span></h1>
+  <p class="lede">DBblue is built on PostgreSQL&nbsp;19 and made for business applications such as Odoo. It keeps everything you rely on in PostgreSQL and adds 20 features that make your database quicker to set up, safer to run and easier to look after.</p>
+
+  <div class="stats">
+    <div class="stat"><b>20</b><span>features in the Phase&nbsp;1 release</span></div>
+    <div class="stat"><b>PG&nbsp;19</b><span>PostgreSQL at its core: same SQL, drivers and tools</span></div>
+    <div class="stat"><b>0</b><span>changes to your application code</span></div>
+    <div class="stat"><b>Opt-in</b><span>every automation stays off until you switch it on</span></div>
+  </div>
+  <div class="foot"><span>Phase 1 release &nbsp;·&nbsp; November 2026</span><span>Feature overview</span></div>
+</section>
+
+<!-- ===================== OVERVIEW ===================== -->
+<section>
+  <div class="kicker">Overview</div>
+  <h2 class="title">Everything PostgreSQL does, plus the work your team does by hand today</h2>
+  <p class="intro">Running PostgreSQL in production usually means hand-tuning settings, scripting backups, building replicas, hunting for missing indexes and cleaning up bloated tables. DBblue does this work inside the database, and because it is PostgreSQL&nbsp;19 at its core, your SQL, drivers and tools keep working as they are.</p>
+
+  <div class="pillars">
+    <div class="pillar">
+      <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div>
+      <h4>Ready on day one</h4>
+      <p>Install-time tuning sizes memory, parallel query and storage settings for your server, and production defaults are already in place.</p>
+    </div>
+    <div class="pillar">
+      <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="5"/><circle cx="16" cy="12" r="2.6"/></svg></div>
+      <h4>You stay in control</h4>
+      <p>Every automation is off until you switch it on, with a single setting, for the databases, roles or tables you choose.</p>
+    </div>
+    <div class="pillar">
+      <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg></div>
+      <h4>Stays out of the way</h4>
+      <p>Background work builds indexes and rewrites tables online, pauses for long transactions and gives way when your application needs a table.</p>
+    </div>
+  </div>
+
+  <div class="kicker" style="margin-bottom:6pt">At a glance</div>
+  <table class="glance">
+    <thead><tr><th></th><th>Feature</th><th>What you get</th><th>Default</th></tr></thead>
+    <tbody>
+      <tr class="group"><td colspan="4">Ready from the first install</td></tr>
+      <tr><td class="n">01</td><td class="f">Automatic tuning at install</td><td>Memory, parallel query and disk settings sized for your server</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">02</td><td class="f">Fast parallel restore</td><td>pg_restore uses the available CPUs without being told</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">03</td><td class="f">Built-in Unicode locale</td><td>Fast C.UTF-8 collation for new databases, independent of the OS</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">04</td><td class="f">Production-ready defaults</td><td>Compressed WAL, steadier response times, query statistics</td><td class="d"><span class="badge on">On</span></td></tr>
+
+      <tr class="group"><td colspan="4">Protect your data</td></tr>
+      <tr><td class="n">05</td><td class="f">Automatic backups</td><td>Scheduled, rotated, space-aware backups with a history table</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">06</td><td class="f">Built-in read replica</td><td>A streaming standby on the same server, built and watched for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">07</td><td class="f">Dedicated audit log</td><td>Who changed which row, with before and after values</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">08</td><td class="f">Safe mode</td><td>Stops UPDATE and DELETE statements that would change every row</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+
+      <tr class="group"><td colspan="4">A database that maintains itself</td></tr>
+      <tr><td class="n">09</td><td class="f">Index advisor</td><td>Finds the indexes your expensive, frequent queries are missing</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">10</td><td class="f">Automatic BRIN indexes</td><td>Small, fast date-range indexes on large tables, made for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">11</td><td class="f">Automatic repack</td><td>Shrinks bloated tables online and gives the disk space back</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">12</td><td class="f">Fillfactor map</td><td>Room for fast updates, set by table or Odoo model name</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+
+      <tr class="group"><td colspan="4">Speed and insight</td></tr>
+      <tr><td class="n">13</td><td class="f">AutoPrepare</td><td>Repeated queries reuse a saved plan, with no code changes</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">14</td><td class="f">Fast bulk load</td><td>Quicker CREATE TABLE AS and materialized view builds</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">15</td><td class="f">Columnar engine</td><td>An in-memory column store for analytic reports</td><td class="d"><span class="badge exp">Experimental</span></td></tr>
+      <tr><td class="n">16</td><td class="f">Wait sampling</td><td>A 7-day record of what every session was waiting on</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+
+      <tr class="group"><td colspan="4">Scale and modern data</td></tr>
+      <tr><td class="n">17</td><td class="f">Global unique indexes</td><td>UNIQUE and PRIMARY KEY constraints across every partition</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">18</td><td class="f">In-place partitioning</td><td>Turn a large live table into date partitions in one call</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+      <tr><td class="n">19</td><td class="f">Vector search</td><td>pgvector 0.8.7 for AI embeddings and similarity search</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+      <tr><td class="n">20</td><td class="f">Accent-insensitive search</td><td>unaccent 1.2, usable in indexes without a superuser step</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+    </tbody>
+  </table>
+  <div class="legend">
+    <div><span class="badge on">On</span> active by default</div>
+    <div><span class="badge opt">Switch on</span> one setting turns it on</div>
+    <div><span class="badge ext">Extension</span> included; enable with CREATE EXTENSION</div>
+    <div><span class="badge exp">Experimental</span> included for evaluation</div>
+  </div>
+</section>
+
+<!-- ===================== GROUP 1 ===================== -->
+<div class="page-break"></div>
+<div class="section-head">
+  <div class="kicker">Part 1</div>
+  <h2>Ready from the first install</h2>
+  <p>These features are active the moment DBblue is installed. There is nothing to configure.</p>
+</div>
+
+<section class="feature">
+  <header>
+    <div class="num">01</div>
+    <div class="titles"><h3>Automatic tuning at install</h3><p class="tagline">The server is sized for your hardware from the start, instead of PostgreSQL's one-size-fits-all defaults.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Stock PostgreSQL starts with 128&nbsp;MB of shared memory and 4&nbsp;MB of working memory on any machine. When DBblue creates a new cluster, it detects the server's RAM, CPU count and disk type, honours a container's memory limit, CPU quota and CPU pinning (<code>docker run --cpuset-cpus</code>), and writes settings sized for that machine.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Memory: 25% of RAM for shared buffers, 75% assumed for cache, working memory sized for your connection count</li>
+        <li>Parallel query workers sized to the CPUs the server may use, including a container's CPU quota or pinning</li>
+        <li>SSD or HDD detected from the disk holding the data, with planner costs to match</li>
+        <li>WAL sized for smooth checkpoints, and the shared memory size is tested before it is written, falling back to the standard size if the system refuses it</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="p">$</span> initdb -D /var/lib/dbblue/data
+<span class="o">auto-tune: detected 30843 MB RAM, 16 CPU(s), storage=ssd (nvme0n1p3)
+auto-tune: probing "shared_buffers" = 7680MB ... ok</span>
+
+<span class="c"># to keep stock PostgreSQL values instead:</span>
+<span class="p">$</span> initdb --no-auto-tune -D /var/lib/dbblue/data</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> tuning runs once, when the cluster is created, and any value you pass with <code>-c</code> takes priority. If you later move to different hardware, adjust the settings in postgresql.conf.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">02</div>
+    <div class="titles"><h3>Fast parallel restore</h3><p class="tagline">pg_restore puts the available CPUs to work without being asked.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Stock pg_restore uses a single job unless you pass <code>-j</code>. DBblue's pg_restore chooses a parallel job count by itself, from the CPUs it may use (up to 8) and the free connection slots on the server, so large databases restore sooner.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Honours CPU affinity and container CPU quotas</li>
+        <li>Uses at most half of the free connections, so your application can still connect</li>
+        <li>If a job cannot connect, the restore continues with the others instead of failing halfway</li>
+        <li>pg_dump on DBblue leaves out DBblue's own housekeeping tables, so a database owner's dump restores cleanly</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="p">$</span> createdb odoo_restored
+<span class="p">$</span> pg_restore -d odoo_restored odoo_prod_20261126T020000Z.dump
+<span class="o">pg_restore: restoring with 8 parallel jobs; use -j/--jobs to choose a different number</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> an explicit <code>-j</code> always wins. Input from a pipe, tar archives, <code>--single-transaction</code> and data-only restores use one job. The job count comes from the CPUs of the machine running pg_restore, so set <code>-j</code> yourself when restoring to a remote server.</p>
+  <p class="note"><b>Odoo backups:</b> the speedup applies when <code>pg_restore</code> reads a custom-format file: Odoo's "pg_dump custom format" backups, DBblue's automatic backups (feature 05), or your own <code>pg_dump -Fc</code>. Odoo's default zip backup holds plain SQL, which Odoo restores with <code>psql</code>, so it does not restore any faster. A large restore through Odoo's database manager can also be cut off by Odoo's <code>limit_time_real</code> (120&nbsp;s by default): restore large databases from the terminal with <code>pg_restore</code> and copy the filestore, as described under "Restoring for Odoo" in feature 05.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">03</div>
+    <div class="titles"><h3>Built-in Unicode locale for new databases</h3><p class="tagline">New databases use PostgreSQL's built-in C.UTF-8 collation instead of one borrowed from the operating system.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>A <code>CREATE DATABASE</code> without locale options, including the form Odoo's database manager uses, gets UTF-8 encoding with the built-in C.UTF-8 locale. Text comparison no longer depends on the operating system's locale library.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Byte-order comparison sorts considerably faster than a language locale</li>
+        <li>An operating-system upgrade cannot change the sort order under your text indexes</li>
+        <li>Dumps restore the same way on any host running PostgreSQL 17 or later</li>
+        <li>Unicode-aware upper- and lower-case conversion</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>CREATE DATABASE odoo_prod;                 <span class="c">-- UTF-8 with the built-in C.UTF-8 locale</span>
+
+SET dbblue_default_builtin_locale = off;   <span class="c">-- opt out for this session,</span>
+                                           <span class="c">-- or name a LOCALE in CREATE DATABASE</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> text sorts by Unicode code point rather than by language rules, so, for example, capital letters sort before lower-case ones. A plain <code>CREATE DATABASE</code> is copied from template0, and DBblue warns that objects you added to template1 are not included.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">04</div>
+    <div class="titles"><h3>Production-ready defaults</h3><p class="tagline">Settings that experienced PostgreSQL teams change on day one are already changed.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <table class="mini">
+    <thead><tr><th>Setting</th><th>DBblue</th><th>Stock</th><th>Why it helps</th></tr></thead>
+    <tbody>
+      <tr><td><code>wal_compression</code></td><td><b>lz4</b></td><td class="old">off</td><td>Compresses full-page images in the write-ahead log: less WAL to write to disk, archive and send to replicas</td></tr>
+      <tr><td><code>jit</code></td><td><b>off</b></td><td class="old">on up to PostgreSQL 18</td><td>No compile pauses on short business queries, so response times are steadier</td></tr>
+      <tr><td><code>max_worker_processes</code></td><td><b>20</b></td><td class="old">8</td><td>Room for parallel query alongside DBblue's background workers; the server warns if too few slots are free</td></tr>
+      <tr><td><code>shared_preload_libraries</code></td><td><b>pg_stat_statements, hypopg</b></td><td class="old">empty</td><td>Query statistics from day one, and what the index advisor (feature 09) needs</td></tr>
+    </tbody>
+  </table>
+  <p class="note"><b>Good to know:</b> these are ordinary PostgreSQL settings, and you can change any of them in postgresql.conf. PostgreSQL 19 itself also turns <code>jit</code> off by default. DBblue packages are built without LLVM, so <code>jit</code> cannot be turned on.</p>
+</section>
+
+<!-- ===================== GROUP 2 ===================== -->
+<div class="page-break"></div>
+<div class="section-head">
+  <div class="kicker">Part 2</div>
+  <h2>Protect your data</h2>
+  <p>Backups, a read replica, a full change history and a guard against costly mistakes, all built into the server.</p>
+</div>
+
+<section class="feature">
+  <header>
+    <div class="num">05</div>
+    <div class="titles"><h3>Automatic backups</h3><p class="tagline">Scheduled backups with rotation, free-space checks and a history you can query. No cron jobs, no scripts.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>A built-in worker takes a backup (pg_dump, custom format) of each database you list, once per interval (daily by default), and keeps the newest seven. Each backup, and each failure, is recorded in a table with its file, size and any error; a run that another session stops (for example Odoo dropping the database) or that is skipped (backup folder missing) is only logged. If five runs in a row are stopped, for example by an integration that keeps altering a table, the log warns that the database is not being backed up.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>A <code>.dump</code> file is always complete: backups are written to a <code>.partial</code> file and renamed only when finished</li>
+        <li>Checks free disk space before starting, and stops a backup cleanly if space runs low</li>
+        <li>Rotation never deletes files it did not create</li>
+        <li>Failed backups are retried automatically</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="c"># postgresql.conf — the directory must exist and belong to the server's OS user</span>
+<span class="c"># pg_hba.conf must let that OS user connect locally with peer or trust: no password is sent</span>
+dbblue_backup_enabled   = on
+dbblue_backup_directory = '/var/backups/dbblue'
+dbblue_backup_databases = 'odoo_prod'      <span class="c"># daily; newest 7 kept (both adjustable)</span>
+
+<span class="c">-- after one restart, in the postgres database:</span>
+SELECT database_name, status, backup_started_at, pg_size_pretty(file_size_bytes) AS size
+FROM dbblue.dbblue_backup_history ORDER BY backup_started_at DESC LIMIT 10;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> these are per-database backups made with <code>pg_dump -Fc</code>, named like <code>odoo_prod_20261126T020000Z.dump</code> (the time is UTC). They hold the database only: Odoo's attachments, such as invoice PDFs and images, are files in its filestore on the Odoo server (<code>data_dir/filestore/&lt;database&gt;</code>), so copy that separately on the same schedule, for example with <code>rsync</code>. The backups do not include roles and are not point-in-time recovery. Copy them to another location for disaster recovery.</p>
+  <p class="note"><b>Restoring for Odoo, for example on a new server:</b> create the Odoo role first, with its password. Then, as a superuser, run <code>pg_restore -C -d postgres odoo_prod_20261126T020000Z.dump</code> (the database must not exist yet): <code>-C</code> recreates it owned by the Odoo role and with its own settings, so Odoo lists it and can use it. Restoring into a database made with <code>createdb</code> instead leaves it owned by the superuser, missing from Odoo's database list, and without its settings. Finally, copy the filestore back to <code>data_dir/filestore/odoo_prod</code> on the Odoo server. For a small database, Odoo's Database Manager can also restore the <code>.dump</code> file directly; a large one runs into Odoo's time limit (<code>limit_time_real</code>) there.</p>
+  <p class="note"><b>Dumps that are never rotated:</b> the dumps of a database that is dropped, or removed from <code>dbblue_backup_databases</code>, are kept, as they may be the only copy of its data. This includes a database that Odoo drops and restores under the same name: the restored database is a new one, which keeps its own seven dumps, while the old database's dumps, which may hold work done after the backup you restored, stay as well. The server log lists them, and reminds you once a day, as <code>keeping … backups … that it no longer manages</code>, with <code>from an earlier database named "odoo_prod"</code> for the second case. Delete them by hand once you no longer need them, or they keep using disk space until the free-space check stops all backups.</p>
+  <p class="note"><b>Who can pause backups:</b> besides superusers, members of the <code>pg_write_all_data</code> and <code>pg_maintain</code> roles can lock <code>dbblue.dbblue_backup_history</code>. While such a lock is held in an open transaction, no backups are taken, and a backup that finishes meanwhile is removed because it cannot be recorded; the server log shows <code>canceling statement due to lock timeout</code>. To find the session, run this in the database named by <code>dbblue_backup_database</code> (<code>postgres</code> by default), then end it with <code>pg_terminate_backend(pid)</code>. Grant those roles only to accounts you trust not to keep a long transaction open.</p>
+<pre>SELECT l.pid, a.usename, a.application_name, now() - a.xact_start AS open_for
+FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.relation = 'dbblue.dbblue_backup_history'::regclass AND l.granted;</pre>
+  <p class="note"><b>Backups on a separate disk or network share:</b> set <code>dbblue_backup_directory</code> to a folder <i>inside</i> the mount, such as <code>/mnt/backup/dbblue</code>, not to the mount point <code>/mnt/backup</code> itself. If the disk is ever not mounted, the mount point is just an empty folder on the server's main disk: backups pointed at it would be written there, filling that disk, and would be hidden once the disk is mounted again. A folder inside the mount does not exist while the disk is missing, so no backup is taken and the log says <code>cannot use dbblue_backup_directory … No such file or directory, not backing up</code> until the disk is back.</p>
+  <p class="note"><b>Shutting down during a backup:</b> a smart shutdown (<code>pg_ctl stop -m smart</code>) waits for every client session to end, and the running backup's <code>pg_dump</code> is one, so the server waits for it to finish: up to <code>dbblue_backup_timeout</code> (1 hour by default). No further databases are backed up meanwhile, and they are not recorded as failed. A fast shutdown, the default of <code>pg_ctl stop</code> and of the usual service scripts, stops the backup at once, which is only logged, not recorded as failed; the database is then backed up after the restart.</p>
+  <p class="note"><b>One backup folder per server:</b> never point two running servers at the same <code>dbblue_backup_directory</code>, whether on one machine or on a shared network folder. This includes a promoted standby while the old primary is still running: the standby DBblue builds starts with backups off, and if you turn them on after promoting it, give it a folder of its own first. Two servers sharing a folder can write the same dump file at the same moment, leaving a damaged dump that is recorded as successful, and can delete each other's backups and unfinished dumps.</p>
+  <p class="note"><b>Dumps the history no longer lists:</b> rotation and the daily report of kept backups work from the backup history, which lives in the database named by <code>dbblue_backup_database</code>. After you change <code>dbblue_backup_database</code>, or restore the whole server from a base backup or to a point in time, dumps made before the change, or after the restore point, are no longer in the history: they are never removed and not reported. The same goes for an unfinished <code>.dump.partial</code> file of a database you have since removed from <code>dbblue_backup_databases</code>. After such a change, look in the backup folder for those files and delete the ones you no longer need, or they keep using disk space until the free-space check stops all backups.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">06</div>
+    <div class="titles"><h3>Built-in read replica</h3><p class="tagline">One setting builds and runs a streaming read replica, so reports and list views stop competing with writes.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>DBblue builds a streaming standby on the same server, starts it on a free port and looks after it. It restarts the standby if it stops, rebuilds it if it can no longer catch up, and stops and starts it with the primary. Odoo sends its read-only queries there through <code>db_replica_port</code>.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Refuses connections while more than 64&nbsp;MB behind, so readers never get far-out-of-date data, and reopens once it has caught up</li>
+        <li>Checks disk space before building, and never deletes a directory it did not create</li>
+        <li>Takes half of the primary's memory settings, so both fit on one server</li>
+        <li>Pause it or switch it off at any time with a reload</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER SYSTEM SET dbblue_create_standby = on;
+SELECT pg_reload_conf();
+<span class="c">-- the server log reports the port, e.g. "standby is running on port 5433"</span>
+<span class="c">-- odoo.conf:  db_replica_port = 5433</span>
+SELECT state, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) AS behind
+FROM pg_stat_replication WHERE application_name = 'dbblue_standby';</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> this spreads read load; it is not high availability, because the replica shares the primary's server and disks. It needs about twice the database size in free disk space, and tablespaces can't be used while it is on. Reads can trail the primary by a few milliseconds, so right after a button Odoo may briefly show the old state or say a new record cannot be found; see AUTO_STANDBY.md.</p>
+  <p class="note"><b>Watch the disk:</b> free space is checked only when the replica is built. After that, the replica grows along with the database on the same disk, so each 1&nbsp;GB the database grows uses 2&nbsp;GB, and nothing warns as space runs out. A full disk stops the primary, as on any PostgreSQL server. Keep an eye on free disk space; if it runs low, set <code>dbblue_create_standby = off</code>, which stops the replica growing, and delete its directory to get that space back.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">07</div>
+    <div class="titles"><h3>Dedicated audit log</h3><p class="tagline">Who changed which row, when, from where, and what it was before, recorded in the same transaction.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>List the tables to audit, and DBblue records each insert, update and delete on them, one log row per changed row, with the old and new values as JSON. On Odoo tables it also records the Odoo user behind the change, not only the database role.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Written in the same transaction as the change; a change that can't be audited is rejected, so nothing goes unrecorded</li>
+        <li>Captures every source, including scripts, imports and direct SQL, not just the application</li>
+        <li>No database role is granted permission to change or delete log rows</li>
+        <li>Retention period, column masking for sensitive values, and a changed-columns-only mode</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER SYSTEM SET dbblue_audit_tables    = 'res_partner, account_move';
+ALTER SYSTEM SET dbblue_audit_retention = '1 year';                 <span class="c">-- default: keep everything</span>
+SELECT pg_reload_conf();
+<span class="c">-- Updates and deletes are audited by default. Before adding inserts</span>
+<span class="c">-- (dbblue_audit_operations), read "Restoring a backup" below.</span>
+
+SELECT logged_at, dml_op, odoo_changed_by, client_addr,
+       old_data->>'email' AS old_email, new_data->>'email' AS new_email
+FROM dbblue.dbblue_audit_log
+WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> a TRUNCATE is recorded as one row with the number of rows it removed (when deletes are audited), not row by row, and a TRUNCATE of an empty table is not recorded; schema changes, such as renaming or dropping a table, are not recorded. Old rows are removed on a timer only while <code>dbblue_audit_retention</code> is set server-wide, as above; use <code>ALTER DATABASE … SET</code> to give one database a different retention. The Odoo user is the one Odoo stamps on the row (<code>write_uid</code>) when it changes it through its ORM. For a DELETE, and for a change Odoo makes with plain SQL, such as moving an order to the remaining customer when partners are merged, the Odoo user is left empty, because Odoo does not tell the database who acted; <code>old_data</code> and <code>new_data</code> still show who last edited the record. Foreign and temporary tables are never audited, even if listed; audit a foreign table on the server that stores it. Any user who can connect to the database can read the log, so mask sensitive columns with <code>dbblue_audit_exclude_columns</code>, or run <code>REVOKE SELECT ON dbblue.dbblue_audit_log FROM PUBLIC</code>, which DBblue leaves in place. Odoo's own backup then needs <code>GRANT SELECT ON dbblue.dbblue_audit_log TO</code> the Odoo database role.</p>
+  <p class="note"><b>Per-database settings:</b> a setting made with <code>ALTER DATABASE … SET</code>, such as one database's own excluded columns or retention, is not copied when Odoo duplicates or restores a database, and Odoo's open connections only pick up such a change after Odoo restarts. Set the table list and the excluded columns server-wide (postgresql.conf or <code>ALTER SYSTEM</code>), and re-apply any per-database setting after a copy.</p>
+  <p class="note"><b>Restoring a backup:</b> with insert auditing on (<code>dbblue_audit_operations</code> includes <code>insert</code> or <code>all</code>), a restore records every restored row as an INSERT. To the server a restore is ordinary <code>CREATE TABLE</code> and <code>COPY</code>, so it cannot be told apart from someone loading the same data; with the default, updates and deletes only, a restore records nothing. To keep restores out of the log, leave insert auditing off, or list your production databases in <code>dbblue_audit_database</code>, so that a database restored under a new name is not audited until you add it. For a restore you run as superuser, set <code>PGOPTIONS='-c dbblue_audit_enabled=off'</code>. Do not use insert auditing for databases you restore through Odoo: an Odoo restore leaves the <code>dbblue</code> schema owned by the Odoo role, so the restored rows cannot be audited, those tables are restored empty, and Odoo still reports the restore as successful.</p>
+  <p class="note"><b>After restoring as another role:</b> a restore run by any role other than the bootstrap superuser (normally <code>postgres</code>), including a restore from Odoo's database manager, leaves the <code>dbblue</code> schema and the audit log owned by that role. DBblue then refuses to write to the log, because that role could change or delete audit rows, or add a trigger that would run with superuser rights, so every change to an audited table is refused. Restoring as <code>postgres</code>, or duplicating the database in Odoo, avoids this. Otherwise, as a superuser in the restored database, run <code>ALTER SCHEMA dbblue RENAME TO dbblue_restored;</code> The next audited change creates a new audit log, and the restored history stays in <code>dbblue_restored.dbblue_audit_log</code> as an untrusted copy: read it as the Odoo role, not as a superuser. Do not make <code>postgres</code> the owner of the restored schema or log to go on using it: whoever made the dump may have left a column default, constraint or index expression in it that would then run with superuser rights on every audited change.</p>
+  <p class="note"><b>Renaming or dropping a log in use:</b> if you rename or drop the <code>dbblue</code> schema while the log is in use, for example to archive it and start a new one, do it with Odoo stopped. Otherwise each open Odoo connection that has already written to the log fails its next audited save once, with <code>relation "dbblue.dbblue_audit_log" does not exist</code>. Nothing is lost: the change is rolled back with its audit row, and saving again works and creates the new log. The rename after a restore, above, is not affected, because that log was not in use.</p>
+  <p class="note"><b>Very large values:</b> each audit row stores the old and new row as jsonb, which PostgreSQL limits to about 256 MB. A change to a row larger than that cannot be audited, so it is refused. List very large columns, such as attachments stored in the database, in <code>dbblue_audit_exclude_columns</code>. To avoid copying large unchanged values on every update, turn on <code>dbblue_audit_changed_columns_only</code>.</p>
+  <p class="note"><b>Performance:</b> each audited change also writes a full copy of the old and new row. Normal Odoo use is barely affected, but a large SQL statement on an audited table, such as a migration script during an upgrade, can run several times slower. Audit only the tables you need, and consider <code>dbblue_audit_changed_columns_only</code> for wide tables. With <code>dbblue_audit_retention</code> set, the first audited change in each new connection also starts a short background cleanup of a few milliseconds, which does not delay the change. Odoo reuses its connections, so this is rare with Odoo, but a script that opens a new connection for every change starts one each time.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">08</div>
+    <div class="titles"><h3>Safe mode</h3><p class="tagline">Stops a classic and costly mistake: an UPDATE or DELETE that forgot its WHERE clause.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>With safe mode on, DBblue refuses UPDATE, DELETE and MERGE statements that would change every row of a table: no WHERE clause, one that is always true, such as <code>WHERE 1=1</code>, or one that never mentions the table, like an UPDATE … FROM that forgot its join. Optionally it also refuses TRUNCATE of a table that holds data.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Checked before anything runs, including inside EXPLAIN ANALYZE, CTEs and rules</li>
+        <li>Applies to everyone it is set for, superusers included</li>
+        <li>Turn it on per role, for the people and tools that run ad-hoc SQL</li>
+        <li>Temporary tables are left alone, so scripts can clean up their scratch tables freely</li>
+        <li>Functions and rules can still be created and restored; they are checked when they run</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER ROLE analyst SET dbblue_safe_mode = on;            <span class="c">-- as a superuser; applies from the next login</span>
+ALTER ROLE analyst SET dbblue_safe_mode_truncate = on;   <span class="c">-- optional</span>
+
+DELETE FROM res_partner;
+<span class="o">ERROR:  DELETE requires a WHERE clause because dbblue_safe_mode is enabled</span>
+
+UPDATE res_partner p SET phone = i.phone
+  FROM partner_import i WHERE i.partner_id = 42;   <span class="c">-- forgot: AND p.id = i.partner_id</span>
+<span class="o">ERROR:  UPDATE would change every row of "res_partner" because dbblue_safe_mode is enabled</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> a session that is already open, such as a pgAdmin window left logged in, keeps running without safe mode until it reconnects; check with <code>SHOW dbblue_safe_mode</code> in that session. It guards against mistakes; it is not a security control, and a condition that matches every row without being obviously true still passes. Don't enable it for the Odoo application's own role: Odoo deliberately runs some whole-table updates, for example when it neutralizes a copied database.</p>
+</section>
+
+<!-- ===================== GROUP 3 ===================== -->
+<div class="page-break"></div>
+<div class="section-head">
+  <div class="kicker">Part 3</div>
+  <h2>A database that maintains itself</h2>
+  <p>The routine work a DBA does by hand (finding missing indexes, indexing big tables, reclaiming wasted space) done in the background, safely.</p>
+</div>
+
+<section class="feature">
+  <header>
+    <div class="num">09</div>
+    <div class="titles"><h3>Index advisor</h3><p class="tagline">Finds the indexes your expensive, frequent queries are missing, and gives you the exact statement to create each one.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Once an hour, the advisor takes the most expensive frequent queries from pg_stat_statements and tries candidate indexes as hypothetical indexes, so no real index is built. It records each one that lowers the planner's cost by at least 30%, ranked by the benefit across every query it helps.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Never creates an index by itself; nothing changes until you decide</li>
+        <li>Each suggestion is a ready-to-run <code>CREATE INDEX CONCURRENTLY</code> that doesn't block writes</li>
+        <li>The list stays current: suggestions that stop helping, or that a longer one covers, are removed</li>
+        <li>Plans queries as their original user, so it sees what the application sees</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="c">-- as a superuser</span>
+ALTER DATABASE odoo SET dbblue_auto_index_suggestion_enabled = on;
+
+SELECT table_name, index_columns, round(cost_reduction * 100) AS pct_cheaper,
+       queries_helped, suggested_index
+FROM public.dbblue_index_suggestions
+ORDER BY estimated_benefit DESC LIMIT 10;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> a query is considered once it has run 100 times. Queries run by a superuser are analysed only if that superuser owns the database, so test with the role Odoo connects as, not postgres. Costs are planner estimates, so test an index before relying on it. Only B-tree indexes are suggested, and indexes on partitioned tables can't be built concurrently, so run those in a maintenance window.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">10</div>
+    <div class="titles"><h3>Automatic BRIN indexes</h3><p class="tagline">Date-range filters on big tables get a very small, fast index, created for you.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Odoo stamps every record with <code>create_date</code>, and on large tables those rows sit on disk in date order. DBblue finds these tables and builds a BRIN index on <code>create_date</code>: a fraction of the size of a normal index, it lets date-range queries skip the parts of the table they don't need.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Only for tables of at least 1,000 pages (about 8&nbsp;MB) whose rows closely follow date order</li>
+        <li>Built concurrently, so writes are never blocked; with autosummarize on, autovacuum summarizes each new block range once the next one starts filling</li>
+        <li>Waits while a long transaction, such as an Odoo module upgrade, is running</li>
+        <li>Runs as the database's owner, so Odoo's role can stop it when it owns the database; only tables owned by that owner, or by a role it belongs to, are indexed</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER DATABASE odoo SET dbblue_create_brin = on;   <span class="c">-- as a superuser</span>
+SELECT pg_reload_conf();                           <span class="c">-- optional: start now, not within 5 minutes</span>
+
+SELECT tablename, indexname FROM pg_indexes
+WHERE indexname LIKE '%create_date_brin_idx';</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> only columns named <code>create_date</code> are considered, and a table needs current statistics, which autovacuum keeps up to date. BRIN indexes that already exist on <code>create_date</code> are left as they are.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">11</div>
+    <div class="titles"><h3>Automatic repack</h3><p class="tagline">Tables bloated by heavy updates and deletes are rewritten online, and the disk space comes back.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>VACUUM frees space inside a table but seldom shrinks the files, and VACUUM FULL locks the table for the whole rewrite. For the tables you list, DBblue measures bloat every 5 minutes. When a table, counting the TOAST data where long values such as mail bodies and HTML are kept, is 1.5 times larger than its live rows need, it rewrites it with <code>REPACK (CONCURRENTLY)</code> while your application keeps reading and writing.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Takes an exclusive lock only for the final swap, and waits no more than half a second for it</li>
+        <li>Gives way: if your application waits on a table being repacked, the repack stops and is retried later</li>
+        <li>Checks free disk space first, skips tables held by long transactions, and repacks a table at most once a day</li>
+        <li>Allows for each table's fillfactor; partitioned tables are handled one partition at a time</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="c">-- as a superuser</span>
+ALTER DATABASE odoo SET dbblue_repack_tables  = 'public.account_move_line, public.stock_move';
+ALTER DATABASE odoo SET dbblue_repack_enabled = on;
+
+SELECT table_name, last_repack_at, round(last_bloat_ratio::numeric, 2) AS bloat_before,
+       repack_count
+FROM public.dbblue_repack_history ORDER BY last_repack_at DESC NULLS LAST;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> only the tables you list are repacked, and each needs a primary key. Write names as in SQL: unquoted names are folded to lower case, so double-quote a name with capital letters. While it runs, a repack needs extra disk space about the size of the table's live data and indexes. Bloat is measured on the table together with its TOAST data, not on its indexes. The TOAST data is counted from its first vacuum on, which autovacuum normally runs soon after a table fills up. The history table is created in a database at its first repack, so the query above reports that it does not exist until then. If a database is dropped, for example from Odoo's database manager, while a repack runs in another database, the log can show one <code>FATAL: database <i>N</i> does not exist</code> from a <code>dbblue repack worker</code>, where N is the dropped database's OID. It is harmless: nothing else is affected, and later checks leave that database out. If autovacuum is working on the table when a repack starts, PostgreSQL stops it for the repack, as it does for other maintenance commands, and the log shows <code>ERROR: canceling autovacuum task</code>; autovacuum comes back to the table later. An autovacuum that protects against transaction ID wraparound is never stopped: the repack waits for the next check instead.</p>
+  <p class="note"><b>A transaction left open:</b> a repack starts only after every transaction that has written something, in any database on the server, has finished. Odoo's transactions are short, so this takes seconds. But if someone runs <code>BEGIN; UPDATE &hellip;</code> in psql or pgAdmin and never commits, the repack waits until that transaction ends. Odoo keeps working meanwhile, but PostgreSQL keeps all the WAL written since the repack started, autovacuum skips the table, and no other database is repacked. Read-only sessions do not hold it up. To find the session, look for an old <code>open_for</code>, often in the state <code>idle in transaction</code>. Commit or roll back in that session, or end it with <code>SELECT pg_terminate_backend(<i>pid</i>);</code>. The repack then finishes and the WAL it held is freed.</p>
+<pre style="margin-top: 4pt">SELECT pid, datname, usename, application_name, now() - xact_start AS open_for, state
+FROM pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY xact_start;</pre>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">12</div>
+    <div class="titles"><h3>Fillfactor map</h3><p class="tagline">Reserve room for fast updates in the tables that need it, by table name or Odoo model name.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Heavily updated tables run faster when each page keeps some free space, because PostgreSQL can then update a row in place without touching every index (a HOT update). The fillfactor map gives tables a fillfactor by name when they are created, so you don't have to change any CREATE TABLE statement.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Use Odoo model names (<code>res.partner</code>) or table names (<code>res_partner</code>)</li>
+        <li>Applies to tables created by the application, by restores and by upgrades</li>
+        <li>Partitions created by in-place partitioning (feature 18) get the same value</li>
+        <li>A table that sets its own fillfactor keeps it</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="c"># postgresql.conf, then SELECT pg_reload_conf();</span>
+dbblue_fillfactor_map = 'res.partner:70, stock.move:75, account.move.line:80'
+
+SELECT dbblue_fillfactor_lookup('res.partner');   <span class="c">-- 70</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> the map applies when a table is created. For an existing table, use <code>ALTER TABLE … SET (fillfactor = 70)</code>; the free space appears as pages are rewritten, for example by automatic repack (feature 11).</p>
+</section>
+
+<!-- ===================== GROUP 4 ===================== -->
+<div class="page-break"></div>
+<div class="section-head">
+  <div class="kicker">Part 4</div>
+  <h2>Speed and insight</h2>
+  <p>Less time spent planning queries and loading data, an analytics accelerator to evaluate, and a clear record of where time goes.</p>
+</div>
+
+<section class="feature">
+  <header>
+    <div class="num">13</div>
+    <div class="titles"><h3>AutoPrepare</h3><p class="tagline">Repeated queries reuse a saved plan, with no prepared statements and no code changes.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Applications such as Odoo send SQL with the values written into the text, so PostgreSQL plans the same kind of query again and again. AutoPrepare spots a repeated query shape, turns its values into parameters and keeps the plan, so later runs skip planning.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Works with SQL sent as plain text, the way psycopg2, and therefore Odoo, sends it</li>
+        <li>Every reuse is checked; a query that doesn't match the saved shape exactly is planned normally</li>
+        <li>Saved plans are refreshed automatically after schema or statistics changes</li>
+        <li>Built-in functions show what is cached and the planning time before and after</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER ROLE odoo SET dbblue_autoprepare_enabled = on;   <span class="c">-- as a superuser; applies to new sessions</span>
+
+SELECT pid, hits, promoted, reuse_fallbacks FROM dbblue_autoprepare_stats();
+
+SELECT seen_count, avg_plan_ms_before, avg_plan_ms_after, left(query, 60) AS query
+FROM dbblue_autoprepare_shapes() WHERE state = 'promoted'
+ORDER BY seen_count DESC LIMIT 10;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> SELECT, INSERT, UPDATE, DELETE and MERGE are cached, separately for each connection. As with any reused plan, it can suit very unevenly distributed data less well, so switch it on for the application's role and compare.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">14</div>
+    <div class="titles"><h3>Fast bulk load</h3><p class="tagline">CREATE TABLE AS and materialized view builds write whole pages at once.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>When a command fills a brand-new table (<code>CREATE TABLE AS</code>, <code>CREATE MATERIALIZED VIEW</code> or <code>REFRESH MATERIALIZED VIEW</code>), DBblue can pack the rows into pages in the session's own memory and write them out in batches, instead of inserting them one by one through shared memory.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Crash-safe and replicated: the pages are fully WAL-logged, and tested with crash recovery and standby replay</li>
+        <li>In our tests about twice as fast, with half the WAL: a 3-million-row <code>CREATE TABLE AS</code> took 4.8&nbsp;s instead of 9.7&nbsp;s</li>
+        <li>If a command also writes to its own target, it stops with an error and rolls back instead of loading bad data</li>
+        <li>Falls back to the normal path automatically wherever it can't be used</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>SET dbblue_enable_tableam_multi_insert = on;   <span class="c">-- per session, or ALTER DATABASE … SET</span>
+
+REFRESH MATERIALIZED VIEW my_sales_report;     <span class="c">-- one of your own materialized views</span>
+CREATE TABLE move_lines_2025 AS
+  SELECT * FROM account_move_line WHERE date >= '2025-01-01';</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> stock Odoo has no materialized views and almost no <code>CREATE TABLE AS</code>, so the gain is for your own reports, BI exports and custom modules. It applies to ordinary tables only (not <code>INSERT … SELECT</code> or <code>COPY</code>), and is not used while logical replication is active. Run VACUUM on the new table afterwards so index-only scans can use it.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">15</div>
+    <div class="titles"><h3>Columnar engine</h3><p class="tagline">An in-memory column store for analytic reports over large tables, with results identical to the table's.</p></div>
+    <div class="badges"><span class="badge exp">Experimental</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Register the columns your reports use, and DBblue keeps a compressed, column-oriented copy of them in shared memory. The planner then answers aggregates such as count, sum, average, min and max, including grouped and parallel reports, from the column store.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Results always match the table: any part changed since it was built is read from the table</li>
+        <li>Per-block min/max zone maps skip whole blocks that a date or range filter rules out</li>
+        <li>Count, min and max can come straight from block metadata</li>
+        <li>A background worker rebuilds the store after writes and after a restart</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="c"># postgresql.conf (restart required)</span>
+shared_preload_libraries = 'pg_stat_statements,hypopg,dbblue_columnar'
+dbblue_columnar.enabled  = on
+dbblue_columnar.memory_mb = 2048
+dbblue_columnar.autorefresh_database = 'odoo'
+
+CREATE EXTENSION dbblue_columnar;
+VACUUM (ANALYZE) account_move_line;
+SELECT dbblue_columnar_add('account_move_line', ARRAY['account_id','date','balance']);
+SELECT dbblue_columnar_populate('account_move_line');</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> experimental in Phase 1, and off unless you set it up. It works on ordinary tables, gains most on large ones, and reads recently changed pages from the table until the store is rebuilt.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">16</div>
+    <div class="titles"><h3>Wait sampling</h3><p class="tagline">A record of what every session waited on (locks, disk, CPU), kept for 7 days.</p></div>
+    <div class="badges"><span class="badge opt">Switch on</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>A built-in collector checks every server process 100 times a second and records what it is waiting for (a lock, disk I/O, the client, or nothing because it is running on CPU), along with the query. Results go into ordinary tables, so you can investigate a slowdown after it has happened.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>No extension to install; switch it on with a reload</li>
+        <li>Per-second profiles, plus a history of longer waits with start and end times</li>
+        <li>Linked to pg_stat_statements query IDs, so you can see which queries waited</li>
+        <li>Data older than 7 days is removed automatically</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>ALTER SYSTEM SET dbblue_wait_sampling_enabled = on;
+SELECT pg_reload_conf();
+
+<span class="c">-- in the postgres database: top waits in the last hour</span>
+SELECT coalesce(wait_event_type, 'CPU') AS type,
+       coalesce(wait_event, 'running') AS event, sum(count) AS samples
+FROM dbblue_catalog.wait_profile
+WHERE snapshot_ts > now() - interval '1 hour'
+  AND wait_event_type IS DISTINCT FROM 'Activity'
+  AND wait_event IS DISTINCT FROM 'ClientRead'
+GROUP BY 1, 2 ORDER BY samples DESC LIMIT 10;</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> samples are stored in the <code>postgres</code> database by default, and anyone who can connect to that database can read them.</p>
+</section>
+
+<!-- ===================== GROUP 5 ===================== -->
+<div class="page-break"></div>
+<div class="section-head">
+  <div class="kicker">Part 5</div>
+  <h2>Scale and modern data</h2>
+  <p>Partition large tables without losing your constraints, and bring AI similarity search and accent-insensitive search into the same database.</p>
+</div>
+
+<section class="feature">
+  <header>
+    <div class="num">17</div>
+    <div class="titles"><h3>Global unique indexes</h3><p class="tagline">UNIQUE constraints and primary keys that span every partition, even without the partition column.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>Stock PostgreSQL refuses a UNIQUE or PRIMARY KEY constraint on a partitioned table unless it includes the partition column. DBblue builds it as one global index across all partitions instead, so a table can be partitioned by date and still keep a unique ID or reference. This is what lets Odoo keep its own constraints on partitioned tables.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Automatic: create the constraint as usual and DBblue makes it global, with a notice</li>
+        <li>Works for UNIQUE constraints, unique indexes and primary keys; foreign keys can reference them</li>
+        <li>Can also be requested explicitly with <code>CREATE UNIQUE INDEX GLOBAL</code></li>
+        <li>Shown as GLOBAL in <code>\d</code>, so it is easy to see</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>CREATE TABLE orders (id bigint, ref text, order_date date NOT NULL)
+  PARTITION BY RANGE (order_date);
+
+ALTER TABLE orders ADD PRIMARY KEY (id);                       <span class="c">-- becomes a GLOBAL index</span>
+ALTER TABLE orders ADD CONSTRAINT orders_ref_key UNIQUE (ref);  <span class="c">-- so does this one</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> it applies to B-tree indexes on tables range-partitioned on one column. <code>INSERT … ON CONFLICT</code> can't name a global index as its target. Attaching, detaching or dropping a partition rebuilds the global index.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">18</div>
+    <div class="titles"><h3>In-place partitioning</h3><p class="tagline">Turn a large existing table into date partitions with one call, keeping everything attached to it.</p></div>
+    <div class="badges"><span class="badge ext">Extension</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p><code>dbblue_partition</code> converts an existing table, such as <code>sale_order</code> or <code>account_move_line</code>, to native range partitioning by month or year. It carries over the data, indexes, constraints, foreign keys in both directions, triggers, views, privileges and sequences, and uses the bundled pg_partman to create partitions ahead of time.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Estimate first: it predicts how long the conversion takes and how long the table stays locked, without blocking anything</li>
+        <li>Accepts Odoo model names such as <code>'sale.order'</code></li>
+        <li>The primary key stays unique across all partitions as a global index (feature 17)</li>
+        <li>Progress can be checked at any time, and the conversion can be undone while the original table is kept</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>CREATE EXTENSION dbblue_partition CASCADE;   <span class="c">-- also installs pg_partman</span>
+
+SELECT estimated_seconds, table_locked_seconds, notes
+FROM dbblue_partition_estimate('sale.order', 'create_date', '1 month');
+
+CALL dbblue_partition_model('sale.order', 'create_date', '1 month');
+SELECT * FROM dbblue_partition_status('sale.order');</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> by default the table is locked for the whole conversion, so plan it for a quiet period. The table needs a primary key and a date column with no empty values. Other UNIQUE constraints that don't include the date column become per-partition.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">19</div>
+    <div class="titles"><h3>Vector search (pgvector 0.8.7)</h3><p class="tagline">Store AI embeddings next to your business data and search them by similarity.</p></div>
+    <div class="badges"><span class="badge ext">Extension</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>pgvector adds a <code>vector</code> column type and fast nearest-neighbour indexes (HNSW and IVFFlat). Use it for semantic search, product recommendations or document matching, with no separate vector database to run and keep in sync.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Version 0.8.7 of the widely used pgvector extension</li>
+        <li>Cosine, Euclidean (L2), inner-product and L1 distance; half-precision and sparse vectors</li>
+        <li>Built without CPU-specific instructions, so the same package runs on older processors</li>
+        <li>Indexes vectors of up to 2,000 dimensions</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>CREATE EXTENSION vector;
+CREATE TABLE docs (id bigserial PRIMARY KEY, body text, embedding vector(1536));
+CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops);
+
+SELECT id, body FROM docs
+ORDER BY embedding &lt;=&gt; $1 LIMIT 5;   <span class="c">-- $1 = the search text's embedding</span></pre>
+  </div>
+  <p class="note"><b>Good to know:</b> a superuser creates the extension once in each database that uses it.</p>
+</section>
+
+<section class="feature">
+  <header>
+    <div class="num">20</div>
+    <div class="titles"><h3>Accent-insensitive search (unaccent 1.2)</h3><p class="tagline">Search for “Jose” and find “José”, with an index to make it fast.</p></div>
+    <div class="badges"><span class="badge ext">Extension</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p><code>unaccent</code> removes accents from text. DBblue's version 1.2 marks it as immutable, so it can be used directly in indexes, and Odoo's accent-insensitive search works without a superuser changing the function by hand.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Index expressions such as <code>unaccent(name)</code> are accepted (stock PostgreSQL rejects them)</li>
+        <li>Works with Odoo's <code>unaccent = True</code> option</li>
+        <li>Tuned planner cost keeps trigram searches on unaccented text fast</li>
+        <li><code>unaccent_refresh()</code> reloads the rules and rebuilds affected indexes in one step</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre>CREATE EXTENSION unaccent;
+CREATE INDEX res_partner_name_unaccent ON res_partner (lower(unaccent(name)));
+
+SELECT name FROM res_partner
+WHERE lower(unaccent(name)) = lower(unaccent('José García'));</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> existing databases upgrade with <code>ALTER EXTENSION unaccent UPDATE TO '1.2'</code>. If you change the unaccent rules file, run <code>unaccent_refresh()</code> so your indexes match.</p>
+</section>
+
+<!-- ===================== CLOSING ===================== -->
+<section class="closing">
+  <div class="kicker">Getting started</div>
+  <h2 class="title">Switch on the core features in a few lines</h2>
+  <p class="intro">The features in Part 1 work from the first install. This is a typical starting set for an Odoo production server; adjust the names to your databases and tables.</p>
+
+  <div class="stack">
+    <h4 class="kicker">Server-wide &nbsp;·&nbsp; postgresql.conf</h4>
+<pre><span class="c"># protect your data (restart once, so the server reads the backup directory)</span>
+dbblue_backup_enabled        = on
+dbblue_backup_directory      = '/var/backups/dbblue'
+dbblue_backup_databases      = 'odoo_prod'
+dbblue_create_standby        = on
+dbblue_audit_tables          = 'res_partner, account_move'
+
+<span class="c"># see where the time goes</span>
+dbblue_wait_sampling_enabled = on</pre>
+
+    <h4 class="kicker">Per database &nbsp;·&nbsp; as a superuser</h4>
+<pre><span class="c">-- let the database look after itself</span>
+ALTER DATABASE odoo_prod SET dbblue_auto_index_suggestion_enabled = on;
+ALTER DATABASE odoo_prod SET dbblue_create_brin    = on;
+ALTER DATABASE odoo_prod SET dbblue_repack_tables  = 'public.account_move_line, public.stock_move';
+ALTER DATABASE odoo_prod SET dbblue_repack_enabled = on;</pre>
+  </div>
+
+  <div class="callout">
+    <h3>What DBblue promises</h3>
+    <div class="facts">
+      <div class="fact"><div class="tick"><svg viewBox="0 0 24 24" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></div><p><b>Your data comes first.</b> A backup file is complete or it doesn't exist, audit rows are written in the same transaction as the change, and DBblue never deletes files it didn't create.</p></div>
+      <div class="fact"><div class="tick"><svg viewBox="0 0 24 24" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></div><p><b>Your application comes first.</b> Index builds and table rewrites run online, wait for long transactions and give way when your sessions need a table.</p></div>
+      <div class="fact"><div class="tick"><svg viewBox="0 0 24 24" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></div><p><b>You decide.</b> Every automation is off until you switch it on, for the databases, roles and tables you choose.</p></div>
+      <div class="fact"><div class="tick"><svg viewBox="0 0 24 24" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></svg></div><p><b>It is still PostgreSQL.</b> The same SQL, drivers, tools and extensions, and standard settings you can inspect and change.</p></div>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>

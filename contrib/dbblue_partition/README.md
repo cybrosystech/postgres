@@ -4,7 +4,6 @@ Odoo-aware, in-place conversion of an existing table to native range
 partitioning.  One call:
 
 ```sql
-SET dbblue_partition.enabled = on;
 CALL dbblue_partition_model('sale.order', 'create_date', '1 month');
 ```
 
@@ -34,10 +33,10 @@ data move, retention, background maintenance) is delegated to pg_partman.
 `model` accepts an Odoo model name (`'sale.order'`) or a table name
 (`'sale_order'`, `'Part Case'` — case and spaces preserved).
 
-All *mutating* entry points refuse to run until `dbblue_partition.enabled = on`
-— off by default, per DBblue convention.  `dbblue_partition_status()` is
-read-only and stays available for monitoring.  The GUC deliberately avoids
-reserved SQL keywords, so `SET`/`SHOW` always work.
+The conversion functions need no setting to be turned on first.  Until
+September 2026 they refused to run until `dbblue_partition.enabled = on`;
+that gate was removed, and the setting no longer has any effect.
+`dbblue_partition_status()` is read-only and stays available for monitoring.
 
 ## How a conversion runs
 
@@ -195,6 +194,24 @@ them here.
    for Odoo's benefit, and no catalog-shadowing layer exists in this
    extension any more.
 
+## Fillfactor
+
+A partitioned parent stores no rows, so it cannot have a fillfactor
+(`ALTER TABLE parent SET (fillfactor = ...)` is refused); each partition has
+its own.  The conversion puts the table's storage options, fillfactor
+included, on the template table `dbblue_tpl_<table>`, and pg_partman copies
+them to every partition it creates, now and later.  So:
+
+- A table that already has a fillfactor keeps it on all its partitions.
+- A table with none, whose model has an entry in `dbblue_fillfactor_map`,
+  gets that entry's fillfactor on all its partitions (since 1.4).  This is
+  the usual case for a model such as `account.move.line` whose table existed
+  before its map entry was added: the map acts only when a table is created,
+  and the partitions' own names (`account_move_line_pNNN`) never match it.
+- To change the fillfactor of a model after conversion, set it on the
+  template for future partitions and on each existing partition, then
+  rewrite those (`VACUUM FULL`, `REPACK`) for existing rows to follow it.
+
 ## Known small print
 
 - Not carried to the new table (everything else is): comments on the PK
@@ -230,8 +247,7 @@ One worker per listed database calls pg_partman's `run_maintenance()` on
 the interval, resolving pg_partman's schema at run time.  With no
 database configured the library loads but starts nothing (off by
 default, per DBblue convention).  Preloading it also declares
-`dbblue_partition.enabled` as a real GUC, so `SHOW` works before any
-`SET`.  (pg_partman's own `pg_partman_bgw` still builds but is not meant
+`dbblue_partition.enabled`, which no longer has any effect.  (pg_partman's own `pg_partman_bgw` still builds but is not meant
 to be preloaded on DBblue.)
 
 Alternatively schedule pg_partman's `run_maintenance()` via cron, in whichever
@@ -254,11 +270,13 @@ updated.
 
 ## Files
 
-- `dbblue_partition--1.0.sql` — the whole extension, in one script.
-  `default_version` in `dbblue_partition.control` stays at `1.0`, so
-  `CREATE EXTENSION`/`ALTER EXTENSION ... UPDATE` reads only this file; a
-  fresh install runs nothing else.  Like every released version script it
-  is immutable: fixes go into a new update script, never here.  After
+- `dbblue_partition--1.0.sql` — the base script of the extension.
+  `default_version` in `dbblue_partition.control` is `1.4`, so
+  `CREATE EXTENSION` runs this script and then the update scripts
+  `1.0--1.1` to `1.3--1.4` in order, and `ALTER EXTENSION ... UPDATE` runs
+  only the update scripts an existing install still lacks.  Like every
+  released version script it is immutable: fixes go into a new update
+  script, never here.  After
   changing it, confirm the deployed definitions match with
 
   ```sql
