@@ -62,6 +62,7 @@
 #include "utils/backend_status.h"
 #include "utils/dbblue_countcache.h"
 #include "utils/dbblue_predfingerprint.h"
+#include "utils/dbblue_prefixstats.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
@@ -72,6 +73,7 @@ int			debug_parallel_query = DEBUG_PARALLEL_OFF;
 bool		parallel_leader_participation = true;
 bool		enable_distinct_reordering = true;
 bool		dbblue_offset_flip = false; /* enable offset-flip planner rewrite */
+double 		dbblue_index_selectivity = 0.2;
 
 /* Hook for plugins to get control in planner() */
 planner_hook_type planner_hook = NULL;
@@ -392,6 +394,62 @@ dbblue_flip_sortclauses(List *sortcls)
 	return result;
 }
 
+/*
+ * DBblue: state set when standard_planner() performs an offset-flip rewrite.
+ * Read in create_ordered_paths() to guard against ordering-only index scans
+ * via direction-aware prefix statistics when global selectivity is low.
+ */
+static bool dbblue_current_did_flip = false;
+static Oid	dbblue_current_reloid = InvalidOid;
+static int64 dbblue_current_fp = INT64CONST(0);
+static DBBlueRelModStamp dbblue_current_stamp;
+
+/*
+ * Return the underlying ordering-only IndexPath (no index qual clauses,
+ * provides root->sort_pathkeys) through unary and parallel wrapper paths,
+ * or NULL if path is not an ordering-only index scan.
+ */
+static IndexPath *
+dbblue_find_ordering_only_index(PlannerInfo *root, Path *path)
+{
+	if (path == NULL)
+		return NULL;
+
+	/*
+	 * IndexPath is the leaf we are looking for: no index qual clauses,
+	 * but it provides pathkeys (ordering).
+	 */
+	if (IsA(path, IndexPath))
+	{
+		IndexPath  *ip = (IndexPath *) path;
+
+		if (ip->indexclauses == NIL &&
+			pathkeys_contained_in(root->sort_pathkeys,
+								  ip->path.pathkeys))
+			return ip;
+		return NULL;
+	}
+
+	/* Unary wrapper path nodes — recurse into the child. */
+	if (IsA(path, ProjectionPath))
+		return dbblue_find_ordering_only_index(root, ((ProjectionPath *) path)->subpath);
+
+	if (IsA(path, LimitPath))
+		return dbblue_find_ordering_only_index(root, ((LimitPath *) path)->subpath);
+
+	if (IsA(path, MaterialPath))
+		return dbblue_find_ordering_only_index(root, ((MaterialPath *) path)->subpath);
+
+	/* Parallel paths (Gather and Gather Merge) */
+	if (IsA(path, GatherPath))
+		return dbblue_find_ordering_only_index(root, ((GatherPath *) path)->subpath);
+
+	if (IsA(path, GatherMergePath))
+		return dbblue_find_ordering_only_index(root, ((GatherMergePath *) path)->subpath);
+
+	return NULL;
+}
+
 PlannedStmt *
 standard_planner(Query *parse, const char *query_string, int cursorOptions,
 				 ParamListInfo boundParams, ExplainState *es)
@@ -410,7 +468,11 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	int64		dbblue_fp = INT64CONST(0);
 	Oid			dbblue_reloid = InvalidOid;
 	List	   *dbblue_orig_sortclause = NIL;
-	bool		dbblue_did_flip = false;
+
+	dbblue_current_did_flip = false;
+	dbblue_current_reloid = InvalidOid;
+	dbblue_current_fp = INT64CONST(0);
+	memset(&dbblue_current_stamp, 0, sizeof(dbblue_current_stamp));
 
 	/*
 	 * Set up global state for this planner invocation.  This data is needed
@@ -618,7 +680,8 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 				if (dbblue_offset_flip &&
 					parse->sortClause != NIL &&
 					parse->limitOffset != NULL &&
-					parse->limitCount != NULL)
+					parse->limitCount != NULL &&
+					parse->limitOption == LIMIT_OPTION_COUNT)
 				{
 					/*
 					 * OFFSET/LIMIT are typically an int4 literal wrapped in
@@ -676,7 +739,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 															   sizeof(int64),
 															   Int64GetDatum(actual_lim),
 															   false, true);
-									dbblue_did_flip = true;
+									dbblue_current_did_flip = true;
+									dbblue_current_reloid = dbblue_reloid;
+									dbblue_current_fp = dbblue_fp;
+									dbblue_current_stamp = dbblue_relmod_read(dbblue_reloid);
 									ereport(DEBUG1,
 											(errmsg("dbblue offset-flip: rel=%s N=%lld K=%lld L=%lld new_off=%lld",
 													get_rel_name(dbblue_reloid),
@@ -709,7 +775,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * order.  At this point top_plan delivers at most LIMIT rows, so the
 	 * Sort is essentially free.
 	 */
-	if (dbblue_did_flip)
+	if (dbblue_current_did_flip)
 		top_plan = (Plan *) make_sort_from_sortclauses(dbblue_orig_sortclause,
 													   top_plan);
 
@@ -905,6 +971,24 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 
 	if (glob->partition_directory != NULL)
 		DestroyPartitionDirectory(glob->partition_directory);
+
+	/*
+	 * Record flip provenance on the PlannedStmt so the plan cache can
+	 * revalidate the baked OFFSET/LIMIT constants against the relation's
+	 * write stamp before reusing this plan.
+	 */
+	if (dbblue_current_did_flip)
+	{
+		result->dbblue_flip_reloid = dbblue_current_reloid;
+		result->dbblue_flip_stamp = dbblue_current_stamp.stamp;
+		result->dbblue_flip_slot_gen = dbblue_current_stamp.slot_gen;
+		result->dbblue_flip_epoch = dbblue_current_stamp.global_epoch;
+	}
+
+	dbblue_current_did_flip = false;
+	dbblue_current_reloid = InvalidOid;
+	dbblue_current_fp = INT64CONST(0);
+	memset(&dbblue_current_stamp, 0, sizeof(dbblue_current_stamp));
 
 	return result;
 }
@@ -5790,7 +5874,84 @@ create_ordered_paths(PlannerInfo *root,
 												input_path->pathkeys, &presorted_keys);
 
 		if (is_sorted)
+		{
+			/*
+			 * DBblue: If offset-flip occurred, guard against ordering-only
+			 * index paths with low global selectivity by inspecting
+			 * direction-aware prefix statistics.
+			 */
+			if (dbblue_current_did_flip &&
+				list_length(input_rel->pathlist) > 1 &&
+				input_rel->tuples > 1000.0 &&
+				input_rel->rows > 0)
+			{
+				IndexPath  *ip = dbblue_find_ordering_only_index(root, input_path);
+
+				if (ip != NULL)
+				{
+					double		total_tuples = (double) input_rel->tuples;
+					double		match_rows   = (double) input_rel->rows;
+					double		selectivity  = match_rows / total_tuples;
+
+					if (selectivity <= dbblue_index_selectivity)
+					{
+						bool		probe_ok = false;
+						double		prefix_sel;
+
+						prefix_sel = dbblue_prefix_get_selectivity(dbblue_current_reloid,
+																   ip->indexinfo->indexoid,
+																   ip->indexscandir,
+																   dbblue_current_fp,
+																   input_rel->baserestrictinfo,
+																   &probe_ok);
+						if (!probe_ok)
+						{
+							ereport(DEBUG1,
+									(errmsg("dbblue offset-flip: rejecting ordering only index scan "
+											"(sel=%.3f < %.2f, prefix probe unavailable)",
+											selectivity, dbblue_index_selectivity)));
+							continue;
+						}
+						else
+						{
+							/*
+							 * No matches found in the probed prefix: there is
+							 * no positive evidence the index scan reaches
+							 * qualifying rows cheaply, so reject the candidate
+							 * outright rather than guessing a density.
+							 */
+							if (prefix_sel <= 0.0)
+							{
+								ereport(DEBUG1,
+										(errmsg("dbblue offset-flip: rejecting ordering only index scan "
+												"(sel=%.3f < %.2f, no matches in probed prefix)",
+												selectivity, dbblue_index_selectivity)));
+								continue;
+							}
+
+							/*
+							 * Keep the candidate only if the measured prefix
+							 * selectivity is at least 0.50: the index
+							 * ordering must not be much sparser than a
+							 * coin flip for this predicate, otherwise the
+							 * scan would examine far more entries than the
+							 * sort-based alternative is worth.
+							 */
+							if (prefix_sel < 0.50)
+							{
+								ereport(DEBUG1,
+										(errmsg("dbblue offset-flip: rejecting ordering only index scan "
+												"(sel=%.3f < %.2f, prefix_sel=%.4f < 0.50)",
+												selectivity, dbblue_index_selectivity,
+												prefix_sel)));
+								continue;
+							}
+						}
+					}
+				}
+			}
 			sorted_path = input_path;
+		}
 		else
 		{
 			/*
