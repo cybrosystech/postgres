@@ -590,6 +590,40 @@ check_huge_page_size(int *newval, void **extra, GucSource source)
 }
 
 /*
+ * dbblue: whether huge pages have been set up on this host at all, either
+ * reserved (vm.nr_hugepages) or to be created on demand
+ * (vm.nr_overcommit_hugepages).
+ */
+#ifdef MAP_HUGETLB
+static bool
+HugePagesConfiguredOnHost(void)
+{
+#ifdef __linux__
+	static const char *const files[] = {
+		"/proc/sys/vm/nr_hugepages",
+		"/proc/sys/vm/nr_overcommit_hugepages",
+	};
+
+	for (int i = 0; i < lengthof(files); i++)
+	{
+		FILE	   *fp = AllocateFile(files[i], "r");
+		long		n = 0;
+
+		if (fp)
+		{
+			if (fscanf(fp, "%ld", &n) != 1)
+				n = 0;
+			FreeFile(fp);
+		}
+		if (n > 0)
+			return true;
+	}
+#endif
+	return false;
+}
+#endif							/* MAP_HUGETLB */
+
+/*
  * Creates an anonymous mmap()ed shared memory segment.
  *
  * Pass the requested size in *size.  This function will modify *size to the
@@ -625,8 +659,33 @@ CreateAnonymousSegment(Size *size)
 				   mmap_flags | huge_mmap_flags, -1, 0);
 		mmap_errno = errno;
 		if (huge_pages == HUGE_PAGES_TRY && ptr == MAP_FAILED)
-			elog(DEBUG1, "mmap(%zu) with MAP_HUGETLB failed, huge pages disabled: %m",
-				 allocsize);
+		{
+			/*
+			 * dbblue: on a host where huge pages have been set up, not getting
+			 * them deserves more than DEBUG1: the reserved pages sit unused
+			 * while the same memory is taken again as normal pages.  Usually
+			 * shared_buffers grew past the reservation, or RAM was too
+			 * fragmented for the kernel to create the pages on demand.
+			 */
+			bool		configured = IsPostmasterEnvironment &&
+				HugePagesConfiguredOnHost();
+
+			errno = mmap_errno;
+			if (configured)
+				ereport(WARNING,
+						(errmsg("could not use huge pages for shared memory, using normal pages instead: %m"),
+						 errdetail("This server needs %zu huge pages of %zu kB.",
+								   allocsize / hugepagesize, hugepagesize / 1024),
+						 errhint("Reserve them with \"sudo dbblue_hugepages apply -D %s --pages=%zu\", or set \"huge_pages\" to \"off\".",
+								 DataDir, allocsize / hugepagesize)));
+			else
+				elog(DEBUG1, "mmap(%zu) with MAP_HUGETLB failed, huge pages disabled: %m",
+					 allocsize);
+		}
+		else if (ptr != MAP_FAILED && IsPostmasterEnvironment)
+			ereport(LOG,
+					(errmsg("using %zu huge pages of %zu kB for shared memory",
+							allocsize / hugepagesize, hugepagesize / 1024)));
 	}
 #endif
 

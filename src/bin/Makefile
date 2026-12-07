@@ -42,5 +42,12 @@ else
 ALWAYS_SUBDIRS += pgevent
 endif
 
+# dbblue: reserves Linux huge pages; it uses fork() and setuid()
+ifneq ($(PORTNAME), win32)
+SUBDIRS += dbblue_hugepages
+else
+ALWAYS_SUBDIRS += dbblue_hugepages
+endif
+
 $(recurse)
 $(recurse_always)

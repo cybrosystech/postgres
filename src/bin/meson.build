@@ -22,3 +22,8 @@ subdir('pgbench')
 subdir('pgevent')
 subdir('psql')
 subdir('scripts')
+
+# dbblue: reserves Linux huge pages; it uses fork() and setuid()
+if host_system != 'windows'
+  subdir('dbblue_hugepages')
+endif
