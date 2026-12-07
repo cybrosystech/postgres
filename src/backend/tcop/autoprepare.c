@@ -57,7 +57,9 @@
  *	regular expression, SIMILAR TO) against a constant.  The last one is there
  *	because the planner cannot estimate a pattern's selectivity once it is a
  *	parameter, so a reused plan can be much slower for a rare pattern; see
- *	aprep_is_pattern_operator().
+ *	aprep_is_pattern_operator().  An INSERT ... ON CONFLICT whose arbiter
+ *	has an index predicate or an expression is declined too: the generic plan
+ *	cannot match it to the index and fails.
  *
  * Correctness stance
  * ------------------
@@ -493,7 +495,8 @@ typedef struct AprepBuildCtx
 	int			next_paramid;	/* 0-based running counter */
 	Oid			types[APREP_MAX_PARAMS];
 	bool		too_many;
-	bool		pattern_match;	/* LIKE/regex with a constant pattern: decline */
+	bool		decline_shape;	/* not cacheable (pattern match, ON CONFLICT
+								 * with an index predicate/expression) */
 }			AprepBuildCtx;
 
 static Node *
@@ -501,13 +504,44 @@ aprep_build_mutator(Node *node, void *context)
 {
 	AprepBuildCtx *ctx = (AprepBuildCtx *) context;
 
-	if (node == NULL || ctx->too_many || ctx->pattern_match)
+	if (node == NULL || ctx->too_many || ctx->decline_shape)
 		return node;
 
 	/* Descend into sub-queries explicitly. */
 	if (IsA(node, Query))
 		return (Node *) query_tree_mutator((Query *) node,
 										   aprep_build_mutator, ctx, 0);
+
+	/*
+	 * ON CONFLICT whose arbiter has an index predicate (ON CONFLICT (a) WHERE
+	 * ...) or an expression (ON CONFLICT ((coalesce(b, 0)))) is not cached.
+	 * The planner matches the arbiter against the unique indexes, and that
+	 * only works while the constants in it are still constants.  The generic
+	 * plan, which the plancache builds after a few reuses, has them as
+	 * parameters and fails with "there is no unique or exclusion constraint
+	 * matching the ON CONFLICT specification".
+	 */
+	if (IsA(node, OnConflictExpr))
+	{
+		OnConflictExpr *oc = (OnConflictExpr *) node;
+		ListCell   *lc;
+
+		if (oc->arbiterWhere != NULL)
+		{
+			ctx->decline_shape = true;
+			return node;
+		}
+		foreach(lc, oc->arbiterElems)
+		{
+			InferenceElem *ie = (InferenceElem *) lfirst(lc);
+
+			if (!IsA(ie->expr, Var))
+			{
+				ctx->decline_shape = true;
+				return node;
+			}
+		}
+	}
 
 	/* LIKE, ILIKE, regex ... with a constant pattern: see above */
 	if (IsA(node, OpExpr))
@@ -517,7 +551,7 @@ aprep_build_mutator(Node *node, void *context)
 		if (list_length(o->args) == 2 && aprep_is_pattern_operator(o->opno) &&
 			aprep_contains_const((Node *) lsecond(o->args), NULL))
 		{
-			ctx->pattern_match = true;
+			ctx->decline_shape = true;
 			return node;
 		}
 	}
@@ -528,7 +562,7 @@ aprep_build_mutator(Node *node, void *context)
 		if (list_length(so->args) == 2 && aprep_is_pattern_operator(so->opno) &&
 			aprep_contains_const((Node *) lsecond(so->args), NULL))
 		{
-			ctx->pattern_match = true;
+			ctx->decline_shape = true;
 			return node;
 		}
 	}
@@ -570,7 +604,7 @@ aprep_build_mutator(Node *node, void *context)
 			}
 			/* Walk the left arg FIRST so its param ids precede the array's. */
 			newleft = aprep_build_mutator((Node *) linitial(s->args), ctx);
-			if (ctx->too_many || ctx->pattern_match)
+			if (ctx->too_many || ctx->decline_shape)
 				return node;
 			id = ++ctx->next_paramid;
 			ctx->types[id - 1] = arr->array_typeid;
@@ -602,7 +636,7 @@ aprep_build_mutator(Node *node, void *context)
 				if (!(litmask & (((uint32) 1) << i)))
 				{
 					lfirst(lc) = aprep_build_mutator((Node *) lfirst(lc), ctx);
-					if (ctx->too_many || ctx->pattern_match)
+					if (ctx->too_many || ctx->decline_shape)
 						return node;
 				}
 				i++;
@@ -627,7 +661,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 
 	ctx.next_paramid = 0;
 	ctx.too_many = false;
-	ctx.pattern_match = false;
+	ctx.decline_shape = false;
 
 	/*
 	 * Parameterize the ENTIRE query, including LIMIT/OFFSET.  We must
@@ -640,7 +674,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 	 */
 	mutated = query_tree_mutator(analyzed, aprep_build_mutator, &ctx, 0);
 
-	if (ctx.too_many || ctx.pattern_match || ctx.next_paramid == 0)
+	if (ctx.too_many || ctx.decline_shape || ctx.next_paramid == 0)
 		return NULL;
 
 	/*
