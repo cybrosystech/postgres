@@ -27,6 +27,7 @@
 #include <sys/shm.h>
 #include <sys/stat.h>
 
+#include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "port/pg_bitutils.h"
 #include "portability/mem.h"
@@ -621,6 +622,32 @@ HugePagesConfiguredOnHost(void)
 #endif
 	return false;
 }
+
+/*
+ * dbblue: append str to buf quoted for a POSIX shell, so that a command shown
+ * in a hint works when it is copied into a terminal, whatever the path holds.
+ * Plain paths are left as they are, to stay readable.
+ */
+static void
+appendShellQuoted(StringInfo buf, const char *str)
+{
+	if (str[0] != '\0' &&
+		strspn(str, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+			   "0123456789/._+-") == strlen(str))
+	{
+		appendStringInfoString(buf, str);
+		return;
+	}
+	appendStringInfoChar(buf, '\'');
+	for (const char *p = str; *p; p++)
+	{
+		if (*p == '\'')
+			appendStringInfoString(buf, "'\"'\"'");
+		else
+			appendStringInfoChar(buf, *p);
+	}
+	appendStringInfoChar(buf, '\'');
+}
 #endif							/* MAP_HUGETLB */
 
 /*
@@ -670,17 +697,41 @@ CreateAnonymousSegment(Size *size)
 			bool		configured = IsPostmasterEnvironment &&
 				HugePagesConfiguredOnHost();
 
-			errno = mmap_errno;
 			if (configured)
+			{
+				char		helper[MAXPGPATH];
+				StringInfoData cmd;
+
+				/*
+				 * Name the helper by its full path: it is installed next to
+				 * postgres, a directory that sudo's PATH does not include.
+				 */
+				strlcpy(helper, my_exec_path, sizeof(helper));
+				get_parent_directory(helper);
+				join_path_components(helper, helper, "dbblue_hugepages");
+
+				initStringInfo(&cmd);
+				appendStringInfoString(&cmd, "sudo ");
+				appendShellQuoted(&cmd, helper);
+				appendStringInfoString(&cmd, " apply -D ");
+				appendShellQuoted(&cmd, DataDir);
+				appendStringInfo(&cmd, " --pages=%zu", allocsize / hugepagesize);
+
+				errno = mmap_errno;
 				ereport(WARNING,
 						(errmsg("could not use huge pages for shared memory, using normal pages instead: %m"),
 						 errdetail("This server needs %zu huge pages of %zu kB.",
 								   allocsize / hugepagesize, hugepagesize / 1024),
-						 errhint("Reserve them with \"sudo dbblue_hugepages apply -D %s --pages=%zu\", or set \"huge_pages\" to \"off\".",
-								 DataDir, allocsize / hugepagesize)));
+						 errhint("Reserve them with \"%s\", or set \"huge_pages\" to \"off\".",
+								 cmd.data)));
+				pfree(cmd.data);
+			}
 			else
+			{
+				errno = mmap_errno;
 				elog(DEBUG1, "mmap(%zu) with MAP_HUGETLB failed, huge pages disabled: %m",
 					 allocsize);
+			}
 		}
 		else if (ptr != MAP_FAILED && IsPostmasterEnvironment)
 			ereport(LOG,

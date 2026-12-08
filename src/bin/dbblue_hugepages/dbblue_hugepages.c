@@ -47,6 +47,7 @@
 
 #include "common/logging.h"
 #include "getopt_long.h"
+#include "lib/stringinfo.h"
 
 #define HP_RECORD_DIR		"/etc/dbblue/hugepages.d"
 #define HP_BASELINE_FILE	HP_RECORD_DIR "/baseline"
@@ -64,6 +65,9 @@ typedef struct HpRecord
 } HpRecord;
 
 static const char *progname;
+static char *self_cmd;			/* this program's full path, quoted for the
+								 * shell: hints are run with sudo, which
+								 * resets PATH */
 static bool dry_run = false;
 static int	max_percent = 40;
 static bool max_percent_given = false;
@@ -87,6 +91,34 @@ usage(void)
 	printf(_("  -V, --version            output version information, then exit\n"));
 	printf(_("  -?, --help               show this help, then exit\n"));
 	printf(_("\napply and remove change kernel settings, so they must be run as root.\n"));
+}
+
+/*
+ * str quoted for a POSIX shell, so that a command shown in a hint works when
+ * it is copied into a terminal, whatever the path holds.  Plain paths are
+ * left as they are, to stay readable.
+ */
+static char *
+shell_quote(const char *str)
+{
+	StringInfoData buf;
+
+	if (str[0] != '\0' &&
+		strspn(str, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+			   "0123456789/._+-") == strlen(str))
+		return pg_strdup(str);
+
+	initStringInfo(&buf);
+	appendStringInfoChar(&buf, '\'');
+	for (const char *p = str; *p; p++)
+	{
+		if (*p == '\'')
+			appendStringInfoString(&buf, "'\"'\"'");
+		else
+			appendStringInfoChar(&buf, *p);
+	}
+	appendStringInfoChar(&buf, '\'');
+	return buf.data;
 }
 
 #ifdef __linux__
@@ -421,7 +453,7 @@ require_root(const char *cmd, const char *datadir)
 	{
 		pg_log_error("%s changes kernel settings and must be run as root", cmd);
 		pg_log_error_hint("Run \"sudo %s %s -D %s\", or add --dry-run to see what it would do.",
-						  progname, cmd, datadir);
+						  self_cmd, cmd, shell_quote(datadir));
 		exit(1);
 	}
 	/* /proc/sys is read-only in most containers: find out before writing */
@@ -687,7 +719,7 @@ do_remove(const char *datadir_arg)
 	if (mine == 0)
 	{
 		printf(_("huge pages: no huge pages are recorded for %s (see \"%s status\")\n"),
-			   datadir, progname);
+			   datadir, self_cmd);
 		return 0;
 	}
 	(void) load_baseline(&base_nr, &base_oc, recorded);
@@ -791,6 +823,7 @@ main(int argc, char *argv[])
 	const char *cmd;
 	char	   *datadir = NULL;
 	char	   *endptr;
+	char		self[MAXPGPATH];
 	long		pages = 0;
 	long		val;
 	int			c;
@@ -798,6 +831,7 @@ main(int argc, char *argv[])
 	pg_logging_init(argv[0]);
 	set_pglocale_pgservice(argv[0], PG_TEXTDOMAIN("dbblue_hugepages"));
 	progname = get_progname(argv[0]);
+	self_cmd = shell_quote(find_my_exec(argv[0], self) == 0 ? self : argv[0]);
 
 	if (argc > 1)
 	{
