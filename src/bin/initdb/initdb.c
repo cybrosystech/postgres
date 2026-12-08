@@ -250,7 +250,9 @@ static AutoTuneSettings auto_tune_settings;
  * dbblue: --huge-pages.  Reserving huge pages takes root, which initdb never
  * has, so initdb only works out what the new cluster needs and, when told to,
  * runs "sudo dbblue_hugepages apply" to reserve them.  "ask" asks only on a
- * terminal and otherwise just prints the command.
+ * terminal and otherwise just prints the command.  An offer that is declined
+ * or goes unanswered sets "huge_pages = off" (see disable_huge_pages); "skip"
+ * makes no offer and leaves postgresql.conf as it is.
  */
 typedef enum
 {
@@ -344,6 +346,9 @@ static bool test_specific_config_settings(int test_conns, int test_av_slots,
 										  int test_buffs);
 static void apply_auto_tune(void);
 static void setup_huge_pages(void);
+#ifdef __linux__
+static bool disable_huge_pages(void);
+#endif
 static void setup_config(void);
 static char *format_kb(int kb);
 static void bootstrap_template1(void);
@@ -1628,6 +1633,11 @@ setup_huge_pages(void)
 				   later.data);
 		termPQExpBuffer(&cmd);
 	}
+	else if (disable_huge_pages())
+		printf(_("huge pages: skipped, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
+				 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
+				 "            %s\n"),
+			   (long) sysconf(_SC_PAGESIZE) / 1024, later.data);
 	else
 		printf(_("huge pages: skipped, using normal %ld kB pages.\n"
 				 "            To turn them on later: %s\n"),
@@ -1637,6 +1647,78 @@ setup_huge_pages(void)
 	free(datadir);
 #endif							/* __linux__ */
 }
+
+#ifdef __linux__
+/*
+ * dbblue: the huge page offer was declined, so set "huge_pages = off" in the
+ * new cluster's postgresql.conf.  With the default "try" the server would
+ * still take pages from the host's pool, which every cluster shares and which
+ * may have been reserved for another one, and it would warn at every start
+ * that it could not get them (see CreateAnonymousSegment).
+ *
+ * The data directory is complete and synced by now, so the file is replaced
+ * atomically and synced again, and no failure here may fail initdb: returns
+ * false, after saying why, if the file could not be changed.
+ */
+static bool
+disable_huge_pages(void)
+{
+	char		path[MAXPGPATH];
+	char		tmppath[MAXPGPATH];
+	char	  **lines;
+	FILE	   *out;
+	bool		ok = true;
+
+	snprintf(path, sizeof(path), "%s/postgresql.conf", pg_data);
+	snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
+
+	/* readfile() exits on failure */
+	if (access(path, R_OK) != 0)
+	{
+		pg_log_warning("could not read file \"%s\": %m", path);
+		return false;
+	}
+	lines = replace_guc_value(readfile(path), "huge_pages", "off", false);
+
+	if ((out = fopen(tmppath, "w")) == NULL)
+	{
+		pg_log_warning("could not open file \"%s\" for writing: %m", tmppath);
+		ok = false;
+	}
+	for (char **line = lines; *line != NULL; line++)
+	{
+		if (ok && fputs(*line, out) < 0)
+		{
+			pg_log_warning("could not write file \"%s\": %m", tmppath);
+			ok = false;
+		}
+		free(*line);
+	}
+	free(lines);
+	if (out != NULL && fclose(out) != 0 && ok)
+	{
+		pg_log_warning("could not write file \"%s\": %m", tmppath);
+		ok = false;
+	}
+	if (ok && chmod(tmppath, pg_file_create_mode) != 0)
+	{
+		pg_log_warning("could not change permissions of \"%s\": %m", tmppath);
+		ok = false;
+	}
+	if (ok && do_sync)
+		ok = durable_rename(tmppath, path) == 0;	/* reports its own errors */
+	else if (ok && rename(tmppath, path) != 0)
+	{
+		pg_log_warning("could not rename file \"%s\" to \"%s\": %m",
+					   tmppath, path);
+		ok = false;
+	}
+
+	if (!ok)
+		unlink(tmppath);
+	return ok;
+}
+#endif							/* __linux__ */
 
 /*
  * Calculate the default wal_size with a "pretty" unit.
