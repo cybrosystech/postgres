@@ -17,6 +17,7 @@ tests += {
       't/006_stale_queryid.pl',
       't/007_table_privileges.pl',
       't/008_retention.pl',
+      't/009_history_intervals.pl',
     ],
   },
 }

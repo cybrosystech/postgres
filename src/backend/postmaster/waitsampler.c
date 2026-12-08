@@ -19,9 +19,15 @@
  * and when that interval started.  Persisting to disk happens on two
  * independent, much coarser cadences:
  *
- *   - dbblue_wait_sampling_flush_interval: every still-open or just-closed
- *     interval is upserted (keyed by pid+start_ts) into wait_history, so a
- *     long-running wait's end_ts keeps advancing even before it ends.
+ *   - dbblue_wait_sampling_flush_interval: every still-open interval is
+ *     upserted (keyed by pid+start_ts) into wait_history, so a long-running
+ *     wait's end_ts keeps advancing even before it ends.  Intervals that
+ *     closed since the last flush are not held in the per-proc tracking slot
+ *     (the next transition overwrites it); the probe appends each one to a
+ *     process-local queue the moment it observes the closing transition, with
+ *     that observation time as its end_ts, and the flush drains the queue in
+ *     chunks, one transaction per chunk.  A flush is also started early once
+ *     the queue holds DBBLUE_WS_QUEUE_EARLY_FLUSH entries.
  *   - dbblue_wait_sampling_profile_period: the in-memory profile counters
  *     (bucketed by pid/database/wait event/queryid) are flushed as one
  *     snapshot into wait_profile and reset.
@@ -95,6 +101,37 @@ char	   *dbblue_wait_sampling_database = NULL;
 #define DBBLUE_WS_RETENTION_CONTINUE_MS		1000
 #define DBBLUE_WS_RETENTION_RETRY_MS		(60 * 1000)
 
+/*
+ * Closed-interval queue.  Every interval the probe sees close is appended to
+ * a process-local array until a flush has committed it.  These are internal
+ * limits, not GUCs; the #ifndef guards exist only so that a test build can
+ * shrink them (-DDBBLUE_WS_QUEUE_MAX=... in CPPFLAGS) to make saturation and
+ * chunking reachable from a TAP test.  Production builds use the defaults.
+ *
+ *	QUEUE_MAX			hard limit on queued (not yet committed) entries; one
+ *						entry is sizeof(DbblueWSClosedInterval), 40 bytes
+ *	QUEUE_EARLY_FLUSH	queue length at which a flush is started without
+ *						waiting for dbblue_wait_sampling_flush_interval
+ *	FLUSH_CHUNK			entries written per transaction by flush_history()
+ *	OVERFLOW_LOG_MS		minimum time between two overflow reports
+ */
+#ifndef DBBLUE_WS_QUEUE_MAX
+#define DBBLUE_WS_QUEUE_MAX			256000
+#endif
+#ifndef DBBLUE_WS_QUEUE_EARLY_FLUSH
+#define DBBLUE_WS_QUEUE_EARLY_FLUSH	64000
+#endif
+#ifndef DBBLUE_WS_FLUSH_CHUNK
+#define DBBLUE_WS_FLUSH_CHUNK		5000
+#endif
+#define DBBLUE_WS_QUEUE_INITIAL		1024
+#define DBBLUE_WS_OVERFLOW_LOG_MS	(60 * 1000)
+
+StaticAssertDecl(DBBLUE_WS_QUEUE_EARLY_FLUSH <= DBBLUE_WS_QUEUE_MAX,
+				 "early-flush threshold must not exceed the queue limit");
+StaticAssertDecl(DBBLUE_WS_FLUSH_CHUNK > 0,
+				 "flush chunk size must be positive");
+
 typedef enum WsRetentionResult
 {
 	WS_RETENTION_DONE,			/* nothing (more) to delete for now */
@@ -112,6 +149,21 @@ typedef struct
 	int64		queryid;
 	TimestampTz start_ts;
 } DbblueWSTrackedProc;
+
+/*
+ * A closed wait interval waiting to be written to wait_history.  It holds the
+ * raw wait_event_info and no pointers: event names are resolved at flush
+ * time, so an entry stays valid across a transaction abort or a catalog change.
+ */
+typedef struct
+{
+	int			pid;
+	Oid			datid;
+	uint32		wait_event_info;
+	int64		queryid;
+	TimestampTz start_ts;
+	TimestampTz end_ts;
+} DbblueWSClosedInterval;
 
 typedef struct
 {
@@ -132,6 +184,32 @@ static int	tracked_count = 0;
 static HTAB *profile_hash = NULL;
 static MemoryContext waitsampler_cxt = NULL;
 
+/*
+ * Start of the current profile aggregation window: the time of the first
+ * sample that entered the (empty) profile_hash, or 0 while the hash is empty.
+ * Reset to 0 wherever profile_hash is destroyed or rebuilt.
+ */
+static TimestampTz profile_window_start = 0;
+
+/*
+ * The closed-interval queue.  Live entries are closed_q[closed_head ..
+ * closed_count - 1]; closed_head only advances after the transaction that
+ * wrote the entries has committed.  All of this is file-scope state, so it
+ * survives the sigsetjmp recovery in WaitSamplerMain() (and is deliberately
+ * not touched by it).  closed_overflow counts intervals dropped because the
+ * queue was full and is cleared only once report_closed_overflow() has
+ * emitted the loss report.
+ */
+static DbblueWSClosedInterval *closed_q = NULL;
+static int	closed_head = 0;
+static int	closed_count = 0;
+static int	closed_cap = 0;
+static uint64 closed_overflow = 0;
+static TimestampTz overflow_last_report = 0;
+
+/* Prepared upsert, kept (SPI_keepplan) so it outlives every flush transaction */
+static SPIPlanPtr history_plan = NULL;
+
 static bool schema_ready = false;
 static uint32 waitsampler_wait_event = 0;
 static bool waitsampler_wait_event_tried = false;
@@ -141,6 +219,15 @@ static void ws_verify_self_owned_schema(void);
 static void ws_verify_self_owned_table(const char *relname);
 static void probe_waits(void);
 static void flush_history(void);
+static void flush_history_xact(const DbblueWSClosedInterval *chunk, int nchunk,
+							   bool with_open);
+static void history_upsert(int pid, Oid datid, uint32 wait_event_info,
+						   int64 queryid, TimestampTz start_ts,
+						   TimestampTz end_ts);
+static void ensure_closed_headroom(int need);
+static void enqueue_closed_interval(const DbblueWSTrackedProc *t,
+									TimestampTz end_ts);
+static void report_closed_overflow(TimestampTz now, bool force);
 static void flush_profile(void);
 static WsRetentionResult run_retention(void);
 static HTAB *make_profile_hash(void);
@@ -260,6 +347,10 @@ WaitSamplerMain(Datum main_arg)
 	profile_hash = make_profile_hash();
 
 	ereport(LOG, (errmsg("dbblue wait sampler started")));
+	ereport(LOG,
+			(errmsg("dbblue wait sampler history queue: limit %d entries, early flush at %d, %d per transaction",
+					DBBLUE_WS_QUEUE_MAX, DBBLUE_WS_QUEUE_EARLY_FLUSH,
+					DBBLUE_WS_FLUSH_CHUNK)));
 
 	now = GetCurrentTimestamp();
 	next_sample = now;
@@ -291,6 +382,18 @@ WaitSamplerMain(Datum main_arg)
 		MemoryContextSwitchTo(TopMemoryContext);
 
 		schema_ready = false;
+
+		/*
+		 * Open intervals and the profile counters are discarded, as they
+		 * always were.  The closed-interval queue is deliberately kept: its
+		 * entries are final, hold no pointers into transaction memory, and
+		 * are removed only after the transaction that wrote them has
+		 * committed, so whatever flush_history() was doing, the entries not
+		 * yet committed are still queued and are retried (the upsert is
+		 * idempotent, so a retry cannot duplicate a row).  closed_head,
+		 * closed_count and closed_overflow are file-scope variables and are
+		 * not affected by the longjmp.
+		 */
 		if (tracked != NULL)
 		{
 			int			j;
@@ -303,6 +406,7 @@ WaitSamplerMain(Datum main_arg)
 			hash_destroy(profile_hash);
 			profile_hash = make_profile_hash();
 		}
+		profile_window_start = 0;
 
 		retry_after = GetCurrentTimestamp() +
 			DBBLUE_WS_ERROR_BACKOFF_MS * INT64CONST(1000);
@@ -335,6 +439,13 @@ WaitSamplerMain(Datum main_arg)
 			 * server started; dbblue_check_wait_sampling_enabled warns at
 			 * enable time to catch the typo before it reaches this point.
 			 */
+			/*
+			 * Report any queue overflow first, so that a loss is announced
+			 * promptly even while the SPI work below is backing off.
+			 */
+			if (connected)
+				report_closed_overflow(now, false);
+
 			if (!connected)
 			{
 				BackgroundWorkerInitializeConnection(dbblue_wait_sampling_database,
@@ -413,7 +524,12 @@ WaitSamplerMain(Datum main_arg)
 					next_sample = now + dbblue_wait_sampling_period * INT64CONST(1000);
 				}
 
-				if (now >= next_flush)
+				/*
+				 * Flush on the regular deadline, or early once the closed
+				 * interval queue has grown to DBBLUE_WS_QUEUE_EARLY_FLUSH.
+				 */
+				if (now >= next_flush ||
+					closed_count - closed_head >= DBBLUE_WS_QUEUE_EARLY_FLUSH)
 				{
 					flush_history();
 					next_flush = now + dbblue_wait_sampling_flush_interval * INT64CONST(1000);
@@ -450,6 +566,17 @@ WaitSamplerMain(Datum main_arg)
 			 */
 			if (connected)
 			{
+				/*
+				 * Nothing queued survives the exit.  That matches how open
+				 * intervals and profile counters are treated, so re-enabling
+				 * starts clean; but say so rather than discarding silently.
+				 */
+				report_closed_overflow(now, true);
+				if (closed_count - closed_head > 0)
+					ereport(LOG,
+							(errmsg("dbblue wait sampler: discarding %d closed wait interval(s) not yet written to wait_history",
+									closed_count - closed_head)));
+
 				ereport(LOG,
 						(errmsg("dbblue wait sampler: sampling disabled, releasing connection to database \"%s\"",
 								dbblue_wait_sampling_database)));
@@ -475,6 +602,11 @@ WaitSamplerMain(Datum main_arg)
 				hash_destroy(profile_hash);
 				profile_hash = make_profile_hash();
 			}
+			profile_window_start = 0;
+
+			/* Never connected, so nothing can be queued; keep it that way. */
+			closed_head = 0;
+			closed_count = 0;
 
 			sleep_ms = 5000;
 		}
@@ -750,7 +882,7 @@ static void
 probe_waits(void)
 {
 	int			i;
-	TimestampTz now = GetCurrentTimestamp();
+	TimestampTz now;
 
 	if (tracked == NULL)
 	{
@@ -768,10 +900,28 @@ probe_waits(void)
 	 */
 	INJECTION_POINT("dbblue-wait-sampler-probe-start", NULL);
 
+	/*
+	 * Make room for every interval this pass can close (at most one per proc
+	 * slot) now, outside ProcArrayLock: growing the queue allocates, and an
+	 * allocation failure must not happen while the lock is held.  The appends
+	 * below are plain stores into this reserved space.
+	 */
+	ensure_closed_headroom(tracked_count);
+
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
 
 	/* Lets tests raise an ERROR while ProcArrayLock is held. */
 	INJECTION_POINT("dbblue-wait-sampler-probe-locked", NULL);
+
+	/*
+	 * The pass timestamp.  It is read here, after the lock has been granted
+	 * and after the injection points above, so a pass that was held up
+	 * before this point (by lock contention, or by a test parking it) does
+	 * not stamp its observations with the time it was scheduled.  It is the
+	 * start_ts of every interval first observed in this pass and the end_ts
+	 * of every interval whose end is first observed in it.
+	 */
+	now = GetCurrentTimestamp();
 
 	for (i = 0; i < ProcGlobal->allProcCount; i++)
 	{
@@ -790,10 +940,13 @@ probe_waits(void)
 			 * Slot isn't occupied by a live backend right now.  Close out
 			 * any interval we were tracking for it, otherwise flush_history()
 			 * would keep upserting a stale row's end_ts forever for a
-			 * backend that's long gone.
+			 * backend that's long gone.  The interval is queued as closed.
 			 */
-			if (i < tracked_count)
+			if (i < tracked_count && tracked[i].valid)
+			{
+				enqueue_closed_interval(&tracked[i], now);
 				tracked[i].valid = false;
+			}
 			continue;
 		}
 
@@ -805,8 +958,11 @@ probe_waits(void)
 		if (wait_event_info == 0 && !dbblue_wait_sampling_sample_cpu)
 		{
 			/* Same reasoning as the empty-slot case above: don't ghost-extend. */
-			if (i < tracked_count)
+			if (i < tracked_count && tracked[i].valid)
+			{
+				enqueue_closed_interval(&tracked[i], now);
 				tracked[i].valid = false;
+			}
 			continue;
 		}
 
@@ -835,6 +991,13 @@ probe_waits(void)
 			tracked[i].wait_event_info != wait_event_info ||
 			tracked[i].queryid != queryid)
 		{
+			/*
+			 * The previous interval of this slot, if it was one, ends here:
+			 * queue it before the slot is overwritten.
+			 */
+			if (tracked[i].valid)
+				enqueue_closed_interval(&tracked[i], now);
+
 			tracked[i].valid = true;
 			tracked[i].pid = pid;
 			tracked[i].datid = datid;
@@ -855,18 +1018,188 @@ probe_waits(void)
 			profile_item->count++;
 		else
 			profile_item->count = 1;
+
+		/* The first sample into an empty window starts the window. */
+		if (profile_window_start == 0)
+			profile_window_start = now;
 	}
 	LWLockRelease(ProcArrayLock);
 }
 
 /*
- * Upsert every currently-tracked wait interval into wait_history, keyed by
- * (pid, start_ts).  Intervals that are still open get their end_ts pushed
- * forward every flush; intervals that already ended (the proc moved on to
- * a different wait, or exited) simply stop being touched again.
+ * Make sure the closed-interval queue has room for "need" more entries,
+ * growing it (up to DBBLUE_WS_QUEUE_MAX) if necessary.
+ *
+ * Called by probe_waits() before it takes ProcArrayLock, so that the appends
+ * made under the lock never allocate.  If the queue is already at its limit
+ * the room may still be insufficient; enqueue_closed_interval() then counts
+ * the entries it has to drop.
  */
 static void
-flush_history(void)
+ensure_closed_headroom(int need)
+{
+	int			live = closed_count - closed_head;
+	int			target;
+	int			newcap;
+
+	if (closed_cap - closed_count >= need)
+		return;
+
+	/* Reclaim the space of entries already committed by earlier flushes. */
+	if (closed_head > 0)
+	{
+		if (live > 0)
+			memmove(closed_q, closed_q + closed_head,
+					live * sizeof(DbblueWSClosedInterval));
+		closed_head = 0;
+		closed_count = live;
+
+		if (closed_cap - closed_count >= need)
+			return;
+	}
+
+	if (closed_cap >= DBBLUE_WS_QUEUE_MAX)
+		return;
+
+	target = Min(closed_count + need, DBBLUE_WS_QUEUE_MAX);
+	newcap = Max(closed_cap * 2, Min(DBBLUE_WS_QUEUE_INITIAL, DBBLUE_WS_QUEUE_MAX));
+	newcap = Max(newcap, target);
+	newcap = Min(newcap, DBBLUE_WS_QUEUE_MAX);
+
+	/*
+	 * A failed allocation raises ERROR and leaves the old array and the
+	 * bookkeeping exactly as they were.
+	 */
+	if (closed_q == NULL)
+		closed_q = (DbblueWSClosedInterval *)
+			MemoryContextAlloc(waitsampler_cxt,
+							   newcap * sizeof(DbblueWSClosedInterval));
+	else
+		closed_q = (DbblueWSClosedInterval *)
+			repalloc(closed_q, newcap * sizeof(DbblueWSClosedInterval));
+	closed_cap = newcap;
+}
+
+/*
+ * Append a closed interval to the queue.  Called with ProcArrayLock held, so
+ * it must not allocate or raise an error: it is a bounds check, a struct
+ * store and a counter increment.  When the queue is full the interval is
+ * dropped and counted; report_closed_overflow() announces the loss.
+ */
+static void
+enqueue_closed_interval(const DbblueWSTrackedProc *t, TimestampTz end_ts)
+{
+	DbblueWSClosedInterval *c;
+
+	if (closed_count >= closed_cap)
+	{
+		closed_overflow++;
+		return;
+	}
+
+	c = &closed_q[closed_count];
+	c->pid = t->pid;
+	c->datid = t->datid;
+	c->wait_event_info = t->wait_event_info;
+	c->queryid = t->queryid;
+	c->start_ts = t->start_ts;
+	c->end_ts = end_ts;
+	closed_count++;
+}
+
+/*
+ * Emit the loss report for intervals dropped because the queue was full, at
+ * most once per DBBLUE_WS_OVERFLOW_LOG_MS unless "force".  The counter is
+ * cleared only after the report has been emitted, so a report suppressed by
+ * the rate limit (or an ERROR before it) never loses the count.
+ */
+static void
+report_closed_overflow(TimestampTz now, bool force)
+{
+	if (closed_overflow == 0)
+		return;
+
+	if (!force && overflow_last_report != 0 &&
+		now - overflow_last_report < DBBLUE_WS_OVERFLOW_LOG_MS * INT64CONST(1000))
+		return;
+
+	ereport(LOG,
+			(errmsg("dbblue wait sampler: dropped %llu closed wait interval(s) because the history queue is full",
+					(unsigned long long) closed_overflow),
+			 errdetail("The queue holds at most %d intervals and could not be written to wait_history fast enough.",
+					   DBBLUE_WS_QUEUE_MAX)));
+
+	closed_overflow = 0;
+	overflow_last_report = now;
+}
+
+/*
+ * Upsert one wait_history row with the prepared plan.  Must be called inside
+ * the transaction and SPI connection opened by flush_history_xact().
+ */
+static void
+history_upsert(int pid, Oid datid, uint32 wait_event_info, int64 queryid,
+			   TimestampTz start_ts, TimestampTz end_ts)
+{
+	const char *event_type = pgstat_get_wait_event_type(wait_event_info);
+	const char *event = pgstat_get_wait_event(wait_event_info);
+	Datum		values[7];
+	char		nulls[7];
+	int			rc;
+
+	memset(nulls, ' ', sizeof(nulls));
+	values[0] = Int32GetDatum(pid);
+	values[1] = ObjectIdGetDatum(datid);
+	if (event_type)
+		values[2] = CStringGetTextDatum(event_type);
+	else
+		nulls[2] = 'n';
+	if (event)
+		values[3] = CStringGetTextDatum(event);
+	else
+		nulls[3] = 'n';
+	if (queryid != 0)
+		values[4] = Int64GetDatum(queryid);
+	else
+		nulls[4] = 'n';
+	values[5] = TimestampTzGetDatum(start_ts);
+	values[6] = TimestampTzGetDatum(end_ts);
+
+	rc = SPI_execute_plan(history_plan, values, nulls, false, 0);
+
+	/*
+	 * An INSERT without RETURNING reports SPI_OK_INSERT and the number of rows
+	 * it wrote; ON CONFLICT DO UPDATE counts an updated row too, so a
+	 * successful upsert always writes exactly one.  A failure while executing
+	 * raises ERROR by itself, so what can reach this test is a statement that
+	 * "succeeded" without storing the row (for instance a BEFORE INSERT
+	 * trigger on the table returning NULL).  That must not be tolerated: the
+	 * caller would go on to commit the chunk and advance closed_head, and the
+	 * interval would be lost for good.  Raising ERROR aborts the transaction,
+	 * leaves the chunk at the head of the queue, and lets the retry write it.
+	 */
+	if (rc != SPI_OK_INSERT || SPI_processed != 1)
+		ereport(ERROR,
+				(errmsg("dbblue wait sampler: wait_history upsert for pid %d did not write exactly one row",
+						pid),
+				 errdetail("SPI result %s, %llu row(s) processed.",
+						   SPI_result_code_string(rc),
+						   (unsigned long long) SPI_processed)));
+}
+
+/*
+ * Write one transaction's worth of history: the "nchunk" queued closed
+ * intervals at "chunk", and, if "with_open", an upsert of every currently
+ * tracked open interval with end_ts = now.
+ *
+ * Everything is committed or rolled back together.  This function does not
+ * touch the queue; the caller advances closed_head once it returns, i.e. only
+ * after the commit.  If an ERROR escapes, the transaction is aborted by the
+ * sampler's recovery handler and the chunk is still at the head of the queue.
+ */
+static void
+flush_history_xact(const DbblueWSClosedInterval *chunk, int nchunk,
+				   bool with_open)
 {
 	static const char *sql =
 		"INSERT INTO dbblue_catalog.wait_history "
@@ -878,65 +1211,120 @@ flush_history(void)
 		"wait_event = EXCLUDED.wait_event, "
 		"queryid = EXCLUDED.queryid";
 	static const Oid argtypes[7] = {INT4OID, OIDOID, TEXTOID, TEXTOID, INT8OID, TIMESTAMPTZOID, TIMESTAMPTZOID};
-	Datum		values[7];
-	char		nulls[7];
 	int			i;
-	TimestampTz now;
-	bool		any = false;
-
-	for (i = 0; i < tracked_count; i++)
-		if (tracked[i].valid)
-		{
-			any = true;
-			break;
-		}
-	if (!any)
-		return;
-
-	now = GetCurrentTimestamp();
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
 
-	for (i = 0; i < tracked_count; i++)
+	/*
+	 * Prepare the upsert once and keep it.  SPI_keepplan() moves the plan out
+	 * of the SPI procedure context (which SPI_finish() frees) into a saved
+	 * plan that lives until the process ends and is not tied to any
+	 * transaction, so later flush transactions reuse it.  It is revalidated by
+	 * the plan cache on each execution, so dropping and re-creating the table
+	 * (ensure_schema() after a recovery) is handled by replanning, and the
+	 * pinned search_path is part of the plan's validity check.  history_plan
+	 * is assigned only after SPI_keepplan() has succeeded, so an ERROR before
+	 * that leaves it NULL and the next flush prepares again.
+	 */
+	if (history_plan == NULL)
 	{
-		const char *event_type,
-				   *event;
+		SPIPlanPtr	plan = SPI_prepare(sql, 7, (Oid *) argtypes);
 
-		if (!tracked[i].valid)
-			continue;
+		if (plan == NULL)
+			elog(ERROR, "dbblue wait sampler: SPI_prepare failed for the wait_history upsert: %s",
+				 SPI_result_code_string(SPI_result));
+		if (SPI_keepplan(plan))
+			elog(ERROR, "dbblue wait sampler: SPI_keepplan failed for the wait_history upsert");
+		history_plan = plan;
+	}
 
-		event_type = pgstat_get_wait_event_type(tracked[i].wait_event_info);
-		event = pgstat_get_wait_event(tracked[i].wait_event_info);
+	for (i = 0; i < nchunk; i++)
+		history_upsert(chunk[i].pid, chunk[i].datid, chunk[i].wait_event_info,
+					   chunk[i].queryid, chunk[i].start_ts, chunk[i].end_ts);
 
-		memset(nulls, ' ', sizeof(nulls));
-		values[0] = Int32GetDatum(tracked[i].pid);
-		values[1] = ObjectIdGetDatum(tracked[i].datid);
-		if (event_type)
-			values[2] = CStringGetTextDatum(event_type);
-		else
-			nulls[2] = 'n';
-		if (event)
-			values[3] = CStringGetTextDatum(event);
-		else
-			nulls[3] = 'n';
-		if (tracked[i].queryid != 0)
-			values[4] = Int64GetDatum(tracked[i].queryid);
-		else
-			nulls[4] = 'n';
-		values[5] = TimestampTzGetDatum(tracked[i].start_ts);
-		values[6] = TimestampTzGetDatum(now);
+	if (with_open)
+	{
+		TimestampTz now = GetCurrentTimestamp();
 
-		if (SPI_execute_with_args(sql, 7, (Oid *) argtypes, values, nulls, false, 0) != SPI_OK_INSERT)
-			elog(WARNING, "dbblue wait sampler: failed to upsert wait_history row for pid %d",
-				 tracked[i].pid);
+		for (i = 0; i < tracked_count; i++)
+		{
+			if (!tracked[i].valid)
+				continue;
+
+			history_upsert(tracked[i].pid, tracked[i].datid,
+						   tracked[i].wait_event_info, tracked[i].queryid,
+						   tracked[i].start_ts, now);
+		}
 	}
 
 	SPI_finish();
 	PopActiveSnapshot();
+
+	/* Lets tests raise an ERROR (or park) with the writes done but uncommitted. */
+	INJECTION_POINT("dbblue-wait-sampler-flush-precommit", NULL);
+
 	CommitTransactionCommand();
+
+	/*
+	 * Lets tests raise an ERROR once the rows are durable but before the
+	 * caller has advanced the queue head: the chunk is then written again by
+	 * the retry, which the upsert makes harmless.
+	 */
+	INJECTION_POINT("dbblue-wait-sampler-flush-committed", NULL);
+}
+
+/*
+ * Write wait_history: first the queued closed intervals, in chunks of
+ * DBBLUE_WS_FLUSH_CHUNK entries, one transaction per chunk, then upsert every
+ * still-open tracked interval with end_ts = now (keyed by (pid, start_ts),
+ * so an open interval's end_ts keeps advancing until it closes).  The open
+ * intervals travel in the last chunk's transaction, or in a transaction of
+ * their own if nothing is queued.
+ *
+ * Queue entries are removed only after the transaction that wrote them has
+ * committed, so a chunk that fails stays at the head and chunks that already
+ * committed are not written again.  An entry may be written twice only if an
+ * ERROR strikes between its commit and the head advance, and the upsert
+ * overwrites the row it already wrote with identical values.
+ */
+static void
+flush_history(void)
+{
+	bool		has_open = false;
+	bool		open_done = false;
+	int			i;
+
+	for (i = 0; i < tracked_count; i++)
+		if (tracked[i].valid)
+		{
+			has_open = true;
+			break;
+		}
+
+	/* Queued intervals count as work even when no slot is currently open. */
+	if (closed_head >= closed_count && !has_open)
+		return;
+
+	while (closed_head < closed_count)
+	{
+		int			n = Min(DBBLUE_WS_FLUSH_CHUNK, closed_count - closed_head);
+		bool		last = (closed_head + n >= closed_count);
+
+		flush_history_xact(closed_q + closed_head, n, last && has_open);
+		if (last && has_open)
+			open_done = true;
+
+		/* Committed: only now does the chunk leave the queue. */
+		closed_head += n;
+	}
+	closed_head = 0;
+	closed_count = 0;
+
+	if (has_open && !open_done)
+		flush_history_xact(NULL, 0, true);
 }
 
 /*
@@ -956,13 +1344,24 @@ flush_profile(void)
 	HASH_SEQ_STATUS scan;
 	DbblueWSProfileItem *item;
 	TimestampTz now;
-	TimestampTz window_start = GetCurrentTimestamp() -
-	((int64) dbblue_wait_sampling_profile_period * INT64CONST(1000));
+	TimestampTz window_start;
 
 	if (hash_get_num_entries(profile_hash) == 0)
 		return;
 
 	now = GetCurrentTimestamp();
+
+	/*
+	 * The window began when its first sample was taken (set by probe_waits()),
+	 * not "profile_period before now": the window is longer than the period
+	 * whenever the sampler was delayed (a flush, a retention sweep, a stall),
+	 * and starts later than that after an error, a disable or an empty window.
+	 * A non-empty hash always has a start; the fallback only keeps the row
+	 * well-formed if that invariant were ever broken.
+	 */
+	window_start = profile_window_start;
+	if (window_start == 0 || window_start > now)
+		window_start = now;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -1005,6 +1404,7 @@ flush_profile(void)
 	/* Reset for the next window */
 	hash_destroy(profile_hash);
 	profile_hash = make_profile_hash();
+	profile_window_start = 0;
 }
 
 /*
