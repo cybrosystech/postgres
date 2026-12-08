@@ -41,7 +41,12 @@ extern bool check_canonical_path(char **newval, void **extra, GucSource source);
 extern void assign_checkpoint_completion_target(double newval, void *extra);
 extern void assign_dbblue_autoprepare_enabled(bool newval, void *extra);
 extern bool check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source);
-extern bool check_dbblue_pinner_database(char **newval, void **extra, GucSource source);
+extern bool check_dbblue_pinned_tables(char **newval, void **extra,
+										GucSource source);
+extern bool check_dbblue_pinner_enabled(bool *newval, void **extra,
+									   GucSource source);
+extern bool check_dbblue_pinner_database(char **newval, void **extra,
+										 GucSource source);
 extern void assign_dbblue_safe_mode(bool newval, void *extra);
 extern bool check_dbblue_standby_directory(char **newval, void **extra, GucSource source);
 extern bool check_dbblue_standby_user(char **newval, void **extra, GucSource source);

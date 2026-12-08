@@ -4,9 +4,6 @@
  * Background worker: reads dbblue_pinned_tables from the GUC, preloads
  * those relations into shared_buffers and applies soft-pin flags.
  *
- * DROP THIS FILE into: contrib/pg_prewarm/db_blue_pinner.c
- * Add it to contrib/pg_prewarm/Makefile OBJS list.
- *
  * REGISTRATION: the worker is registered from core (DBBlueRegisterPinnerWorker
  * in bufmgr.c), gated by dbblue_pinner_enabled — no shared_preload_libraries
  * entry required. This library only needs to export DBBluePinnerMain.
@@ -19,6 +16,7 @@
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "executor/spi.h"
@@ -37,8 +35,10 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 #include "utils/varlena.h"
 #include "db_blue_pinner.h"
 #include "utils/wait_event.h"   /* PG_WAIT_EXTENSION */
@@ -56,10 +56,11 @@
 /*
  * dbblue_pinned_tables
  *
- * Comma-separated list of table names to keep warm in shared_buffers.
+ * Comma-separated list of tables to keep warm in shared_buffers.
  * Supports two-tier syntax:
  *
- *   "table_name"            → Tier 2 (OLTP, yields under pressure)
+ *   "table_name"            → Tier 2 (OLTP, yields under pressure); a
+ *                             schema-qualified name "schema.table" is accepted
  *   "table_name:tier1"      → Tier 1 (never yield, metadata only)
  *
  * Example:
@@ -73,18 +74,21 @@
  * dbblue_pin_check_interval
  *
  * How often (seconds) the pinner re-checks which tables need re-loading.
- * Set to 0 to disable periodic checks (prewarm on startup only).
+ * Set to 0 to disable periodic checks (prewarm on startup only).  The
+ * worker stays alive while idle, so a reload with a positive value resumes
+ * the cycles.
  *
- * Recommended: 300 (5 minutes). Under heavy autovacuum activity or
- * when reports run frequently, consider 60-120.
+ * Default: 30. A longer interval (for example 300) means less worker
+ * activity; a shorter one makes list changes take effect sooner.
  */
 
 /*
  * dbblue_max_pin_size_percent
  *
  * Maximum percentage of shared_buffers the pinner may occupy with
- * pinned data. The pinner sorts pinned_tables by access frequency
- * (from pg_stat_user_tables) and fills up to this budget.
+ * pinned data. Tables are taken in tier order (tier 1 first), then in the
+ * order they appear in dbblue_pinned_tables, until this budget is used up.
+ * The share is a reservation: pinned pages are not released automatically.
  *
  * IMPORTANT: Leave at least 60% free for normal OLTP working set.
  * Recommended: 25-40%. Never set above 60%.
@@ -94,8 +98,8 @@
  * dbblue_pinner_database
  *
  * The database the pinner worker connects to. For single-database
- * Odoo setups, set this to your Odoo database name. For multi-DB
- * setups, run one pinner per database (future enhancement).
+ * Odoo setups, set this to your Odoo database name. Only one database is
+ * served per server.
  */
 
 /*
@@ -104,10 +108,11 @@
  * Minimum total access count (seq_scan + idx_scan from
  * pg_stat_user_tables) a table must have before the pinner considers
  * it a candidate. Tables below this threshold are skipped even if
- * listed in pinned_tables. Prevents warming tables that are
- * configured but never actually accessed.
+ * listed in dbblue_pinned_tables.
  *
- * Set to 0 to disable this filter (always warm listed tables).
+ * Defaults to 0: a table named in dbblue_pinned_tables is an explicit
+ * request, and access counts are zero after a restart or crash, so a
+ * non-zero default would pin nothing on a cold start.
  */
 
 /* =========================================================================
@@ -119,15 +124,28 @@
  * PinEntry — one resolved entry from the pinned_tables GUC.
  * The pinner resolves table names → OIDs once per cycle.
  */
+/* room for a schema-qualified name: schema.table */
+#define PIN_NAME_LEN    (2 * NAMEDATALEN)
+
+/* one index whose cache coverage is measured in the same pass as the heaps */
+typedef struct IndexProbe
+{
+    int     owner;          /* index into entries[] */
+    int32   relpages;       /* the index's pg_class.relpages */
+} IndexProbe;
+
 typedef struct PinEntry
 {
-    char    table_name[NAMEDATALEN];
+    char    table_name[PIN_NAME_LEN];   /* [schema.]table */
     Oid     relid;          /* pg_class.oid */
     Oid     relfileOid;     /* pg_class.relfilenode */
     Oid     relspcOid;      /* pg_class.reltablespace */
     int64   table_size;     /* bytes, from pg_total_relation_size */
     int64   access_count;   /* seq_scan + idx_scan */
-    float4  cache_ratio;    /* fraction currently in shared_buffers */
+    int     list_pos;       /* position in dbblue_pinned_tables */
+    int32   relpages;       /* pg_class.relpages */
+    float4  cache_ratio;    /* fraction of the heap in shared_buffers */
+    bool    idx_cold;       /* tier 1: some index is under 80% cached */
     uint8   tier;           /* SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2 */
 } PinEntry;
 
@@ -148,30 +166,35 @@ static void  PinnerRunCycleSafe(void);
 static void  DBBluePinnerEnsureExtensions(void);
 static int   ResolvePinEntries(PinEntry *entries, int max_entries);
 static void  SortEntriesByAccessCount(PinEntry *entries, int nentries);
-static float4 GetRelCacheRatio(Oid relid);
+static int32 GetRelPages(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
-static int64 GetRelAccessCount(const char *table_name);
-static void  PrewarmRelationIntoBuffers(PinEntry *entry);
-static void  SoftPinRelationIndexes(PinEntry *entry);
+static int64 GetRelAccessCount(Oid relid);
+static void  PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap);
+static void  AppendIndexProbes(PinEntry *e, int owner, int nentries,
+                               SoftPinTarget **ct, struct IndexProbe **pr,
+                               int *nprobes, int *probecap);
+static void  RecordIndexPins(PinEntry *entry);
 static uint8 ParseTierSuffix(char *table_name);
 static void  PinnerHandleSignals(void);
 static void  PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier);
-static void  PinnerReleaseDropped(void);
+static void  PinnerApplyPins(void);
 
 static bool pinner_shutdown_requested = false;
 
 /*
  * Relations whose buffers this worker has soft-pinned.  "pinned_last" is what
  * the previous successful cycle left pinned; "pinned_building" is collected
- * during the running cycle.  At the end of a cycle anything in pinned_last
- * but not in pinned_building -- a table removed from dbblue_pinned_tables, or
- * one that no longer fits the budget -- is unpinned, then the two are swapped.
- * Both live in TopMemoryContext so they survive across cycles.
+ * during the running cycle.  At the end of a cycle, anything in pinned_last
+ * but not in pinned_building -- a table removed from dbblue_pinned_tables, one
+ * below dbblue_min_access_count, or one that no longer fits the budget -- is
+ * unpinned, then the two arrays are swapped.  Both live in TopMemoryContext
+ * so they survive across cycles.
  */
 typedef struct PinnedRel
 {
     Oid     spcOid;
     Oid     relfileOid;
+    uint8   tier;
 } PinnedRel;
 
 static PinnedRel *pinned_last = NULL;
@@ -180,6 +203,33 @@ static int  pinned_last_cap = 0;
 static PinnedRel *pinned_building = NULL;
 static int  pinned_building_n = 0;
 static int  pinned_building_cap = 0;
+
+/*
+ * Tables skipped because they did not fit the budget.  Their state does not
+ * change from one cycle to the next, so each is logged once when it becomes
+ * over budget and once when it stops being so, not on every cycle.
+ * "over_last" is the previous successful cycle's set, "over_now" this
+ * cycle's.
+ */
+typedef struct OverBudgetSet
+{
+    int     n;
+    char    names[MAX_PIN_ENTRIES][PIN_NAME_LEN];
+} OverBudgetSet;
+
+static OverBudgetSet over_last;
+static OverBudgetSet over_now;
+
+static bool
+OverBudgetContains(const OverBudgetSet *set, const char *name)
+{
+    int     i;
+
+    for (i = 0; i < set->n; i++)
+        if (strcmp(set->names[i], name) == 0)
+            return true;
+    return false;
+}
 
 /* =========================================================================
  * INTERNAL HELPERS
@@ -283,11 +333,74 @@ PinnerRunCycleSafe(void)
         EmitErrorReport();
         FlushErrorState();
         AbortCurrentTransaction();
-        elog(LOG,
-             "db_blue pinner: cycle failed; worker continues, will retry next "
-             "interval");
+        if (DBBluePinner_check_interval > 0)
+            elog(LOG,
+                 "db_blue pinner: cycle failed; worker continues, will retry "
+                 "in %ds", DBBluePinner_check_interval);
+        else
+            elog(LOG,
+                 "db_blue pinner: cycle failed; dbblue_pin_check_interval is "
+                 "0, so there will be no retry until the next restart");
     }
     PG_END_TRY();
+}
+
+/*
+ * Connection-failure backoff.
+ *
+ * If the worker cannot connect (for example the configured database does
+ * not exist), BackgroundWorkerInitializeConnection ends it with a FATAL
+ * error, and the postmaster would restart it every bgw_restart_time (10 s)
+ * forever, logging a FATAL line each time. This callback is registered
+ * before the connection attempt; if the process exits before
+ * pinner_connected is set, it logs a hint and waits PINNER_CONNECT_BACKOFF_MS
+ * before letting the process exit, so the restarts, and the log noise, happen
+ * about once a minute. A shutdown request cuts the wait short.
+ */
+#define PINNER_CONNECT_BACKOFF_MS   60000
+
+static bool pinner_connected = false;
+
+static void
+PinnerConnectBackoff(int code, Datum arg)
+{
+    if (pinner_connected)
+        return;
+
+    elog(LOG, "db_blue pinner: could not connect to database \"%s\"; "
+         "set dbblue_pinner_database to your Odoo database. "
+         "Retrying in %d s",
+         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         PINNER_CONNECT_BACKOFF_MS / 1000);
+
+    /*
+     * The latch may already be set (it is shared with the failed startup),
+     * so reset it and wait in a loop until the full backoff has passed or a
+     * shutdown is requested.
+     */
+    {
+        TimestampTz end = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                      PINNER_CONNECT_BACKOFF_MS);
+
+        for (;;)
+        {
+            long    left_ms;
+            long    secs;
+            int     usecs;
+
+            ResetLatch(MyLatch);
+            if (ShutdownRequestPending)
+                break;
+            TimestampDifference(GetCurrentTimestamp(), end, &secs, &usecs);
+            left_ms = secs * 1000L + usecs / 1000;
+            if (left_ms <= 0)
+                break;
+            (void) WaitLatch(MyLatch,
+                             WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                             left_ms,
+                             PG_WAIT_EXTENSION);
+        }
+    }
 }
 
 void
@@ -295,15 +408,25 @@ DBBluePinnerMain(Datum main_arg)
 {
     /* Setup signal handlers */
     pqsignal(SIGHUP,  SignalHandlerForConfigReload);
-    pqsignal(SIGTERM, die);
+    /*
+     * Until we are connected, SIGTERM only sets ShutdownRequestPending: die()
+     * does nothing useful once a failed connection has started proc_exit,
+     * and PinnerConnectBackoff needs to see the request to stop waiting.
+     */
+    pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
     BackgroundWorkerUnblockSignals();
 
-    /* Connect to Odoo database */
+    /* Connect to Odoo database (see PinnerConnectBackoff for failures) */
+    before_shmem_exit(PinnerConnectBackoff, (Datum) 0);
     BackgroundWorkerInitializeConnection(
         DBBluePinner_database ? DBBluePinner_database : "postgres",
         NULL,
         0
     );
+    pinner_connected = true;
+    pqsignal(SIGTERM, die);
+    if (ShutdownRequestPending)
+        proc_exit(0);
 
     elog(LOG, "db_blue pinner started (database: %s, interval: %ds, "
          "max_pin_pct: %d%%)",
@@ -338,12 +461,36 @@ DBBluePinnerMain(Datum main_arg)
         if (pinner_shutdown_requested)
             break;
 
-        /* If interval is 0, do startup prewarm only */
+        /*
+         * Interval 0 means "no periodic cycles", not "exit": stay alive and
+         * idle, so that setting a positive interval and reloading brings the
+         * pinner back without a server restart.  (A worker that exits with
+         * status 0 is never restarted by the postmaster.)
+         */
         if (DBBluePinner_check_interval == 0)
         {
-            elog(LOG, "db_blue pinner: pin_check_interval=0, "
-                 "startup prewarm complete, exiting");
-            break;
+            elog(LOG, "db_blue pinner: pin_check_interval=0, periodic "
+                 "cycles are off; waiting for a reload that sets a "
+                 "positive interval");
+
+            while (DBBluePinner_check_interval == 0 &&
+                   !pinner_shutdown_requested)
+            {
+                (void) WaitLatch(MyLatch,
+                                 WL_LATCH_SET | WL_EXIT_ON_PM_DEATH,
+                                 -1L,
+                                 PG_WAIT_EXTENSION);
+                ResetLatch(MyLatch);
+                PinnerHandleSignals();
+            }
+
+            if (pinner_shutdown_requested)
+                break;
+
+            elog(LOG, "db_blue pinner: pin_check_interval is now %ds, "
+                 "resuming periodic cycles", DBBluePinner_check_interval);
+            PinnerRunCycleSafe();
+            continue;
         }
 
         sleep_ms = DBBluePinner_check_interval * 1000;
@@ -353,14 +500,6 @@ DBBluePinnerMain(Datum main_arg)
                          sleep_ms,
                          PG_WAIT_EXTENSION);
         ResetLatch(MyLatch);
-
-        /*
-         * SIGTERM (die) only flags a pending shutdown; it is acted on here.
-         * Cycles that run no SPI queries (e.g. an empty dbblue_pinned_tables)
-         * never reach a CHECK_FOR_INTERRUPTS() of their own, and without
-         * this the worker would ignore a server shutdown forever.
-         */
-        CHECK_FOR_INTERRUPTS();
 
         PinnerHandleSignals();
 
@@ -374,14 +513,13 @@ DBBluePinnerMain(Datum main_arg)
 }
 
 /*
- * PinAndRemember — soft-pin one relation's resident buffers and record it, so
- * a later cycle can unpin it if it leaves the pinned set.
+ * PinAndRemember — record one relation file as part of this cycle's pinned
+ * set.  Nothing is stamped here: PinnerApplyPins() stamps the whole set (and
+ * clears the files that left it) in a single pass over the cache.
  */
 static void
 PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier)
 {
-    SoftPinRelationBuffers(spcOid, MyDatabaseId, relfileOid, tier);
-
     if (pinned_building_n >= pinned_building_cap)
     {
         int     newcap = Max(64, pinned_building_cap * 2);
@@ -396,18 +534,33 @@ PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier)
     }
     pinned_building[pinned_building_n].spcOid = spcOid;
     pinned_building[pinned_building_n].relfileOid = relfileOid;
+    pinned_building[pinned_building_n].tier = tier;
     pinned_building_n++;
 }
 
 /*
- * PinnerReleaseDropped — unpin every relation pinned last cycle that was not
- * pinned this cycle, then make this cycle's set the "last" set.
+ * PinnerApplyPins — stamp this cycle's pinned set and unpin every file that
+ * was pinned last cycle but is not pinned now, all in ONE pass over the
+ * cache (SoftPinWalk), then make this cycle's set the "last" set.
  */
 static void
-PinnerReleaseDropped(void)
+PinnerApplyPins(void)
 {
+    SoftPinTarget *targets;
+    int         ntargets = 0;
     PinnedRel  *tmp;
     int         tmp_cap;
+
+    targets = palloc((pinned_building_n + pinned_last_n + 1) *
+                     sizeof(SoftPinTarget));
+
+    for (int j = 0; j < pinned_building_n; j++)
+    {
+        targets[ntargets].spcOid = pinned_building[j].spcOid;
+        targets[ntargets].relNumber = pinned_building[j].relfileOid;
+        targets[ntargets].tier = pinned_building[j].tier;
+        ntargets++;
+    }
 
     for (int i = 0; i < pinned_last_n; i++)
     {
@@ -427,10 +580,17 @@ PinnerReleaseDropped(void)
         {
             elog(LOG,
                  "db_blue pinner: unpinning relfilenode %u (no longer in "
-                 "dbblue_pinned_tables or over budget)", old->relfileOid);
-            ClearSoftPinForRelation(old->spcOid, MyDatabaseId, old->relfileOid);
+                 "dbblue_pinned_tables, below the access threshold, or over "
+                 "budget)", old->relfileOid);
+            targets[ntargets].spcOid = old->spcOid;
+            targets[ntargets].relNumber = old->relfileOid;
+            targets[ntargets].tier = SOFT_PIN_TIER_NONE;
+            ntargets++;
         }
     }
+
+    SoftPinWalk(MyDatabaseId, targets, ntargets, true);
+    pfree(targets);
 
     /* this cycle's set becomes the previous set; reuse the old array */
     tmp = pinned_last;
@@ -471,6 +631,7 @@ PinnerRunCycle(void)
 
     elog(DEBUG1, "db_blue pinner: starting cycle");
     pinned_building_n = 0;
+    over_now.n = 0;
 
     /* ---- Calculate byte budget ---- */
     budget_bytes = (int64) NBuffers * BLCKSZ *
@@ -494,7 +655,9 @@ PinnerRunCycle(void)
     {
         /*
          * The list could not be parsed.  Do not treat that as "pin nothing":
-         * leave the current pins in place until the setting is fixed.
+         * leave the current pins in place until the setting is fixed.  (The
+         * check hook rejects such a value from SET and ALTER SYSTEM, but one
+         * read from the configuration file is accepted.)
          */
         keep_pins = true;
         goto cycle_end;
@@ -507,7 +670,49 @@ PinnerRunCycle(void)
         goto cycle_end;
     }
 
-    /* ---- Sort: highest access count first ---- */
+    /*
+     * ---- How much of each table is already cached: ONE pass over the
+     * cache for all tables (was one pg_buffercache query per table). ----
+     */
+    {
+        int         probecap = 16;
+        int         nprobes = 0;
+        SoftPinTarget *ct = palloc((nentries + probecap) *
+                                   sizeof(SoftPinTarget));
+        IndexProbe *probes = palloc(probecap * sizeof(IndexProbe));
+
+        for (i = 0; i < nentries; i++)
+        {
+            ct[i].spcOid = entries[i].relspcOid;
+            ct[i].relNumber = entries[i].relfileOid;
+            ct[i].tier = SOFT_PIN_TIER_NONE;
+            entries[i].idx_cold = false;
+        }
+
+        /*
+         * Tier 1 tables also have their indexes prewarmed, so measure those
+         * too.  A rewrite (VACUUM FULL, CLUSTER, REINDEX) gives the indexes
+         * new files that are not loaded through shared_buffers; the heap
+         * ratio alone can still say "cached" while the indexes are cold.
+         */
+        for (i = 0; i < nentries; i++)
+            if (entries[i].tier == SOFT_PIN_TIER_1)
+                AppendIndexProbes(&entries[i], i, nentries,
+                                  &ct, &probes, &nprobes, &probecap);
+
+        SoftPinWalk(MyDatabaseId, ct, nentries + nprobes, false);
+        for (i = 0; i < nentries; i++)
+            entries[i].cache_ratio = (float4) ct[i].nbuffers /
+                                     (float4) Max(entries[i].relpages, 1);
+        for (i = 0; i < nprobes; i++)
+            if ((float4) ct[nentries + i].nbuffers /
+                (float4) Max(probes[i].relpages, 1) < 0.80f)
+                entries[probes[i].owner].idx_cold = true;
+        pfree(ct);
+        pfree(probes);
+    }
+
+    /* ---- Sort: tier 1 first, then the order given in the list ---- */
     SortEntriesByAccessCount(entries, nentries);
 
     /* ---- Process each table ---- */
@@ -530,16 +735,19 @@ PinnerRunCycle(void)
         /* Check budget */
         if (used_bytes + e->table_size > budget_bytes)
         {
-            elog(LOG,
-                 "db_blue pinner: budget reached at \"%s\" "
-                 "(used %ldMB of %ldMB budget)",
+            /* Log at LOG only the first time; later cycles are DEBUG1. */
+            elog(OverBudgetContains(&over_last, e->table_name) ? DEBUG1 : LOG,
+                 "db_blue pinner: \"%s\" (%ldMB) is not pinned: it does not "
+                 "fit the budget (used %ldMB of %ldMB)",
                  e->table_name,
+                 (long) (e->table_size / (1024 * 1024)),
                  (long) (used_bytes   / (1024 * 1024)),
                  (long) (budget_bytes / (1024 * 1024)));
+            strlcpy(over_now.names[over_now.n++], e->table_name, PIN_NAME_LEN);
             continue;
         }
 
-        /* Prewarm if cache ratio is below 80% */
+        /* Prewarm if the heap is under 80% cached */
         if (e->cache_ratio < 0.80f)
         {
             elog(LOG,
@@ -550,7 +758,17 @@ PinnerRunCycle(void)
                  (long) (e->table_size / (1024 * 1024)),
                  e->tier);
 
-            PrewarmRelationIntoBuffers(e);
+            PrewarmRelationIntoBuffers(e, true);
+        }
+        else if (e->idx_cold)
+        {
+            /* heap is fine but an index is cold (e.g. rebuilt): reload them */
+            elog(LOG,
+                 "db_blue pinner: prewarming indexes of \"%s\" "
+                 "(heap %.0f%% cached, an index is under 80%%, tier %d)",
+                 e->table_name, e->cache_ratio * 100.0, e->tier);
+
+            PrewarmRelationIntoBuffers(e, false);
         }
         else
         {
@@ -560,29 +778,38 @@ PinnerRunCycle(void)
                  e->table_name, e->cache_ratio * 100.0);
         }
 
-        /* Apply soft-pin flag to all cached heap buffers */
+        /* Add the heap to this cycle's pinned set (stamped in one pass) */
         PinAndRemember(e->relspcOid, e->relfileOid, e->tier);
 
-        /*
-         * Also pin each index's buffers. SoftPinRelationBuffers stamps
-         * by relfilenode, which is per-relation — index relfilenodes
-         * differ from the heap's, so without this call indexes remain
-         * evictable even when the heap is fully protected. Applies to
-         * both tiers: protecting the heap of a hot OLTP table without
-         * its indexes still costs idx_blks_read under pressure.
-         */
-        SoftPinRelationIndexes(e);
+        /* Also add each index (own relfilenode) to the pinned set. */
+        RecordIndexPins(e);
 
         used_bytes += e->table_size;
     }
 
 cycle_end:
-    /* unpin whatever was pinned last cycle but is not pinned now */
+    /*
+     * Stamp this cycle's pins and unpin what left the set: one cache pass.
+     * Skipped when the list could not be parsed, so the pins and the
+     * over-budget set of the last good cycle stay as they are.
+     */
     if (!keep_pins)
-        PinnerReleaseDropped();
+        PinnerApplyPins();
 
     /* correct any drift in the shared count of soft-pinned buffers */
     RecountSoftPinnedBuffers();
+
+    /* tell the operator about tables that are no longer over budget */
+    if (!keep_pins)
+    {
+        for (i = 0; i < over_last.n; i++)
+            if (!OverBudgetContains(&over_now, over_last.names[i]))
+                elog(LOG,
+                     "db_blue pinner: \"%s\" is no longer over budget (it is "
+                     "now pinned, or no longer listed or skipped)",
+                     over_last.names[i]);
+        memcpy(&over_last, &over_now, sizeof(OverBudgetSet));
+    }
 
     SPI_finish();
     PopActiveSnapshot();
@@ -629,6 +856,37 @@ ParseTierSuffix(char *table_name)
 }
 
 /*
+ * ResolvePinName — turn "table" or "schema.table" into a relation OID.
+ *
+ * A plain name is looked up through the search path. With a dot, the part
+ * before the first dot is the schema. Returns InvalidOid if the schema or
+ * the relation does not exist.
+ */
+static Oid
+ResolvePinName(const char *name)
+{
+    const char *dot = strchr(name, '.');
+
+    if (dot == NULL)
+        return RelnameGetRelid(name);
+    else
+    {
+        char    schema[NAMEDATALEN];
+        Oid     nspid;
+
+        if ((size_t) (dot - name) >= sizeof(schema))
+            return InvalidOid;
+        memcpy(schema, name, dot - name);
+        schema[dot - name] = '\0';
+
+        nspid = get_namespace_oid(schema, true);
+        if (!OidIsValid(nspid))
+            return InvalidOid;
+        return get_relname_relid(dot + 1, nspid);
+    }
+}
+
+/*
  * ResolvePinEntries — turn the pinned_tables GUC string into a
  * populated PinEntry array with OIDs, sizes, and access counts.
  *
@@ -661,7 +919,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
     foreach(lc, namelist)
     {
         char       *raw_name;
-        char        table_name[NAMEDATALEN];
+        char        table_name[PIN_NAME_LEN];
         uint8       tier;
         Oid         relid;
         PinEntry   *e;
@@ -674,13 +932,13 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
         /* Trim whitespace */
         while (*raw_name == ' ') raw_name++;
 
-        strlcpy(table_name, raw_name, NAMEDATALEN);
+        strlcpy(table_name, raw_name, PIN_NAME_LEN);
 
         /* Parse and strip tier suffix */
         tier = ParseTierSuffix(table_name);
 
         /* Resolve name → OID */
-        relid = RelnameGetRelid(table_name);
+        relid = ResolvePinName(table_name);
         if (!OidIsValid(relid))
         {
             elog(WARNING,
@@ -693,7 +951,7 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
         e = &entries[nentries];
         MemSet(e, 0, sizeof(PinEntry));
 
-        strlcpy(e->table_name, table_name, NAMEDATALEN);
+        strlcpy(e->table_name, table_name, PIN_NAME_LEN);
         e->relid        = relid;
         e->relfileOid = GetRelFileNumber(relid);
         e->relspcOid    = get_rel_tablespace(relid);
@@ -701,8 +959,9 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
             e->relspcOid = MyDatabaseTableSpace;
         e->tier         = tier;
         e->table_size   = GetRelTotalSize(relid);
-        e->access_count = GetRelAccessCount(table_name);
-        e->cache_ratio  = GetRelCacheRatio(relid);
+        e->access_count = GetRelAccessCount(relid);
+        e->list_pos     = nentries;
+        e->relpages     = GetRelPages(relid);
 
         nentries++;
     }
@@ -748,22 +1007,23 @@ GetRelTotalSize(Oid relid)
 
 /*
  * GetRelAccessCount — total access count from pg_stat_user_tables.
- * Returns seq_scan + idx_scan for the given table name.
+ * Returns seq_scan + idx_scan for the given table, matched by OID so two
+ * same-named tables in different schemas cannot be confused.
  * Returns 0 if table has no statistics yet (never accessed).
  */
 static int64
-GetRelAccessCount(const char *table_name)
+GetRelAccessCount(Oid relid)
 {
     int         ret;
     int64       count = 0;
     static const char *query =
         "SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0) "
         "FROM pg_stat_user_tables "
-        "WHERE relname = $1";
+        "WHERE relid = $1";
     Datum       args[1];
-    Oid         argtypes[1] = { TEXTOID };
+    Oid         argtypes[1] = { OIDOID };
 
-    args[0] = CStringGetTextDatum(table_name);
+    args[0] = ObjectIdGetDatum(relid);
 
     ret = SPI_execute_with_args(query, 1, argtypes, args, NULL, true, 1);
     if (ret == SPI_OK_SELECT && SPI_processed > 0)
@@ -780,33 +1040,18 @@ GetRelAccessCount(const char *table_name)
 }
 
 /*
- * GetRelCacheRatio — fraction of relation pages currently in
- * shared_buffers. Uses pg_buffercache.
- *
- * Returns a value between 0.0 (nothing cached) and 1.0 (fully cached).
- *
- * NOTE: Requires pg_buffercache extension. If not installed,
- * returns 0.0 to force a prewarm (safe default).
+ * GetRelPages — pg_class.relpages for the table (at least 1 is applied by the
+ * caller).  The fraction of the table already cached is computed from this
+ * and the single-pass cache count in PinnerRunCycle; it used to be a
+ * pg_buffercache query per table, which materialised every buffer each time.
  */
-static float4
-GetRelCacheRatio(Oid relid)
+static int32
+GetRelPages(Oid relid)
 {
     int         ret;
-    float4      ratio = 0.0f;
+    int32       pages = 0;
     static const char *query =
-        "SELECT "
-        "  COALESCE(b.cached_blocks, 0)::float4 / "
-        "  GREATEST(c.relpages, 1)::float4 "
-        "FROM pg_class c "
-        "LEFT JOIN ("
-        "    SELECT relfilenode, count(*) AS cached_blocks "
-        "    FROM pg_buffercache "
-        "    WHERE relfilenode = pg_relation_filenode($1) "
-        "      AND relforknumber = 0 "
-        "    GROUP BY relfilenode "
-        ") b ON b.relfilenode = pg_relation_filenode($1) "
-        "WHERE c.oid = $1";
-
+        "SELECT relpages FROM pg_class WHERE oid = $1";
     Datum       args[1];
     Oid         argtypes[1] = { OIDOID };
 
@@ -816,14 +1061,14 @@ GetRelCacheRatio(Oid relid)
     if (ret == SPI_OK_SELECT && SPI_processed > 0)
     {
         bool    isnull;
-        ratio = DatumGetFloat4(
+        pages = DatumGetInt32(
                     SPI_getbinval(SPI_tuptable->vals[0],
                                   SPI_tuptable->tupdesc,
                                   1, &isnull));
-        if (isnull) ratio = 0.0f;
+        if (isnull) pages = 0;
     }
 
-    return ratio;
+    return pages;
 }
 
 /* =========================================================================
@@ -841,9 +1086,13 @@ CompareEntriesByAccessCount(const void *a, const void *b)
     if (ea->tier != eb->tier)
         return (ea->tier == SOFT_PIN_TIER_1) ? -1 : 1;
 
-    /* Within same tier: higher access count first */
-    if (eb->access_count > ea->access_count) return  1;
-    if (eb->access_count < ea->access_count) return -1;
+    /*
+     * Within the same tier: the order the user wrote in dbblue_pinned_tables.
+     * Access counts are zero after a restart or crash, so they cannot rank
+     * tables; list order is stable and predictable when the budget runs out.
+     */
+    if (ea->list_pos < eb->list_pos) return -1;
+    if (ea->list_pos > eb->list_pos) return  1;
     return 0;
 }
 
@@ -871,44 +1120,137 @@ SortEntriesByAccessCount(PinEntry *entries, int nentries)
  * the table only (indexes will warm naturally through query access).
  */
 static void
-PrewarmRelationIntoBuffers(PinEntry *entry)
+PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
 {
-    int     ret;
+    MemoryContext   oldcontext = CurrentMemoryContext;
+    ResourceOwner   oldowner = CurrentResourceOwner;
 
-    /* Prewarm main relation */
+    /*
+     * Run each table in its own subtransaction, so an error while warming one
+     * table is logged and skipped instead of aborting the whole cycle (which
+     * would leave the tables already warmed unstamped).
+     */
+    BeginInternalSubTransaction(NULL);
+    PG_TRY();
     {
-        static const char *query =
-            "SELECT pg_prewarm($1, 'buffer', 'main')";
-        Datum   args[1];
-        Oid     argtypes[1] = { TEXTOID };
+        int     ret;
 
-        args[0] = CStringGetTextDatum(entry->table_name);
-        ret = SPI_execute_with_args(query, 1, argtypes, args,
-                                    NULL, false, 1);
+        /*
+         * Prewarm the main relation. The OID is passed (not the name) so
+         * pg_prewarm opens exactly the relation the pinner resolved: names
+         * are lowercased when parsed as text, which broke quoted/mixed-case
+         * names and could pick a different schema's table.
+         */
+        if (do_heap)
+        {
+            static const char *query =
+                "SELECT pg_prewarm($1::oid::regclass, 'buffer', 'main')";
+            Datum   args[1];
+            Oid     argtypes[1] = { OIDOID };
 
-        if (ret != SPI_OK_SELECT)
-            elog(WARNING, "db_blue pinner: pg_prewarm failed for \"%s\"",
-                 entry->table_name);
+            args[0] = ObjectIdGetDatum(entry->relid);
+            ret = SPI_execute_with_args(query, 1, argtypes, args,
+                                        NULL, false, 1);
+
+            if (ret != SPI_OK_SELECT)
+                elog(WARNING, "db_blue pinner: pg_prewarm failed for \"%s\"",
+                     entry->table_name);
+        }
+
+        /* For Tier 1: also prewarm all indexes */
+        if (entry->tier == SOFT_PIN_TIER_1)
+        {
+            static const char *idx_query =
+                "SELECT pg_prewarm(indexrelid::oid::regclass, 'buffer', 'main') "
+                "FROM pg_index "
+                "WHERE indrelid = $1";
+            Datum   args[1];
+            Oid     argtypes[1] = { OIDOID };
+
+            args[0] = ObjectIdGetDatum(entry->relid);
+            ret = SPI_execute_with_args(idx_query, 1, argtypes, args,
+                                        NULL, false, 0);
+
+            if (ret != SPI_OK_SELECT)
+                elog(WARNING,
+                     "db_blue pinner: index prewarm failed for \"%s\"",
+                     entry->table_name);
+        }
+
+        ReleaseCurrentSubTransaction();
+        MemoryContextSwitchTo(oldcontext);
+        CurrentResourceOwner = oldowner;
     }
-
-    /* For Tier 1: also prewarm all indexes */
-    if (entry->tier == SOFT_PIN_TIER_1)
+    PG_CATCH();
     {
-        static const char *idx_query =
-            "SELECT pg_prewarm(indexrelid::regclass::text, 'buffer', 'main') "
-            "FROM pg_index "
-            "WHERE indrelid = $1";
-        Datum   args[1];
-        Oid     argtypes[1] = { OIDOID };
+        MemoryContextSwitchTo(oldcontext);
+        EmitErrorReport();
+        FlushErrorState();
+        RollbackAndReleaseCurrentSubTransaction();
+        MemoryContextSwitchTo(oldcontext);
+        CurrentResourceOwner = oldowner;
+        elog(LOG,
+             "db_blue pinner: prewarm of \"%s\" failed; skipping this table "
+             "and continuing",
+             entry->table_name);
+    }
+    PG_END_TRY();
+}
 
-        args[0] = ObjectIdGetDatum(entry->relid);
-        ret = SPI_execute_with_args(idx_query, 1, argtypes, args,
-                                    NULL, false, 0);
+/*
+ * AppendIndexProbes — add the table's indexes to the cache-coverage walk.
+ * ct[] has nentries heap slots followed by one slot per index probe; both
+ * arrays grow as needed.  Must be called inside a transaction with SPI.
+ */
+static void
+AppendIndexProbes(PinEntry *e, int owner, int nentries,
+                  SoftPinTarget **ct, IndexProbe **pr,
+                  int *nprobes, int *probecap)
+{
+    static const char *q =
+        "SELECT c.relfilenode, c.reltablespace, c.relpages "
+        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE i.indrelid = $1";
+    Datum       args[1];
+    Oid         argtypes[1] = { OIDOID };
 
-        if (ret != SPI_OK_SELECT)
-            elog(WARNING,
-                 "db_blue pinner: index prewarm failed for \"%s\"",
-                 entry->table_name);
+    args[0] = ObjectIdGetDatum(e->relid);
+    if (SPI_execute_with_args(q, 1, argtypes, args, NULL, true, 0) !=
+        SPI_OK_SELECT)
+        return;
+
+    for (uint64 k = 0; k < SPI_processed; k++)
+    {
+        bool        isnull;
+        Oid         fileoid;
+        Oid         spc;
+        int32       pages;
+        HeapTuple   tup = SPI_tuptable->vals[k];
+        TupleDesc   td = SPI_tuptable->tupdesc;
+
+        fileoid = DatumGetObjectId(SPI_getbinval(tup, td, 1, &isnull));
+        if (isnull || !OidIsValid(fileoid))
+            continue;
+        spc = DatumGetObjectId(SPI_getbinval(tup, td, 2, &isnull));
+        if (isnull || !OidIsValid(spc))
+            spc = MyDatabaseTableSpace;
+        pages = DatumGetInt32(SPI_getbinval(tup, td, 3, &isnull));
+        if (isnull)
+            pages = 0;
+
+        if (*nprobes >= *probecap)
+        {
+            *probecap *= 2;
+            *ct = repalloc(*ct, (nentries + *probecap) *
+                           sizeof(SoftPinTarget));
+            *pr = repalloc(*pr, *probecap * sizeof(IndexProbe));
+        }
+        (*ct)[nentries + *nprobes].spcOid = spc;
+        (*ct)[nentries + *nprobes].relNumber = fileoid;
+        (*ct)[nentries + *nprobes].tier = SOFT_PIN_TIER_NONE;
+        (*pr)[*nprobes].owner = owner;
+        (*pr)[*nprobes].relpages = pages;
+        (*nprobes)++;
     }
 }
 
@@ -918,24 +1260,21 @@ PrewarmRelationIntoBuffers(PinEntry *entry)
  */
 
 /*
- * SoftPinRelationIndexes — apply the relation's soft-pin tier to every
- * resident buffer of every index defined on the table.
+ * RecordIndexPins — add every index of the table to this cycle's pinned set,
+ * at the table's tier.  Each index has its own relfilenode, so without this
+ * the indexes of a pinned table would stay evictable; under cache pressure
+ * that turns into idx_blks_read on tables whose heaps are fully protected.
+ * Applies to both tiers.
  *
- * The heap-only call to SoftPinRelationBuffers leaves index pages
- * unprotected because each index has its own relfilenode. Under cache
- * pressure that turns into idx_blks_read on tables whose heaps are
- * fully soft-pinned — exactly the cost the pinner is supposed to
- * eliminate. Applies to both tiers.
- *
- * Soft pins only stamp resident buffers, so for Tier 2 (where indexes
- * are not prewarmed) this only protects index pages that have already
- * been faulted in by query traffic. The next pinner cycle will pick up
- * any newly-resident index pages.
+ * Nothing is stamped here; PinnerApplyPins() stamps the whole set in one pass.
+ * Soft pins only mark resident buffers, so for Tier 2 (indexes are not
+ * prewarmed) only index pages already faulted in by queries are protected;
+ * the next cycle picks up newly resident ones.
  *
  * Must be called inside a transaction with an active SPI snapshot.
  */
 static void
-SoftPinRelationIndexes(PinEntry *entry)
+RecordIndexPins(PinEntry *entry)
 {
     int         ret;
     uint64      i;
@@ -995,6 +1334,13 @@ SoftPinRelationIndexes(PinEntry *entry)
 static void
 PinnerHandleSignals(void)
 {
+    /*
+     * SIGTERM is wired to die(), which only sets ProcDiePending; it is acted
+     * on here.  Without this the worker never exits and a fast/smart shutdown
+     * of the postmaster hangs forever waiting for it.
+     */
+    CHECK_FOR_INTERRUPTS();
+
     if (ConfigReloadPending)
     {
         ConfigReloadPending = false;

@@ -312,8 +312,8 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 			 *
 			 * A `break` here exits the inner CAS loop and lets the outer
 			 * loop pick the next buffer via ClockSweepTick(). soft_pin_tier
-			 * is a non-atomic uint8; benign races with the pinner are
-			 * tolerated (a missed clear gets re-stamped next pinner cycle).
+			 * is atomic and is changed only through SoftPinSetTier(), which
+			 * also keeps the soft-pinned count used for pressure below.
 			 */
 			if (pg_atomic_read_u32(&buf->soft_pin_tier) != SOFT_PIN_TIER_NONE)
 			{
@@ -321,9 +321,9 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 
 				/*
 				 * Resolve pool pressure once per StrategyGetBuffer call.
-				 * Both flags come from a single ComputePoolPressure walk;
-				 * the cache holds for the rest of this sweep so subsequent
-				 * soft-pin encounters cost O(1) instead of O(N).
+				 * Both flags come from one O(1) ComputePoolPressure call (a
+				 * read of the soft-pinned count); the result holds for the
+				 * rest of this sweep.
 				 */
 				if (!pressure_known)
 				{
@@ -336,9 +336,6 @@ StrategyGetBuffer(BufferAccessStrategy strategy, uint64 *buf_state, bool *from_r
 					if (!critical_pressure)
 						break;
 					SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
-					elog(LOG,
-						 "StrategyGetBuffer: releasing tier 1 pin on buf %d under critical pressure",
-						 buf->buf_id);
 				}
 				else if (tier == SOFT_PIN_TIER_2)
 				{

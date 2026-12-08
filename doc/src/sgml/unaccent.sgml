@@ -246,17 +246,68 @@ unaccent_refresh(<optional><replaceable class="parameter">new_rules</replaceable
   name of a <filename>.rules</filename> file as for
   <command>ALTER TEXT SEARCH DICTIONARY</command>.  It then rebuilds, with
   <command>REINDEX</command>, every index whose definition uses a function named
-  <function>unaccent</function>, whatever its access method.  With
-  <replaceable>dry_run</replaceable> it only reports what it would do.  Everything
-  runs in one transaction, so a failure changes nothing.
+  <function>unaccent</function>, whatever its access method.  Only indexes
+  that call <function>unaccent</function> directly are found: an index built
+  through a user-defined wrapper, for example an SQL function that calls
+  <function>unaccent()</function>, depends on the wrapper and is not detected,
+  so it must be rebuilt by hand with <command>REINDEX</command>.  The
+  <replaceable>dict</replaceable> argument limits only the dictionary reload;
+  the index rebuild always covers every such index, because
+  <function>unaccent(text)</function> chooses its dictionary implicitly and an
+  index cannot reliably be tied to one dictionary.  With
+  <replaceable>dry_run</replaceable> it only reports what it would do; the
+  dictionary reload is tried and undone, so a missing rules file is reported
+  as <literal>would fail</literal>.  Because that really executes
+  <command>ALTER TEXT SEARCH DICTIONARY</command> before undoing it, any DDL
+  event trigger fires for it, even though nothing is changed.  Everything
+  runs in one transaction, so a failure changes nothing.  Concurrent calls
+  are serialized with a transaction-level advisory lock, so a second call
+  waits until the first one's transaction ends; the lock does not block
+  queries or writes.
+ </para>
+
+ <para>
+  The function runs with the privileges of the caller.  The
+  <literal>unaccent</literal> dictionary created by the extension belongs to the
+  superuser that ran the install script, so an ordinary user cannot reload it.
+  Such a dictionary, and any index the caller is not allowed to rebuild, is not
+  an error: it appears in the result as a <literal>skipped</literal> row and
+  <replaceable>dry_run</replaceable> reports the same, while everything else
+  still runs.  Indexes on temporary tables of other sessions, which cannot be
+  rebuilt from here, are skipped the same way.  Sessions that start after the rules file has changed already
+  read the new rules, so an ordinary user can run the function from a fresh
+  connection to rebuild their indexes; a superuser or the dictionary owner must
+  run it to make sessions that are already open reload the dictionary.
+  Switching to <replaceable>new_rules</replaceable> requires owning the
+  dictionary and fails otherwise.
+ </para>
+
+ <para>
+  Plans that were cached before the refresh can keep the old rules.  Because
+  <function>unaccent()</function> is <literal>IMMUTABLE</literal>, a call with
+  constant arguments, such as <literal>unaccent('Hôtel')</literal>, is replaced
+  by its result when the statement is planned.  This happens in
+  <application>PL/pgSQL</application> function bodies, prepared statements and
+  <literal>IMMUTABLE</literal> SQL functions, and a rules change does not
+  invalidate those plans.  A session that is already open keeps returning the
+  old result for them until it reconnects or runs
+  <command>DISCARD PLANS</command>.
+  Calls on column values or query parameters are evaluated when the query runs
+  and always use the current rules.  After changing the rules, reconnect
+  long-lived sessions, or restart the application servers that hold them.
  </para>
 
  <para>
   The indexes are rebuilt without <literal>CONCURRENTLY</literal>, so writes to
   the tables are blocked meanwhile; for large busy tables reload the dictionary
   and run <command>REINDEX INDEX CONCURRENTLY</command> by hand.  Data stored
-  from <function>unaccent()</function>, such as generated columns or
-  materialized view contents, is not refreshed.
+  from <function>unaccent()</function> is not refreshed.  Stored generated
+  columns that use <function>unaccent()</function> are listed in the result
+  (step <literal>column</literal>), because rewriting them rewrites the whole
+  table; to refresh one, run <literal>ALTER TABLE ... ALTER COLUMN ... SET
+  EXPRESSION AS (...)</literal> with the same expression.  Materialized view
+  contents are not covered and must be refreshed with
+  <command>REFRESH MATERIALIZED VIEW</command>.
  </para>
 
 <programlisting>

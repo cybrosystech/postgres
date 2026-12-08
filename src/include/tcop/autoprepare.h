@@ -24,6 +24,7 @@
 extern PGDLLIMPORT bool autoprepare_enabled;
 extern PGDLLIMPORT int	autoprepare_threshold;	/* cache after N sightings */
 extern PGDLLIMPORT int	autoprepare_limit;		/* max cached shapes/backend */
+extern PGDLLIMPORT int	autoprepare_memory_limit;	/* kB of cached plans/backend, 0 = none */
 
 /*
  * Result of consulting the autoprepare cache for an analyzed query.
@@ -75,6 +76,12 @@ extern void HandleAutoprepareResetInterrupt(void);
  * enabled (assign_dbblue_autoprepare_enabled() handles later changes).
  */
 extern void AutoprepareRegisterGUCs(void);
+
+/*
+ * Called once from the postmaster after shared memory is sized: logs when
+ * dbblue_autoprepare_limit is being capped by the safe ceiling.
+ */
+extern void AutoprepareReportClamp(void);
 
 /*
  * dbblue_log_autoprepare_shapes(pid) support: the signal handler only sets

@@ -39,8 +39,10 @@
 #include <unistd.h>
 
 #include "access/tableam.h"
+#include "access/xact.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_tablespace_d.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
@@ -66,13 +68,15 @@
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "storage/standby.h"
-#include "utils/memdebug.h"
+#include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
+#include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/relfilenumbermap.h"
 #include "utils/tuplestore.h"
+#include "utils/varlena.h"
 #include "utils/rel.h"
 #include "utils/resowner.h"
 #include "utils/timestamp.h"
@@ -100,53 +104,6 @@
  * the buffers by doing lookups in BufMapping table.
  */
 #define BUF_DROP_FULL_SCAN_THRESHOLD		(uint64) (NBuffers / 32)
-
-/*
- * check_dbblue_pinner_database
- *		Accept only a plausible single database name.
- *
- * The pinner worker connects to exactly one database and passes this string
- * to the connection code as that database's name.  A value such as
- * 'db_odoo,postgres' would be taken as one (nonexistent) name, and the worker
- * would then fail and be restarted forever, so reject lists and other
- * obviously wrong values when the setting is made.  Whether the database
- * actually exists cannot be checked here (the postmaster has no catalogs).
- */
-bool
-check_dbblue_pinner_database(char **newval, void **extra, GucSource source)
-{
-	const char *name = *newval;
-	size_t		len;
-
-	if (name == NULL || name[0] == '\0')
-	{
-		GUC_check_errmsg("\"dbblue_pinner_database\" must not be empty");
-		return false;
-	}
-
-	len = strlen(name);
-	if (len >= NAMEDATALEN)
-	{
-		GUC_check_errmsg("\"dbblue_pinner_database\" is too long for a database name (maximum %d bytes)",
-						 NAMEDATALEN - 1);
-		return false;
-	}
-
-	if (strchr(name, ',') != NULL)
-	{
-		GUC_check_errmsg("\"dbblue_pinner_database\" takes a single database name, not a list");
-		GUC_check_errhint("The pinner connects to one database; a list such as \"db1,db2\" is not supported.");
-		return false;
-	}
-
-	if (isspace((unsigned char) name[0]) || isspace((unsigned char) name[len - 1]))
-	{
-		GUC_check_errmsg("\"dbblue_pinner_database\" must not start or end with whitespace");
-		return false;
-	}
-
-	return true;
-}
 
 /*
  * DBBlueRegisterPinnerWorker — register the dbblue soft-pin background worker
@@ -323,9 +280,141 @@ int			backend_flush_after = DEFAULT_BACKEND_FLUSH_AFTER;
 bool		DBBluePinner_enabled = false;	/* master switch: register the pinner worker? */
 char	   *DBBluePinner_pinned_tables = NULL;
 char	   *DBBluePinner_database = NULL;
-int			DBBluePinner_check_interval = 0;
+
+/*
+ * check_dbblue_pinned_tables
+ *
+ * Reject, in an interactive change such as ALTER SYSTEM, a list the pinner
+ * would not understand: bad list syntax, or a tier suffix other than :tier1
+ * or :tier2 (the pinner would otherwise just warn and use tier2). A value
+ * read from the configuration file at startup is always accepted, so an old
+ * setting can never stop the server from starting.
+ */
+bool
+check_dbblue_pinned_tables(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *namelist;
+	ListCell   *lc;
+	bool		ok = true;
+
+	if (*newval == NULL || **newval == '\0' ||
+		!IsUnderPostmaster || !IsTransactionState())
+		return true;
+
+	rawstring = pstrdup(*newval);
+	if (!SplitIdentifierString(rawstring, ',', &namelist))
+	{
+		GUC_check_errdetail("List syntax is invalid.");
+		ok = false;
+	}
+	else
+	{
+		foreach(lc, namelist)
+		{
+			const char *colon = strrchr((const char *) lfirst(lc), ':');
+
+			if (colon != NULL &&
+				strcmp(colon + 1, "tier1") != 0 &&
+				strcmp(colon + 1, "tier2") != 0)
+			{
+				GUC_check_errdetail("Unknown tier suffix \"%s\" in \"%s\".",
+									colon + 1, (const char *) lfirst(lc));
+				GUC_check_errhint("Use :tier1 or :tier2, or no suffix for tier2.");
+				ok = false;
+				break;
+			}
+		}
+	}
+
+	list_free(namelist);
+	pfree(rawstring);
+	return ok;
+}
+
+/*
+ * check_dbblue_pinner_enabled
+ *
+ * When ALTER SYSTEM turns the pinner on, warn that it will create two
+ * extensions in the pinner database. Only interactive changes are reported,
+ * not the value read from the configuration file at server start.
+ */
+bool
+check_dbblue_pinner_enabled(bool *newval, void **extra, GucSource source)
+{
+	if (*newval && IsUnderPostmaster && IsTransactionState())
+		ereport(WARNING,
+				(errmsg("enabling the db_blue pinner will create the pg_prewarm and pg_buffercache extensions"),
+				 errdetail("When the server restarts, the pinner worker runs CREATE EXTENSION IF NOT EXISTS for both in database \"%s\".",
+						   DBBluePinner_database ? DBBluePinner_database : "postgres"),
+				 errhint("Set dbblue_pinner_database to your Odoo database first, and make sure the contrib modules are installed.")));
+
+	return true;
+}
+
+/*
+ * check_dbblue_pinner_database
+ *		Accept only a plausible single database name.
+ *
+ * The pinner worker connects to exactly one database and passes this string
+ * to the connection code as that database's name.  A value such as
+ * 'db_odoo,postgres' would be taken as one (nonexistent) name, and the worker
+ * would then never connect, so reject lists and other obviously wrong values
+ * when the setting is made.
+ *
+ * Warn, but do not reject, when ALTER SYSTEM names a database that does not
+ * exist: the database may be created before the next restart. The lookup
+ * needs catalog access, so it is skipped when the value is read from the
+ * configuration file by the postmaster or outside a transaction.
+ */
+bool
+check_dbblue_pinner_database(char **newval, void **extra, GucSource source)
+{
+	const char *name = *newval;
+	size_t		len;
+
+	if (name == NULL || name[0] == '\0')
+	{
+		GUC_check_errmsg("\"dbblue_pinner_database\" must not be empty");
+		return false;
+	}
+
+	len = strlen(name);
+	if (len >= NAMEDATALEN)
+	{
+		GUC_check_errmsg("\"dbblue_pinner_database\" is too long for a database name (maximum %d bytes)",
+						 NAMEDATALEN - 1);
+		return false;
+	}
+
+	if (strchr(name, ',') != NULL)
+	{
+		GUC_check_errmsg("\"dbblue_pinner_database\" takes a single database name, not a list");
+		GUC_check_errhint("The pinner connects to one database; a list such as \"db1,db2\" is not supported.");
+		return false;
+	}
+
+	if (isspace((unsigned char) name[0]) || isspace((unsigned char) name[len - 1]))
+	{
+		GUC_check_errmsg("\"dbblue_pinner_database\" must not start or end with whitespace");
+		return false;
+	}
+
+	if (IsUnderPostmaster && IsTransactionState() &&
+		OidIsValid(MyDatabaseId) &&
+		!OidIsValid(get_database_oid(name, true)))
+		ereport(WARNING,
+				(errcode(ERRCODE_UNDEFINED_DATABASE),
+				 errmsg("database \"%s\" does not exist", name),
+				 errdetail("The db_blue pinner connects to this database at server start and will retry about once a minute until it exists."),
+				 errhint("Set dbblue_pinner_database to your Odoo database.")));
+
+	return true;
+}
+
+int			DBBluePinner_check_interval = 30;
 int			DBBluePinner_max_pin_percent = 35;
-int			DBBluePinner_min_access_count = 100;
+int			DBBluePinner_min_access_count = 0;
 
 /* local state for LockBufferForCleanup */
 static BufferDesc *PinCountWaitBuf = NULL;
@@ -9176,15 +9265,14 @@ const PgAioHandleCallbacks aio_local_buffer_readv_cb = {
  * ComputePoolPressure — resolve both the "under pressure" (<5% of the pool
  * not soft-pinned) and "critical pressure" (<2%) flags.
  *
- * This is O(1): it reads the count of soft-pinned buffers that
- * SoftPinSetTier() keeps in StrategyControl, instead of walking every buffer
- * header.  (The earlier walk cost grew with shared_buffers -- about a
- * millisecond per call at 16GB -- and ran on nearly every buffer allocation
- * once a large share of the pool was pinned.)
+ * O(1): it reads the count of soft-pinned buffers that SoftPinSetTier() keeps
+ * in StrategyControl, instead of walking every buffer header as the earlier
+ * version did (that walk grew with shared_buffers and ran for nearly every
+ * buffer allocation once a large share of the pool was pinned).
  *
- * Unlike the walk, buffers that are merely pinned by a backend at this
- * instant (refcount > 0) are no longer subtracted.  Only a handful are in use
- * at a time, so the thresholds, which are coarse, are unaffected.
+ * Unlike the walk, buffers that are merely pinned by a backend at this instant
+ * (refcount > 0) are no longer subtracted.  Only a handful are in use at a
+ * time, so the coarse thresholds are unaffected.
  */
 void
 ComputePoolPressure(bool *under_pressure, bool *critical_pressure)
@@ -9197,9 +9285,9 @@ ComputePoolPressure(bool *under_pressure, bool *critical_pressure)
 
 /*
  * RecountSoftPinnedBuffers — recompute the soft-pinned buffer count by
- * walking the pool, and store it.  Called by the pinner worker once per cycle
- * to correct any drift; never on a hot path.  A transition that happens
- * during the walk may be missed, which the next cycle corrects.
+ * walking the pool, and store it.  Called by the pinner once per cycle to
+ * correct any drift; never on a hot path.  A transition that happens during
+ * the walk may be missed, which the next cycle corrects.
  */
 void
 RecountSoftPinnedBuffers(void)
@@ -9220,143 +9308,127 @@ RecountSoftPinnedBuffers(void)
 }
 
 /*
- * BufferPoolUnderPressure — true when fewer than 5% of buffers are
- * freely evictable (refcount==0 and not soft-pinned). Thin wrapper over
- * ComputePoolPressure for callers that only need one flag.
+ * SoftPinWalk — find, in ONE pass over shared_buffers, every resident buffer
+ * that belongs to any of the given relation files, and either count them or
+ * stamp them.
  *
- * Hot-path callers should use ComputePoolPressure directly so both
- * flags come from a single walk.
- */
-bool
-BufferPoolUnderPressure(void)
-{
-	bool		under;
-	bool		critical;
-
-	ComputePoolPressure(&under, &critical);
-	return under;
-}
-
-/*
- * BufferPoolCriticalPressure — true when fewer than 2% of buffers are
- * freely evictable. The last-resort threshold where even Tier 1
- * (metadata) soft pins must yield. Thin wrapper over ComputePoolPressure.
- */
-bool
-BufferPoolCriticalPressure(void)
-{
-	bool		under;
-	bool		critical;
-
-	ComputePoolPressure(&under, &critical);
-	return critical;
-}
-
-/*
- * SoftPinRelationBuffers — walk shared_buffers and stamp soft_pin_tier
- * on every resident buffer that belongs to the named relation. Called
- * by the Odoo pinner after pg_prewarm has loaded the pages.
+ * This replaces one full walk per table and per index.  The cost is one pass
+ * over the buffer headers however many files are listed; each header is
+ * checked against a small hash of the wanted file numbers.
  *
- * Parameters:
- *   relspcOid   - pg_class.reltablespace (caller substitutes
- *                 MyDatabaseTableSpace if the relation is in the
- *                 database default)
- *   reldbOid    - the relation's database OID
- *   relfileOid  - pg_class.relfilenode
- *   tier        - SOFT_PIN_TIER_1 or SOFT_PIN_TIER_2
+ *   apply == false: count only.  targets[i].nbuffers receives the number of
+ *                   valid buffers in the main fork (nothing is modified).
+ *   apply == true : set soft_pin_tier = targets[i].tier on every valid buffer
+ *                   of the file (all forks), or clear it when tier is
+ *                   SOFT_PIN_TIER_NONE; nbuffers receives the number touched.
+ *
+ * Applying to all forks means a pinned table's free space map and visibility
+ * map pages are pinned along with its main fork.  This is intended: they are
+ * tiny (about 1 and 1/8 pages per 32,000 table pages) and are touched by every
+ * insert and index-only scan.  They are not counted by the count pass, so they
+ * are not charged to dbblue_max_pin_size_percent.
+ *
+ * The tag is read without the header lock to reject non-matching buffers
+ * cheaply, then re-checked under the lock before anything is changed.
  */
+typedef struct SoftPinHashEntry
+{
+	RelFileNumber relNumber;	/* hash key */
+	int			target;			/* index into targets[] */
+} SoftPinHashEntry;
+
 void
-SoftPinRelationBuffers(Oid relspcOid, Oid reldbOid,
-					   Oid relfileOid, uint8 tier)
+SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets, bool apply)
 {
-	int			i;
-	int			pinned = 0;
+	HASHCTL		ctl;
+	HTAB	   *htab;
 
-	for (i = 0; i < NBuffers; i++)
+	if (ntargets <= 0)
+		return;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(RelFileNumber);
+	ctl.entrysize = sizeof(SoftPinHashEntry);
+	ctl.hcxt = CurrentMemoryContext;
+	htab = hash_create("soft pin targets", ntargets, &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	for (int t = 0; t < ntargets; t++)
 	{
-		BufferDesc *buf = GetBufferDescriptor(i);
-		uint64		buf_state;
+		bool		found;
+		SoftPinHashEntry *he;
 
-		if (buf->tag.relNumber != relfileOid)
-			continue;
-		if (buf->tag.dbOid != reldbOid)
-			continue;
-		if (buf->tag.spcOid != relspcOid &&
-			buf->tag.spcOid != DEFAULTTABLESPACE_OID)
-			continue;
-
-		buf_state = LockBufHdr(buf);
-
-		if (buf->tag.relNumber == relfileOid &&
-			buf->tag.dbOid == reldbOid &&
-			(buf_state & BM_VALID))
-		{
-			SoftPinSetTier(buf, tier);
-			pinned++;
-		}
-
-		UnlockBufHdr(buf);
+		targets[t].nbuffers = 0;
+		he = hash_search(htab, &targets[t].relNumber, HASH_ENTER, &found);
+		if (!found)
+			he->target = t;
 	}
-
-	elog(DEBUG1,
-		 "SoftPinRelationBuffers: pinned %d buffers for relfileOid %u (tier %d)",
-		 pinned, relfileOid, tier);
-}
-
-/*
- * ClearSoftPinForRelation — drop soft_pin_tier from every buffer of a
- * relation.  Called by the pinner when a relation leaves
- * dbblue_pinned_tables (or stops being pinned, e.g. over budget), so its
- * pages become evictable again.  Matches buffers exactly as
- * SoftPinRelationBuffers() selects them.
- */
-void
-ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid, Oid relfileOid)
-{
-	int			cleared = 0;
 
 	for (int i = 0; i < NBuffers; i++)
 	{
 		BufferDesc *buf = GetBufferDescriptor(i);
+		SoftPinHashEntry *he;
+		SoftPinTarget *tg;
+		uint64		buf_state;
 
-		/* cheap unlocked pre-checks; re-verified under the header lock */
-		if (buf->tag.relNumber != relfileOid)
-			continue;
 		if (buf->tag.dbOid != reldbOid)
 			continue;
-		if (buf->tag.spcOid != relspcOid &&
+
+		he = hash_search(htab, &buf->tag.relNumber, HASH_FIND, NULL);
+		if (he == NULL)
+			continue;
+
+		tg = &targets[he->target];
+		if (buf->tag.spcOid != tg->spcOid &&
 			buf->tag.spcOid != DEFAULTTABLESPACE_OID)
 			continue;
-		if (pg_atomic_read_u32(&buf->soft_pin_tier) == SOFT_PIN_TIER_NONE)
+
+		if (!apply && buf->tag.forkNum != MAIN_FORKNUM)
 			continue;
 
-		(void) LockBufHdr(buf);
+		buf_state = LockBufHdr(buf);
 
-		if (buf->tag.relNumber == relfileOid &&
+		if (buf->tag.relNumber == tg->relNumber &&
 			buf->tag.dbOid == reldbOid)
 		{
-			SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
-			cleared++;
+			if (apply && tg->tier == SOFT_PIN_TIER_NONE)
+			{
+				SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
+				tg->nbuffers++;
+			}
+			else if (buf_state & BM_VALID)
+			{
+				if (apply)
+					SoftPinSetTier(buf, tg->tier);
+				tg->nbuffers++;
+			}
 		}
 
 		UnlockBufHdr(buf);
 	}
 
-	elog(DEBUG1,
-		 "ClearSoftPinForRelation: unpinned %d buffers for relfileOid %u",
-		 cleared, relfileOid);
+	hash_destroy(htab);
 }
 
 /*
- * ClearAllSoftPins — drop every soft pin.  The pinner calls this when it
- * starts, so pins left by a previous incarnation of the worker (which
- * exited without remembering what it had pinned) cannot linger.
+ * ClearAllSoftPins — drop soft_pin_tier from every buffer.  The pinner calls
+ * this once at start-up: it keeps no record of pins left by an earlier worker,
+ * so they would otherwise never be released.
  */
 void
 ClearAllSoftPins(void)
 {
 	for (int i = 0; i < NBuffers; i++)
-		SoftPinSetTier(GetBufferDescriptor(i), SOFT_PIN_TIER_NONE);
+	{
+		BufferDesc *buf = GetBufferDescriptor(i);
+
+		if (pg_atomic_read_u32(&buf->soft_pin_tier) == SOFT_PIN_TIER_NONE)
+			continue;
+
+		(void) LockBufHdr(buf);
+		SoftPinSetTier(buf, SOFT_PIN_TIER_NONE);
+		UnlockBufHdr(buf);
+	}
 }
 
 /*
