@@ -67,6 +67,7 @@
 #include "storage/lmgr.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
+#include "utils/dbblue_relmod.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
@@ -940,6 +941,37 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 }
 
 /*
+ * DBblue: a plan produced by the offset-flip rewrite baked COUNT(*)-derived
+ * OFFSET/LIMIT constants taken under a particular relmod reading.  If any
+ * relation was written since, the window may be stale and the plan must be
+ * rebuilt so the flip re-derives N from the (stamp-validated) count cache.
+ */
+static bool
+dbblue_flip_plan_is_stale(List *stmt_list)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt_list)
+	{
+		PlannedStmt *pstmt = lfirst_node(PlannedStmt, lc);
+		DBBlueRelModStamp planned_stamp;
+
+		if (!OidIsValid(pstmt->dbblue_flip_reloid))
+			continue;
+
+		planned_stamp.stamp = pstmt->dbblue_flip_stamp;
+		planned_stamp.slot_gen = pstmt->dbblue_flip_slot_gen;
+		planned_stamp.global_epoch = pstmt->dbblue_flip_epoch;
+
+		if (!dbblue_relmod_stamp_equal(dbblue_relmod_read(pstmt->dbblue_flip_reloid),
+									   planned_stamp))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * CheckCachedPlan: see if the CachedPlanSource's generic plan is valid.
  *
  * Caller must have already called RevalidateCachedQuery to verify that the
@@ -992,6 +1024,14 @@ CheckCachedPlan(CachedPlanSource *plansource)
 		if (plan->is_valid &&
 			TransactionIdIsValid(plan->saved_xmin) &&
 			!TransactionIdEquals(plan->saved_xmin, TransactionXmin))
+			plan->is_valid = false;
+
+		/*
+		 * DBblue: a flipped plan's baked OFFSET/LIMIT go stale when the
+		 * relation is written; ordinary DML does not fire relcache
+		 * invalidation, so check the recorded stamp explicitly.
+		 */
+		if (plan->is_valid && dbblue_flip_plan_is_stale(plan->stmt_list))
 			plan->is_valid = false;
 
 		/*
@@ -1612,6 +1652,14 @@ CachedPlanIsSimplyValid(CachedPlanSource *plansource, CachedPlan *plan,
 	/* Is the search_path still the same as when we made it? */
 	Assert(plansource->search_path != NULL);
 	if (!SearchPathMatchesCurrentEnvironment(plansource->search_path))
+		return false;
+
+	/*
+	 * DBblue: a flipped plan must be revalidated against the relation's
+	 * write stamp; returning false here sends the caller through the full
+	 * GetCachedPlan path, which rebuilds it.
+	 */
+	if (dbblue_flip_plan_is_stale(plan->stmt_list))
 		return false;
 
 	/* It's still good.  Bump refcount if requested. */
