@@ -217,6 +217,16 @@ typedef struct PGPROC
 								 * above. mirrored in
 								 * ProcGlobal->statusFlags[pgxactoff] */
 
+	/*
+	 * True while the dbblue pinner is prewarming a table.  A session that
+	 * waits deadlock_timeout for a lock the pinner holds then cancels the
+	 * prewarm (see ProcSleep()), as it does for autovacuum.  Not a
+	 * statusFlags bit because all eight are taken.  Only the owning process
+	 * writes it; deadlock.c and ProcSleep() read it without a lock, which is
+	 * fine for a single byte that only decides whether to send a cancel.
+	 */
+	bool		dbbluePinnerPrewarming;
+
 	/************************************************************************
 	 * Transactions and snapshots
 	 ************************************************************************/

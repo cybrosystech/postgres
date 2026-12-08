@@ -30,6 +30,7 @@
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/pg_shmem.h"
+#include "storage/proc.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -1113,6 +1114,15 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
         int     ret;
 
         /*
+         * Advertise the prewarm: a session that has waited deadlock_timeout
+         * for a lock we hold (pg_prewarm keeps AccessShareLock on the table
+         * for the whole prewarm, which queues an ALTER TABLE and every query
+         * behind it) then sends us SIGINT, see ProcSleep().  Set only around
+         * the prewarm so a cancel cannot reach the pinner's other queries.
+         */
+        MyProc->dbbluePinnerPrewarming = true;
+
+        /*
          * Prewarm the main relation. The OID is passed (not the name) so
          * pg_prewarm opens exactly the relation the pinner resolved: names
          * are lowercased when parsed as text, which broke quoted/mixed-case
@@ -1154,22 +1164,50 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
                      entry->table_name);
         }
 
+        MyProc->dbbluePinnerPrewarming = false;
+
+        /* a cancel that arrived just after the last page: act on it here */
+        CHECK_FOR_INTERRUPTS();
+
         ReleaseCurrentSubTransaction();
         MemoryContextSwitchTo(oldcontext);
         CurrentResourceOwner = oldowner;
     }
     PG_CATCH();
     {
+        ErrorData  *edata;
+
+        MyProc->dbbluePinnerPrewarming = false;
         MemoryContextSwitchTo(oldcontext);
-        EmitErrorReport();
+        edata = CopyErrorData();
+        if (edata->sqlerrcode != ERRCODE_QUERY_CANCELED)
+            EmitErrorReport();
         FlushErrorState();
         RollbackAndReleaseCurrentSubTransaction();
         MemoryContextSwitchTo(oldcontext);
         CurrentResourceOwner = oldowner;
-        elog(LOG,
-             "db_blue pinner: prewarm of \"%s\" failed; skipping this table "
-             "and continuing",
-             entry->table_name);
+
+        if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+        {
+            /*
+             * Another session was waiting for a lock on this table.  The
+             * rollback released it; buffers already loaded stay, so the next
+             * cycle sees a higher cache ratio and continues from there.
+             */
+            elog(LOG,
+                 "db_blue pinner: prewarm of \"%s\" cancelled because "
+                 "another session was waiting for a lock on it; the next "
+                 "cycle will continue it",
+                 entry->table_name);
+        }
+        else
+        {
+            elog(LOG,
+                 "db_blue pinner: prewarm of \"%s\" failed; skipping this "
+                 "table and continuing",
+                 entry->table_name);
+        }
+        FreeErrorData(edata);
     }
     PG_END_TRY();
 }
