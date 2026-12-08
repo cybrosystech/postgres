@@ -24,7 +24,10 @@
  * A cluster's need comes from "postgres -C shared_memory_size_in_huge_pages",
  * run as the owner of the data directory, never as root.  That does not work
  * while the server is running, so --pages takes the number instead (from
- * "SHOW shared_memory_size_in_huge_pages").
+ * "SHOW shared_memory_size_in_huge_pages").  Either way, a cluster whose
+ * settings would leave the pages unused (huge_pages = off, or
+ * shared_memory_type = sysv) is refused; changing its settings is left to its
+ * owner.
  *
  * Portions Copyright (c) 2026, dbblue / Cybrosys Technologies.
  *
@@ -368,28 +371,76 @@ postgres_C(const char *postgres, const char *datadir, const struct stat *st,
 	return out;
 }
 
-/* Huge pages a cluster needs, asked of the cluster itself. */
-static long
-cluster_pages(const char *argv0, const char *datadir, const struct stat *st)
+/*
+ * Refuse a cluster whose settings would leave the pages unused: reserving
+ * them would lock the RAM away for nothing.  "postgres -C" gives each
+ * setting's final value, after postgresql.conf, include files and
+ * postgresql.auto.conf, and for these settings it works while the server
+ * runs, so the checks are made with --pages too.
+ *
+ * Only the cluster's owner may change its settings, so this never does: it
+ * says what to change.  When the settings cannot be read at all, a count
+ * from --pages is still accepted with a warning; without --pages,
+ * cluster_pages() fails on the same problem.
+ */
+static void
+check_cluster_settings(const char *postgres, const char *datadir,
+					   const struct stat *st, bool pages_given)
 {
-	char		postgres[MAXPGPATH];
-	char		pidfile[MAXPGPATH];
+	char		conf[MAXPGPATH];
+	char		value[64];
 	char	   *out;
 	int			status;
-	long		pages;
 
-	if (find_my_exec(argv0, postgres) < 0)
-		pg_fatal("could not locate my own executable");
-	*last_dir_separator(postgres) = '\0';
-	join_path_components(postgres, postgres, "postgres");
+	out = postgres_C(postgres, datadir, st, "huge_pages", &status);
+	if (status != 0)
+	{
+		if (pages_given)
+		{
+			pg_log_warning("could not check the cluster's settings: %s", out);
+			pg_log_warning_hint("Unless \"huge_pages\" is \"try\" or \"on\" and \"shared_memory_type\" is \"mmap\", the reserved pages go unused.");
+		}
+		return;
+	}
+	strlcpy(value, out, sizeof(value));
+
+	/* where to change it; postgres -C prints this one as an absolute path */
+	out = postgres_C(postgres, datadir, st, "config_file", &status);
+	if (status == 0 && out[0] != '\0')
+		strlcpy(conf, out, sizeof(conf));
+	else
+		join_path_components(conf, datadir, "postgresql.conf");
+
+	if (strcmp(value, "off") == 0)
+	{
+		pg_log_error("the cluster has \"huge_pages\" = off, so it would not use huge pages");
+		pg_log_error_hint("Set \"huge_pages = try\" in \"%s\" (or with ALTER SYSTEM, if it was set there), then run this again and restart the server.",
+						  conf);
+		exit(1);
+	}
+
+	out = postgres_C(postgres, datadir, st, "shared_memory_type", &status);
+	if (status == 0 && strcmp(out, "mmap") != 0)
+	{
+		pg_log_error("the cluster has \"shared_memory_type\" = %s, which cannot use huge pages", out);
+		pg_log_error_hint("Set \"shared_memory_type = mmap\" in \"%s\" (or with ALTER SYSTEM, if it was set there), then run this again and restart the server.",
+						  conf);
+		exit(1);
+	}
 
 	out = postgres_C(postgres, datadir, st, "huge_page_size", &status);
 	if (status == 0 && strtol(out, NULL, 10) != 0)
 		pg_fatal("the cluster sets \"huge_page_size\" = %s; only the kernel's default huge page size is supported", out);
+}
 
-	out = postgres_C(postgres, datadir, st, "huge_pages", &status);
-	if (status == 0 && strcmp(out, "off") == 0)
-		pg_log_warning("the cluster has \"huge_pages\" = off; set it to \"try\" or \"on\" so that it uses the reserved pages");
+/* Huge pages a cluster needs, asked of the cluster itself. */
+static long
+cluster_pages(const char *postgres, const char *datadir, const struct stat *st)
+{
+	char		pidfile[MAXPGPATH];
+	char	   *out;
+	int			status;
+	long		pages;
 
 	out = postgres_C(postgres, datadir, st, "shared_memory_size_in_huge_pages", &status);
 	if (status != 0)
@@ -580,6 +631,7 @@ do_apply(const char *argv0, const char *datadir_arg, long pages_arg)
 {
 	char		datadir[MAXPGPATH];
 	char		path[MAXPGPATH];
+	char		postgres[MAXPGPATH];
 	char		buf[MAXPGPATH + 64];
 	struct stat st;
 	HpRecord	recs[MAX_RECORDS];
@@ -613,7 +665,14 @@ do_apply(const char *argv0, const char *datadir_arg, long pages_arg)
 	if (!dry_run)
 		require_root("apply", datadir);
 
-	pages = pages_arg > 0 ? pages_arg : cluster_pages(argv0, datadir, &st);
+	/* the postgres installed next to this program, never one from PATH */
+	if (find_my_exec(argv0, postgres) < 0)
+		pg_fatal("could not locate my own executable");
+	*last_dir_separator(postgres) = '\0';
+	join_path_components(postgres, postgres, "postgres");
+
+	check_cluster_settings(postgres, datadir, &st, pages_arg > 0);
+	pages = pages_arg > 0 ? pages_arg : cluster_pages(postgres, datadir, &st);
 
 	if (!dry_run)
 		lock_records(true);
