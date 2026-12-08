@@ -36,11 +36,13 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_aggregate.h"
 #include "executor/execdesc.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/primnodes.h"
 #include "tcop/dest.h"
 #include "utils/dbblue_countcache.h"
 #include "utils/dbblue_relmod.h"
@@ -470,6 +472,61 @@ ccd_rDestroy(DestReceiver *self)
 	(void) self;
 }
 
+
+/*
+ * Check whether the plan represents exactly an unfiltered,
+ * non-distinct COUNT(*) aggregate.
+ *
+ * This prevents other INT8 aggregates from entering or using
+ * the COUNT(*) cache.
+ */
+static bool
+dbblue_is_plain_count_star(Plan *plan)
+{
+    Agg         *agg;
+    TargetEntry *tle;
+    Aggref      *aggref;
+
+    /* Require a top-level Agg node. */
+    if (plan == NULL || !IsA(plan, Agg))
+        return false;
+
+    agg = (Agg *) plan;
+
+    /* Accept only a plain, non-grouped aggregate. */
+    if (agg->aggstrategy != AGG_PLAIN || agg->numCols != 0)
+        return false;
+
+    /* Reject HAVING conditions. */
+    if (plan->qual != NIL)
+        return false;
+
+    /* Require exactly one output expression. */
+    if (list_length(plan->targetlist) != 1)
+        return false;
+
+    tle = linitial_node(TargetEntry, plan->targetlist);
+
+    /* The output must directly be an aggregate expression. */
+    if (tle->resjunk || !IsA(tle->expr, Aggref))
+        return false;
+
+    aggref = (Aggref *) tle->expr;
+
+    /* Require COUNT(*) returning BIGINT. */
+    if (!aggref->aggstar ||
+        aggref->aggtype != INT8OID ||
+        aggref->aggargtypes != NIL ||
+        aggref->aggfilter != NULL ||
+        aggref->aggdistinct != NIL ||
+        aggref->aggorder != NIL ||
+        aggref->aggvariadic ||
+        aggref->aggkind != AGGKIND_NORMAL)
+        return false;
+
+    return true;
+}
+
 bool
 dbblue_count_capture_install(QueryDesc *queryDesc)
 {
@@ -486,12 +543,10 @@ dbblue_count_capture_install(QueryDesc *queryDesc)
 		return false;
 
 	/*
-	 * Cheap shape gate: only Agg-rooted plans are candidates.  This
-	 * keeps the wrapper off normal SELECT id, ... FROM ... paths.  The
-	 * TupleDesc check in ccd_rStartup is the final guard that rejects
-	 * non-COUNT aggregates (SUM, MAX, etc.).
-	 */
-	if (pstmt->planTree == NULL || !IsA(pstmt->planTree, Agg))
+	* Only capture results from a genuine COUNT(*) aggregate.
+	* Reject MAX, MIN, filtered COUNT, DISTINCT COUNT, etc.
+	*/
+	if (!dbblue_is_plain_count_star(pstmt->planTree))
 		return false;
 
 	ccd = (CountCaptureDest *) palloc0(sizeof(CountCaptureDest));
@@ -602,8 +657,10 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	if (!OidIsValid(pstmt->dbblue_pred_reloid))
 		return false;
 
-	/* Must be an Agg-rooted plan (COUNT shape) */
-	if (pstmt->planTree == NULL || !IsA(pstmt->planTree, Agg))
+	/*
+	* Only serve cached results to a genuine COUNT(*) aggregate.
+	*/
+	if (!dbblue_is_plain_count_star(pstmt->planTree))
 		return false;
 
 	/* TupleDesc must be single INT8 column — same guard as ccd_rStartup */
