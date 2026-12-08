@@ -1566,6 +1566,11 @@ setup_huge_pages(void)
 	if (hp_kb <= 0)
 		return;					/* the kernel has no huge pages */
 
+	/* without the helper installed there is nothing to offer */
+	join_path_components(helper, bin_path, "dbblue_hugepages");
+	if (access(helper, X_OK) != 0)
+		return;
+
 	datadir = make_absolute_path(pg_data);
 
 	initPQExpBuffer(&cmd);
@@ -1587,7 +1592,6 @@ setup_huge_pages(void)
 		return;
 
 	/* the command an administrator can run later */
-	join_path_components(helper, bin_path, "dbblue_hugepages");
 	initPQExpBuffer(&later);
 	appendPQExpBufferStr(&later, "sudo ");
 	appendShellString(&later, helper);

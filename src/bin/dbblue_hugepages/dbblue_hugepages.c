@@ -17,7 +17,9 @@
  * is capped at --max-percent of RAM.  Pages reserved before the first apply,
  * by an administrator or other software, are kept and counted against that
  * cap; they are remembered in HP_BASELINE_FILE and given back to the kernel
- * settings when the last cluster is removed.
+ * settings when the last cluster is removed.  apply remembers --max-percent
+ * in HP_MAX_PERCENT_FILE, and a lock on HP_RECORD_DIR lets only one apply or
+ * remove run at a time.
  *
  * A cluster's need comes from "postgres -C shared_memory_size_in_huge_pages",
  * run as the owner of the data directory, never as root.  That does not work
@@ -34,8 +36,11 @@
 #include "postgres_fe.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <pwd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -45,6 +50,7 @@
 
 #define HP_RECORD_DIR		"/etc/dbblue/hugepages.d"
 #define HP_BASELINE_FILE	HP_RECORD_DIR "/baseline"
+#define HP_MAX_PERCENT_FILE	HP_RECORD_DIR "/max_percent"
 #define HP_SYSCTL_FILE		"/etc/sysctl.d/60-dbblue-hugepages.conf"
 #define PROC_NR_HUGEPAGES	"/proc/sys/vm/nr_hugepages"
 #define PROC_NR_OVERCOMMIT	"/proc/sys/vm/nr_overcommit_hugepages"
@@ -60,6 +66,7 @@ typedef struct HpRecord
 static const char *progname;
 static bool dry_run = false;
 static int	max_percent = 40;
+static bool max_percent_given = false;
 
 static void
 usage(void)
@@ -75,7 +82,8 @@ usage(void)
 	printf(_("  -n, --dry-run            show what would be done, change nothing\n"));
 	printf(_("      --pages=N            huge pages the cluster needs, when its server is\n"
 			 "                           running (SHOW shared_memory_size_in_huge_pages)\n"));
-	printf(_("      --max-percent=N      most of RAM all huge pages may take (default 40)\n"));
+	printf(_("      --max-percent=N      most of RAM all huge pages may take (default 40);\n"
+			 "                           apply remembers it\n"));
 	printf(_("  -V, --version            output version information, then exit\n"));
 	printf(_("  -?, --help               show this help, then exit\n"));
 	printf(_("\napply and remove change kernel settings, so they must be run as root.\n"));
@@ -181,6 +189,9 @@ canonical_datadir(const char *arg, char *datadir, bool missing_ok)
 	}
 	if (strlen(real) >= MAXPGPATH)
 		pg_fatal("data directory path is too long: \"%s\"", real);
+	/* records are one setting per line */
+	if (strpbrk(real, "\n\r") != NULL)
+		pg_fatal("data directory path must not contain a newline: \"%s\"", real);
 	strlcpy(datadir, real, MAXPGPATH);
 	free(real);
 	return true;
@@ -288,9 +299,11 @@ postgres_C(const char *postgres, const char *datadir, const struct stat *st,
 		if (geteuid() == 0)
 		{
 			struct passwd *pw = getpwuid(st->st_uid);
+			gid_t		gid = st->st_gid;
 
-			if (pw == NULL || initgroups(pw->pw_name, st->st_gid) != 0 ||
-				setgid(st->st_gid) != 0 || setuid(st->st_uid) != 0 ||
+			/* an owner with no passwd entry gets just the directory's group */
+			if ((pw ? initgroups(pw->pw_name, gid) : setgroups(1, &gid)) != 0 ||
+				setgid(gid) != 0 || setuid(st->st_uid) != 0 ||
 				setuid(0) == 0)
 				_exit(126);
 		}
@@ -404,12 +417,130 @@ write_sysctl_file(long nr, long overcommit)
 static void
 require_root(const char *cmd, const char *datadir)
 {
-	if (geteuid() == 0)
+	if (geteuid() != 0)
+	{
+		pg_log_error("%s changes kernel settings and must be run as root", cmd);
+		pg_log_error_hint("Run \"sudo %s %s -D %s\", or add --dry-run to see what it would do.",
+						  progname, cmd, datadir);
+		exit(1);
+	}
+	/* /proc/sys is read-only in most containers: find out before writing */
+	if (access(PROC_NR_HUGEPAGES, W_OK) != 0 ||
+		access(PROC_NR_OVERCOMMIT, W_OK) != 0)
+	{
+		pg_log_error("cannot change the kernel's huge page settings: %m");
+		pg_log_error_hint("In a container, reserve huge pages on the host instead.");
+		exit(1);
+	}
+}
+
+/*
+ * Let only one apply or remove run at a time: each rewrites the totals from
+ * all the records, so two at once could each leave out the other's cluster.
+ * The lock is held until exit.  Without create, a missing record directory
+ * means there is nothing to lock.
+ */
+static void
+lock_records(bool create)
+{
+	int			fd;
+
+	if (create)
+	{
+		if (mkdir("/etc/dbblue", 0755) != 0 && errno != EEXIST)
+			pg_fatal("could not create directory \"%s\": %m", "/etc/dbblue");
+		if (mkdir(HP_RECORD_DIR, 0755) != 0 && errno != EEXIST)
+			pg_fatal("could not create directory \"%s\": %m", HP_RECORD_DIR);
+	}
+	if ((fd = open(HP_RECORD_DIR, O_RDONLY)) < 0)
+	{
+		if (!create && errno == ENOENT)
+			return;
+		pg_fatal("could not open directory \"%s\": %m", HP_RECORD_DIR);
+	}
+	if (flock(fd, LOCK_EX) != 0)
+		pg_fatal("could not lock directory \"%s\": %m", HP_RECORD_DIR);
+}
+
+/* Without --max-percent, use the limit apply last remembered. */
+static void
+load_max_percent(void)
+{
+	long		saved = read_long_file(HP_MAX_PERCENT_FILE);
+
+	if (!max_percent_given && saved >= 1 && saved <= 90)
+		max_percent = saved;
+}
+
+/* Warn if a sysctl file sets the keys this tool manages. */
+static void
+check_sysctl_file(const char *path)
+{
+	FILE	   *fp = fopen(path, "r");
+	char		line[256];
+
+	if (fp == NULL)
 		return;
-	pg_log_error("%s changes kernel settings and must be run as root", cmd);
-	pg_log_error_hint("Run \"sudo %s %s -D %s\", or add --dry-run to see what it would do.",
-					  progname, cmd, datadir);
-	exit(1);
+	while (fgets(line, sizeof(line), fp))
+	{
+		char		key[64];
+		char	   *p = line + strspn(line, " \t-");
+
+		strlcpy(key, p, Min(sizeof(key), strcspn(p, " \t=\n") + 1));
+		for (char *c = key; *c; c++)
+			if (*c == '/')
+				*c = '.';
+		if (strcmp(key, "vm.nr_hugepages") == 0 ||
+			strcmp(key, "vm.nr_overcommit_hugepages") == 0)
+		{
+			pg_log_warning("\"%s\" also sets %s, and can override %s at boot",
+						   path, key, HP_SYSCTL_FILE);
+			pg_log_warning_hint("Remove the huge page settings from \"%s\".", path);
+			break;
+		}
+	}
+	fclose(fp);
+}
+
+/*
+ * At boot, sysctl files are read in name order and /etc/sysctl.conf after
+ * them all; whichever sets a key last wins.
+ */
+static void
+warn_other_sysctl_files(void)
+{
+	static const char *const dirs[] = {
+		"/etc/sysctl.d", "/run/sysctl.d", "/usr/lib/sysctl.d",
+	};
+	char	   *conf = realpath("/etc/sysctl.conf", NULL);
+
+	check_sysctl_file("/etc/sysctl.conf");
+	for (int i = 0; i < lengthof(dirs); i++)
+	{
+		DIR		   *dir = opendir(dirs[i]);
+		struct dirent *de;
+
+		if (dir == NULL)
+			continue;
+		while ((de = readdir(dir)) != NULL)
+		{
+			char		path[MAXPGPATH];
+			char	   *real;
+			size_t		len = strlen(de->d_name);
+
+			if (len < 6 || strcmp(de->d_name + len - 5, ".conf") != 0)
+				continue;
+			snprintf(path, sizeof(path), "%s/%s", dirs[i], de->d_name);
+			/* skip our own file, and links to /etc/sysctl.conf */
+			real = realpath(path, NULL);
+			if (real && strcmp(real, HP_SYSCTL_FILE) != 0 &&
+				(conf == NULL || strcmp(real, conf) != 0))
+				check_sysctl_file(path);
+			free(real);
+		}
+		closedir(dir);
+	}
+	free(conf);
 }
 
 static int
@@ -452,6 +583,9 @@ do_apply(const char *argv0, const char *datadir_arg, long pages_arg)
 
 	pages = pages_arg > 0 ? pages_arg : cluster_pages(argv0, datadir, &st);
 
+	if (!dry_run)
+		lock_records(true);
+	load_max_percent();
 	nrecs = load_records(recs);
 	for (int i = 0; i < nrecs; i++)
 	{
@@ -482,16 +616,18 @@ do_apply(const char *argv0, const char *datadir_arg, long pages_arg)
 		printf(_("            reserved before dbblue: %ld pages\n"), base_nr);
 	printf(_("            vm.nr_hugepages = %ld, vm.nr_overcommit_hugepages = %ld (limit %d%% of RAM)\n"),
 		   nr, overcommit, max_percent);
+	warn_other_sysctl_files();
 	if (dry_run)
 	{
 		printf(_("dry run: nothing changed\n"));
 		return 0;
 	}
 
-	if (mkdir("/etc/dbblue", 0755) != 0 && errno != EEXIST)
-		pg_fatal("could not create directory \"%s\": %m", "/etc/dbblue");
-	if (mkdir(HP_RECORD_DIR, 0755) != 0 && errno != EEXIST)
-		pg_fatal("could not create directory \"%s\": %m", HP_RECORD_DIR);
+	if (max_percent_given)
+	{
+		snprintf(buf, sizeof(buf), "%d\n", max_percent);
+		write_file_atomically(HP_MAX_PERCENT_FILE, buf);
+	}
 	if (!have_baseline)
 	{
 		snprintf(buf, sizeof(buf),
@@ -511,6 +647,9 @@ do_apply(const char *argv0, const char *datadir_arg, long pages_arg)
 		printf(_("huge pages: reserved %ld of %ld now; RAM is too fragmented for the rest,\n"
 				 "            which will be reserved at the next boot from %s\n"),
 			   Max(got, 0), nr, HP_SYSCTL_FILE);
+	snprintf(path, sizeof(path), "%s/postmaster.pid", datadir);
+	if (access(path, F_OK) == 0)
+		printf(_("huge pages: the server is running; it moves to huge pages when it is restarted\n"));
 	return 0;
 }
 
@@ -520,7 +659,7 @@ do_remove(const char *datadir_arg)
 	char		datadir[MAXPGPATH];
 	char		path[MAXPGPATH];
 	HpRecord	recs[MAX_RECORDS];
-	int			nrecs = load_records(recs);
+	int			nrecs;
 	long		hp_kb = meminfo("Hugepagesize");
 	long		mem_kb = meminfo("MemTotal");
 	long		mine = 0,
@@ -532,6 +671,13 @@ do_remove(const char *datadir_arg)
 
 	/* the data directory may already be gone */
 	(void) canonical_datadir(datadir_arg, datadir, true);
+	if (!dry_run)
+	{
+		require_root("remove", datadir);
+		lock_records(false);
+	}
+	load_max_percent();
+	nrecs = load_records(recs);
 	for (int i = 0; i < nrecs; i++)
 	{
 		recorded += recs[i].pages;
@@ -540,11 +686,10 @@ do_remove(const char *datadir_arg)
 	}
 	if (mine == 0)
 	{
-		printf(_("huge pages: no huge pages are recorded for %s\n"), datadir);
+		printf(_("huge pages: no huge pages are recorded for %s (see \"%s status\")\n"),
+			   datadir, progname);
 		return 0;
 	}
-	if (!dry_run)
-		require_root("remove", datadir);
 	(void) load_baseline(&base_nr, &base_oc, recorded);
 
 	nr = base_nr + recorded - mine;
@@ -572,6 +717,8 @@ do_remove(const char *datadir_arg)
 			pg_fatal("could not remove \"%s\": %m", HP_SYSCTL_FILE);
 		if (unlink(HP_BASELINE_FILE) != 0 && errno != ENOENT)
 			pg_fatal("could not remove \"%s\": %m", HP_BASELINE_FILE);
+		if (unlink(HP_MAX_PERCENT_FILE) != 0 && errno != ENOENT)
+			pg_fatal("could not remove \"%s\": %m", HP_MAX_PERCENT_FILE);
 	}
 	else
 		write_sysctl_file(nr, overcommit);
@@ -590,28 +737,42 @@ do_status(void)
 	int			nrecs = load_records(recs);
 	long		recorded = 0,
 				base_nr,
-				base_oc;
+				base_oc,
+				now = read_long_file(PROC_NR_HUGEPAGES);
 	bool		have_baseline;
 
+	load_max_percent();
 	printf(_("dbblue clusters with huge pages:\n"));
 	if (nrecs == 0)
 		printf(_("  (none)\n"));
 	for (int i = 0; i < nrecs; i++)
 	{
-		printf("  %-60s %8ld pages\n", recs[i].datadir, recs[i].pages);
+		char		pgversion[MAXPGPATH];
+		bool		gone;
+
+		snprintf(pgversion, sizeof(pgversion), "%s/PG_VERSION", recs[i].datadir);
+		gone = access(pgversion, F_OK) != 0 && errno == ENOENT;
+		printf("  %-60s %8ld pages%s\n", recs[i].datadir, recs[i].pages,
+			   gone ? _("  (directory gone: run remove for it)") : "");
 		recorded += recs[i].pages;
 	}
 	have_baseline = load_baseline(&base_nr, &base_oc, recorded);
 	if (have_baseline && base_nr > 0)
 		printf(_("reserved before dbblue: %ld pages\n"), base_nr);
+	printf(_("limit: %d%% of RAM\n"), max_percent);
 	printf(_("boot settings: %s\n"),
 		   access(HP_SYSCTL_FILE, F_OK) == 0 ? HP_SYSCTL_FILE : _("(none)"));
 	printf(_("kernel now: vm.nr_hugepages = %ld, vm.nr_overcommit_hugepages = %ld\n"),
-		   read_long_file(PROC_NR_HUGEPAGES), read_long_file(PROC_NR_OVERCOMMIT));
+		   now, read_long_file(PROC_NR_OVERCOMMIT));
 	printf(_("            HugePages_Total = %ld, Free = %ld, Rsvd = %ld, Surp = %ld, size = %ld kB\n"),
 		   meminfo("HugePages_Total"), meminfo("HugePages_Free"),
 		   meminfo("HugePages_Rsvd"), meminfo("HugePages_Surp"),
 		   meminfo("Hugepagesize"));
+	if (nrecs > 0 && now >= 0 && now < base_nr + recorded)
+		printf(_("            only %ld of %ld pages are reserved now, as RAM was too fragmented;\n"
+				 "            the rest are reserved at the next boot\n"),
+			   now, base_nr + recorded);
+	warn_other_sysctl_files();
 	return 0;
 }
 
@@ -629,7 +790,9 @@ main(int argc, char *argv[])
 	};
 	const char *cmd;
 	char	   *datadir = NULL;
+	char	   *endptr;
 	long		pages = 0;
+	long		val;
 	int			c;
 
 	pg_logging_init(argv[0]);
@@ -670,14 +833,19 @@ main(int argc, char *argv[])
 				dry_run = true;
 				break;
 			case 1:
-				pages = strtol(optarg, NULL, 10);
-				if (pages <= 0)
+				/* bounded, so that adding up the pages cannot overflow */
+				errno = 0;
+				pages = strtol(optarg, &endptr, 10);
+				if (errno != 0 || *endptr != '\0' || pages <= 0 || pages > INT_MAX)
 					pg_fatal("invalid value \"%s\" for option %s", optarg, "--pages");
 				break;
 			case 2:
-				max_percent = atoi(optarg);
-				if (max_percent < 1 || max_percent > 90)
+				errno = 0;
+				val = strtol(optarg, &endptr, 10);
+				if (errno != 0 || *endptr != '\0' || val < 1 || val > 90)
 					pg_fatal("%s must be in range %d..%d", "--max-percent", 1, 90);
+				max_percent = val;
+				max_percent_given = true;
 				break;
 			default:
 				pg_log_error_hint("Try \"%s --help\" for more information.", progname);
