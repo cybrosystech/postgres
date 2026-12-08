@@ -21,7 +21,9 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_inherits.h"
 #include "nodes/nodeFuncs.h"
@@ -29,6 +31,7 @@
 #include "optimizer/optimizer.h"
 #include "utils/dbblue_predfingerprint.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
 
 typedef struct CacheabilityCtx
 {
@@ -109,6 +112,33 @@ dbblue_predicate_fingerprint(Oid reloid, Node *quals)
 	 */
 	if (get_rel_relkind(reloid) == RELKIND_FOREIGN_TABLE)
 		return INT64CONST(0);
+
+	/*
+	 * Row-level security makes the set of visible rows depend on the
+	 * current role, while the cache key carries no role or policy
+	 * component: a count captured under one role would be served to
+	 * another sharing this backend (SET ROLE, connection pooling).
+	 * Policies can also read GUCs, so keying by role alone would not be
+	 * sound either.  The relcache callback already drops entries when
+	 * RLS is enabled by DDL, but role switches are not invalidations,
+	 * so refuse to fingerprint RLS relations outright.
+	 */
+	{
+		HeapTuple	tuple;
+		Form_pg_class classform;
+		bool		rls_enabled;
+
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(reloid));
+		if (!HeapTupleIsValid(tuple))
+			return INT64CONST(0);
+		classform = (Form_pg_class) GETSTRUCT(tuple);
+		rls_enabled = (classform->relrowsecurity ||
+					   classform->relforcerowsecurity);
+		ReleaseSysCache(tuple);
+
+		if (rls_enabled)
+			return INT64CONST(0);
+	}
 
 	(void) predicate_cacheability_walker(quals, &ctx);
 	if (ctx.rejected)
