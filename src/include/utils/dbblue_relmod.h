@@ -54,10 +54,30 @@ extern void dbblue_relmod_note_write(Oid reloid);
 /*
  * Bump the shared stamp again for every relation this transaction wrote.
  * Must be called before the transaction's commit becomes visible to other
- * backends, so that a reader which can see the new rows is guaranteed to
- * also see a changed stamp.
+ * backends; dbblue_relmod_commit_visible() must then be called once the
+ * commit is actually visible, because the pre-visibility bump alone cannot
+ * order the stamp against a reader's snapshot.
  */
 extern void dbblue_relmod_bump_xact_rels(void);
+
+/*
+ * Post-visibility commit hook for a normal commit: advances the shared
+ * commit epoch once and bumps the stamp again for every relation this
+ * transaction wrote, atomically under the relmod lock.  Call only after the
+ * commit is visible to new snapshots (after ProcArrayEndTransaction), and
+ * only in the backend that made the commit visible.
+ */
+extern void dbblue_relmod_commit_visible(void);
+
+/*
+ * Post-visibility commit hook for paths where the write set is no longer
+ * available (COMMIT PREPARED): advances both the cluster-wide epoch and the
+ * commit epoch once the prepared commit is visible to new snapshots.
+ */
+extern void dbblue_relmod_commit_visible_global(void);
+
+/* Current value of the shared commit-visibility epoch (0 when untracked). */
+extern uint64 dbblue_relmod_current_commit_epoch(void);
 
 /* Forget this transaction's write set (called at transaction start). */
 extern void dbblue_relmod_reset_xact(void);

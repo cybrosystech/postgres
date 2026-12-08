@@ -50,6 +50,14 @@ typedef struct CountCacheEntry
 	 */
 	DBBlueRelModStamp relmod;
 
+	/*
+	 * Commit-visibility epoch of the snapshot the count was computed under.
+	 * An entry may be served only to a snapshot at least this new, so a
+	 * count captured under a newer snapshot is never served to an older
+	 * (e.g. imported) snapshot that could not see the same rows.
+	 */
+	uint64		snapshot_epoch;
+
 	/* Wall-clock capture time; drives FIFO eviction when the cache fills. */
 	TimestampTz captured_at;
 
@@ -83,7 +91,7 @@ extern const CountCacheEntry *dbblue_countcache_lookup(Oid reloid,
  * No-op if fingerprint == 0 (caller signalled "uncacheable").
  */
 extern void dbblue_countcache_insert(Oid reloid, int64 fingerprint,
-									 int64 count);
+									 int64 count, uint64 snapshot_epoch);
 
 /* Current populated size, exposed for observability / tests. */
 extern int dbblue_countcache_current_size(void);

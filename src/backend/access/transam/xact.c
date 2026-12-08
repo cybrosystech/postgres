@@ -2401,10 +2401,13 @@ CommitTransaction(void)
 
 	/*
 	 * DBblue: bump the shared modification stamp for every relation this
-	 * transaction wrote, before the commit becomes visible below.  Doing it
-	 * on this side of RecordTransactionCommit() guarantees that any backend
-	 * which can see our new rows also sees a changed stamp, so a COUNT
-	 * cached before our commit can never be served after it.
+	 * transaction wrote, before the commit becomes visible below.  This
+	 * alone is not sufficient: a reader can read the stamp here and then
+	 * take a snapshot that still excludes our rows.
+	 * dbblue_relmod_commit_visible() below therefore bumps again once
+	 * ProcArrayEndTransaction() has made the commit visible, so any stamp
+	 * that includes our write is invalidated no later than the moment the
+	 * write can be seen.
 	 */
 	dbblue_relmod_bump_xact_rels();
 
@@ -2451,6 +2454,16 @@ CommitTransaction(void)
 	 * RecordTransactionCommit.
 	 */
 	ProcArrayEndTransaction(MyProc, latestXid);
+
+	/*
+	 * DBblue: the commit is now visible to new snapshots.  Advance the
+	 * commit epoch and re-bump written relations so stamps read before
+	 * visibility cannot validate counts computed without our rows.  Only
+	 * the backend that made the commit visible does this; parallel workers
+	 * must not advance the epoch before the leader's commit is visible.
+	 */
+	if (!is_parallel_worker)
+		dbblue_relmod_commit_visible();
 
 	/*
 	 * This is all post-commit cleanup.  Note that if an error is raised here,

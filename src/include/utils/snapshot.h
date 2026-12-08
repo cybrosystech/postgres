@@ -207,6 +207,13 @@ typedef struct SnapshotData
 	 * transactions completed since the last GetSnapshotData().
 	 */
 	uint64		snapXactCompletionCount;
+
+	/*
+	 * DBblue: value of the shared commit-visibility epoch at the time this
+	 * snapshot was built.  The COUNT cache uses it to prove that no tracked
+	 * write became visible between snapshot birth and count capture.
+	 */
+	uint64		dbblue_commit_epoch;
 } SnapshotData;
 
 #endif							/* SNAPSHOT_H */

@@ -64,6 +64,7 @@
 #include "storage/subsystems.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/dbblue_relmod.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -2128,6 +2129,7 @@ GetSnapshotData(Snapshot snapshot)
 
 	TransactionId replication_slot_xmin = InvalidTransactionId;
 	TransactionId replication_slot_catalog_xmin = InvalidTransactionId;
+	uint64		dbblue_commit_epoch;
 
 	Assert(snapshot != NULL);
 
@@ -2170,6 +2172,17 @@ GetSnapshotData(Snapshot snapshot)
 					 errmsg("out of memory")));
 		}
 	}
+
+	/*
+	 * DBblue: sample the commit-visibility epoch before scanning the
+	 * procarray.  A commit that becomes visible during the scan bumps the
+	 * epoch only after ProcArrayEndTransaction(), so an epoch read here can
+	 * be older than the snapshot's true horizon but never newer -- which is
+	 * the direction the COUNT cache's staleness checks rely on.  Reading it
+	 * after the scan could pair a pre-commit snapshot with a post-commit
+	 * epoch and let a stale count validate.
+	 */
+	dbblue_commit_epoch = dbblue_relmod_current_commit_epoch();
 
 	/*
 	 * It is sufficient to get shared lock on ProcArrayLock, even if we are
@@ -2451,6 +2464,7 @@ GetSnapshotData(Snapshot snapshot)
 	snapshot->subxcnt = subcount;
 	snapshot->suboverflowed = suboverflowed;
 	snapshot->snapXactCompletionCount = curXactCompletionCount;
+	snapshot->dbblue_commit_epoch = dbblue_commit_epoch;
 
 	snapshot->curcid = GetCurrentCommandId(false);
 

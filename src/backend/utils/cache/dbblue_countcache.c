@@ -74,6 +74,7 @@ typedef struct PendingCount
 	int64		fingerprint;
 	int64		count;
 	DBBlueRelModStamp relmod;	/* stamp as of capture */
+	uint64		snapshot_epoch;	/* commit epoch of the count's snapshot */
 } PendingCount;
 
 static List *pending_counts = NIL;
@@ -192,7 +193,8 @@ dbblue_countcache_lookup(Oid reloid, int64 fingerprint)
 }
 
 void
-dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
+dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count,
+						 uint64 snapshot_epoch)
 {
 	PendingCount *pc;
 	MemoryContext oldcxt;
@@ -217,6 +219,17 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
 	 */
 	if (dbblue_relmod_xact_wrote(reloid))
 		return;
+
+	/*
+	 * The count describes the rows visible to the snapshot it ran under.
+	 * If any tracked write became visible between that snapshot's birth and
+	 * now, the count may not match what a fresh reader of the same snapshot
+	 * horizon would see relative to the stamp we are about to record, so
+	 * refuse to cache it.  This is what keeps a REPEATABLE READ transaction
+	 * whose snapshot predates a concurrent commit from poisoning the cache.
+	 */
+	if (snapshot_epoch != dbblue_relmod_current_commit_epoch())
+		return;
 	if (!IsTransactionState())
 		return;
 
@@ -234,6 +247,7 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
 	pc->fingerprint = fingerprint;
 	pc->count = count;
 	pc->relmod = dbblue_relmod_read(reloid);
+	pc->snapshot_epoch = snapshot_epoch;
 	pending_counts = lappend(pending_counts, pc);
 	MemoryContextSwitchTo(oldcxt);
 }
@@ -287,8 +301,14 @@ countcache_publish_pending(void)
 
 		entry->count = pc->count;
 		entry->relmod = pc->relmod;
+		entry->snapshot_epoch = pc->snapshot_epoch;
 		entry->captured_at = GetCurrentTimestamp();
 		entry->hits = 0;
+
+		ereport(DEBUG1,
+				(errmsg("dbblue count cache: cached count for relation %u (count %lld)",
+						pc->reloid,
+						(long long) pc->count)));
 	}
 
 	pending_counts = NIL;
@@ -388,6 +408,7 @@ typedef struct CountCaptureDest
 	bool		shape_ok;		/* TupleDesc is single int8 attr */
 	int64		captured_count;	/* first row's first attribute */
 	bool		served_from_cache;	/* tuple came from the cache, not a scan */
+	uint64		snapshot_epoch;	/* commit epoch of queryDesc->snapshot */
 } CountCaptureDest;
 
 static bool
@@ -456,7 +477,7 @@ ccd_rShutdown(DestReceiver *self)
 	 */
 	if (ccd->shape_ok && ccd->tuples_seen == 1 && ccd->captured_count >= 0)
 		dbblue_countcache_insert(ccd->reloid, ccd->fingerprint,
-								 ccd->captured_count);
+								 ccd->captured_count, ccd->snapshot_epoch);
 }
 
 static void
@@ -562,6 +583,8 @@ dbblue_count_capture_install(QueryDesc *queryDesc)
 	ccd->shape_ok = false;		/* set true in rStartup if natts/type ok */
 	ccd->captured_count = 0;
 	ccd->served_from_cache = false;
+	ccd->snapshot_epoch = (queryDesc->snapshot != NULL) ?
+		queryDesc->snapshot->dbblue_commit_epoch : 0;
 
 	queryDesc->dest = (DestReceiver *) ccd;
 	return true;
@@ -672,6 +695,16 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	ce = dbblue_countcache_lookup(pstmt->dbblue_pred_reloid,
 								  pstmt->dbblue_pred_fingerprint);
 	if (ce == NULL)
+		return false;
+
+	/*
+	 * Never serve a count captured under a newer commit epoch to an older
+	 * snapshot: the older snapshot may not see rows the count includes.
+	 * A newer serving snapshot is fine -- if the relation stamp still
+	 * matches, unrelated commits cannot have changed this count.
+	 */
+	if (queryDesc->snapshot == NULL ||
+		queryDesc->snapshot->dbblue_commit_epoch < ce->snapshot_epoch)
 		return false;
 
 	ereport(DEBUG1,
