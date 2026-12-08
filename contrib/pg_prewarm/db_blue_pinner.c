@@ -15,6 +15,7 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
@@ -31,11 +32,14 @@
 #include "storage/lwlock.h"
 #include "storage/pg_shmem.h"
 #include "storage/proc.h"
+#include "storage/read_stream.h"
+#include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -171,6 +175,7 @@ static int32 GetRelPages(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
 static int64 GetRelAccessCount(Oid relid);
 static void  PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap);
+static void  PrewarmRelationBlocks(Relation rel);
 static void  AppendIndexProbes(PinEntry *e, int owner, int nentries,
                                SoftPinTarget **ct, struct IndexProbe **pr,
                                int *nprobes, int *probecap);
@@ -181,6 +186,8 @@ static void  PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier);
 static void  PinnerApplyPins(void);
 
 static bool pinner_shutdown_requested = false;
+/* the last cycle's prewarm gave way to a session waiting for a lock */
+static bool pinner_yielded = false;
 
 /*
  * Relations whose buffers this worker has soft-pinned.  "pinned_last" is what
@@ -496,17 +503,45 @@ DBBluePinnerMain(Datum main_arg)
 
         sleep_ms = DBBluePinner_check_interval * 1000;
 
-        (void) WaitLatch(MyLatch,
-                         WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-                         sleep_ms,
-                         PG_WAIT_EXTENSION);
-        ResetLatch(MyLatch);
+        {
+            TimestampTz wake_at =
+                TimestampTzPlusMilliseconds(GetCurrentTimestamp(), sleep_ms);
 
-        PinnerHandleSignals();
+            for (;;)
+            {
+                long    left_ms = TimestampDifferenceMilliseconds(
+                                        GetCurrentTimestamp(), wake_at);
+                int     rc;
+
+                rc = WaitLatch(MyLatch,
+                               WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                               left_ms,
+                               PG_WAIT_EXTENSION);
+                ResetLatch(MyLatch);
+
+                PinnerHandleSignals();
+
+                if (pinner_shutdown_requested)
+                    break;
+
+                /*
+                 * The cancel a waiting session sends to make us yield also
+                 * sets our latch.  Starting the next cycle at once would
+                 * re-take the lock the waiter just got, so a series of DDL
+                 * statements would each wait deadlock_timeout again.  After
+                 * a yield, sleep out the rest of the interval.
+                 */
+                if (!(rc & WL_TIMEOUT) && pinner_yielded &&
+                    GetCurrentTimestamp() < wake_at)
+                    continue;
+                break;
+            }
+        }
 
         if (pinner_shutdown_requested)
             break;
 
+        pinner_yielded = false;
         PinnerRunCycleSafe();
     }
 
@@ -1087,12 +1122,60 @@ SortEntriesByAccessCount(PinEntry *entries, int nentries)
  */
 
 /*
+ * PrewarmRelationBlocks — read every block of the relation's main fork into
+ * shared_buffers.  Mirrors the 'buffer' mode of pg_prewarm(): a read stream
+ * (read-ahead, batched IO) pulls each block in and the buffer is released at
+ * once, so it stays in the cache.  The caller holds a lock on the relation.
+ * CHECK_FOR_INTERRUPTS() in the loop is what lets a waiting session cancel us.
+ */
+static void
+PrewarmRelationBlocks(Relation rel)
+{
+    BlockRangeReadStreamPrivate p;
+    ReadStream *stream;
+    BlockNumber nblocks;
+    BlockNumber blk;
+
+    if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind) ||
+        !smgrexists(RelationGetSmgr(rel), MAIN_FORKNUM))
+        return;
+
+    nblocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+    if (nblocks == 0)
+        return;
+
+    p.current_blocknum = 0;
+    p.last_exclusive = nblocks;
+
+    /* batching is safe: block_range_read_stream_cb takes no locks */
+    stream = read_stream_begin_relation(READ_STREAM_MAINTENANCE |
+                                        READ_STREAM_FULL |
+                                        READ_STREAM_USE_BATCHING,
+                                        NULL,
+                                        rel,
+                                        MAIN_FORKNUM,
+                                        block_range_read_stream_cb,
+                                        &p,
+                                        0);
+
+    for (blk = 0; blk < nblocks; blk++)
+    {
+        Buffer      buf;
+
+        CHECK_FOR_INTERRUPTS();
+        buf = read_stream_next_buffer(stream, NULL);
+        if (!BufferIsValid(buf))
+            break;
+        ReleaseBuffer(buf);
+    }
+    read_stream_end(stream);
+}
+
+/*
  * PrewarmRelationIntoBuffers — load all pages of a relation (+ indexes)
- * into shared_buffers using the pg_prewarm(relname, 'buffer') approach.
- *
- * We call pg_prewarm() via SPI rather than re-implementing the page
- * loading loop, since pg_prewarm already handles forks (main + FSM + VM),
- * error recovery, and lock management correctly.
+ * into shared_buffers with a read stream (see PrewarmRelationBlocks()), the
+ * same loop pg_prewarm(relname, 'buffer') runs.  Only the main fork is
+ * loaded.
  *
  * For Tier 1 tables we also prewarm all indexes. For Tier 2 we prewarm
  * the table only (indexes will warm naturally through query access).
@@ -1104,6 +1187,14 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
     ResourceOwner   oldowner = CurrentResourceOwner;
 
     /*
+     * Hold no snapshot while the pages are read: the cycle's snapshot would
+     * keep VACUUM's cleanup horizon back for the whole prewarm, in every
+     * table of the database.  The SPI queries before and after this call
+     * need one, so a fresh snapshot is taken again below.
+     */
+    PopActiveSnapshot();
+
+    /*
      * Run each table in its own subtransaction, so an error while warming one
      * table is logged and skipped instead of aborting the whole cycle (which
      * would leave the tables already warmed unstamped).
@@ -1111,7 +1202,7 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
     BeginInternalSubTransaction(NULL);
     PG_TRY();
     {
-        int     ret;
+        Relation    heap;
 
         /*
          * Advertise the prewarm: a session that has waited deadlock_timeout
@@ -1123,45 +1214,44 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
         MyProc->dbbluePinnerPrewarming = true;
 
         /*
-         * Prewarm the main relation. The OID is passed (not the name) so
-         * pg_prewarm opens exactly the relation the pinner resolved: names
-         * are lowercased when parsed as text, which broke quoted/mixed-case
-         * names and could pick a different schema's table.
+         * Read the pages straight into shared_buffers, with no SQL: this is
+         * the same loop pg_prewarm(..., 'buffer') runs, minus the SPI
+         * statement around it.  A statement would hold a snapshot, and so
+         * VACUUM's cleanup horizon, back for the whole prewarm; reading the
+         * blocks takes none.
          */
-        if (do_heap)
+        heap = try_relation_open(entry->relid, AccessShareLock);
+
+        if (heap == NULL)
+            elog(DEBUG1, "db_blue pinner: \"%s\" was dropped, skipping prewarm",
+                 entry->table_name);
+        else
         {
-            static const char *query =
-                "SELECT pg_prewarm($1::oid::regclass, 'buffer', 'main')";
-            Datum   args[1];
-            Oid     argtypes[1] = { OIDOID };
+            /* the catalog snapshot opening it may have taken must not linger */
+            InvalidateCatalogSnapshotConditionally();
 
-            args[0] = ObjectIdGetDatum(entry->relid);
-            ret = SPI_execute_with_args(query, 1, argtypes, args,
-                                        NULL, false, 1);
+            if (do_heap)
+                PrewarmRelationBlocks(heap);
 
-            if (ret != SPI_OK_SELECT)
-                elog(WARNING, "db_blue pinner: pg_prewarm failed for \"%s\"",
-                     entry->table_name);
-        }
+            /* For Tier 1: also prewarm all indexes (heap lock still held) */
+            if (entry->tier == SOFT_PIN_TIER_1)
+            {
+                List       *idxlist = RelationGetIndexList(heap);
+                ListCell   *lc;
 
-        /* For Tier 1: also prewarm all indexes */
-        if (entry->tier == SOFT_PIN_TIER_1)
-        {
-            static const char *idx_query =
-                "SELECT pg_prewarm(indexrelid::oid::regclass, 'buffer', 'main') "
-                "FROM pg_index "
-                "WHERE indrelid = $1";
-            Datum   args[1];
-            Oid     argtypes[1] = { OIDOID };
+                foreach(lc, idxlist)
+                {
+                    Relation    idx = try_relation_open(lfirst_oid(lc),
+                                                        AccessShareLock);
 
-            args[0] = ObjectIdGetDatum(entry->relid);
-            ret = SPI_execute_with_args(idx_query, 1, argtypes, args,
-                                        NULL, false, 0);
-
-            if (ret != SPI_OK_SELECT)
-                elog(WARNING,
-                     "db_blue pinner: index prewarm failed for \"%s\"",
-                     entry->table_name);
+                    if (idx == NULL)
+                        continue;
+                    PrewarmRelationBlocks(idx);
+                    relation_close(idx, AccessShareLock);
+                }
+                list_free(idxlist);
+            }
+            relation_close(heap, AccessShareLock);
         }
 
         MyProc->dbbluePinnerPrewarming = false;
@@ -1189,6 +1279,8 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
 
         if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
         {
+            pinner_yielded = true;
+
             /*
              * Another session was waiting for a lock on this table.  The
              * rollback released it; buffers already loaded stay, so the next
@@ -1210,6 +1302,8 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
         FreeErrorData(edata);
     }
     PG_END_TRY();
+
+    PushActiveSnapshot(GetTransactionSnapshot());
 }
 
 /*
