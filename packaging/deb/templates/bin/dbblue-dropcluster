@@ -4,6 +4,7 @@
 #   sudo dbblue-dropcluster test
 set -e
 
+BIN=/opt/dbblue/19/bin
 CLUSTERS=/var/lib/dbblue/clusters
 LOGS=/var/log/dbblue
 
@@ -21,6 +22,14 @@ case "$ans" in y|Y|yes|YES) ;; *) echo "aborted"; exit 1;; esac
 if [ -d /run/systemd/system ]; then
   systemctl stop    "dbblue@$NAME.service" 2>/dev/null || true
   systemctl disable "dbblue@$NAME.service" 2>/dev/null || true
+fi
+
+# Give back this cluster's huge pages, if any were reserved for it, now that
+# its server is stopped and the pages are free.  Other clusters keep theirs.
+# A failure here must not stop the drop.
+if [ -x "$BIN/dbblue_hugepages" ]; then
+  "$BIN/dbblue_hugepages" remove -D "$DATA" >/dev/null 2>&1 ||
+    echo "warning: could not give back the huge pages of '$NAME'; run: sudo $BIN/dbblue_hugepages remove -D $DATA" >&2
 fi
 
 rm -rf "$DATA" "$LOGS/$NAME"
