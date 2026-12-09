@@ -641,7 +641,7 @@
 
 { name => 'dbblue_autoprepare_limit', type => 'int', context => 'PGC_SUSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Maximum number of cached query shapes per backend.',
-  long_desc => 'The limit in force is capped at the same ceiling. Rejected if the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) would use more than 10% of the RAM left after shared_buffers.',
+  long_desc => 'The limit in force is capped at the same ceiling. Rejected if the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) would use more than 10% of the memory left after shared_buffers (the host RAM, or the cgroup memory limit if that is lower).',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
   variable => 'autoprepare_limit',
   check_hook => 'check_dbblue_autoprepare_limit',

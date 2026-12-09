@@ -81,6 +81,7 @@
 
 #include <math.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "tcop/autoprepare.h"
 
@@ -1896,7 +1897,7 @@ assign_dbblue_autoprepare_enabled(bool newval, void *extra)
  * rather than guess).
  */
 static int64
-aprep_total_system_memory_bytes(void)
+aprep_host_memory_bytes(void)
 {
 #ifdef WIN32
 	MEMORYSTATUSEX status;
@@ -1915,6 +1916,160 @@ aprep_total_system_memory_bytes(void)
 #else
 	return -1;
 #endif
+}
+
+#ifdef __linux__
+/*
+ * Memory limit of the control group (cgroup) this process runs in, if any.
+ *
+ * sysconf() reports the host's RAM, but a container or a systemd service with
+ * MemoryMax= is killed by the kernel when it goes over its cgroup limit, which
+ * can be far below the host's RAM.  Without a limit the files say "max" (or do
+ * not exist), and none is reported, so an ordinary host is unaffected.
+ */
+
+/* Read one limit file: bytes, or -1 if missing, "max", or not a number. */
+static int64
+aprep_read_limit_file(const char *path)
+{
+	FILE	   *f = fopen(path, "r");
+	char		buf[64];
+	int64		val = -1;
+
+	if (f == NULL)
+		return -1;
+	if (fgets(buf, sizeof(buf), f) != NULL)
+	{
+		char	   *end;
+
+		errno = 0;
+		val = strtoll(buf, &end, 10);
+		if (errno != 0 || end == buf || val <= 0)
+			val = -1;
+	}
+	fclose(f);
+	return val;
+}
+
+/*
+ * Smallest limit on the path from the process's own cgroup up to the root:
+ * a limit set on a parent (a systemd slice, say) applies to its children.
+ * The root's file is always tried last, which is also where a container's
+ * own cgroup appears when it cannot see the host's hierarchy.
+ */
+static int64
+aprep_cgroup_walk(const char *root, const char *subpath, const char *leaf)
+{
+	char		dir[MAXPGPATH];
+	int64		best = -1;
+	int			depth;
+
+	strlcpy(dir, subpath, sizeof(dir));
+	for (depth = 0; depth < 64; depth++)
+	{
+		char		file[MAXPGPATH + 128];
+		char	   *slash;
+		int64		v;
+
+		snprintf(file, sizeof(file), "%s%s/%s", root, dir, leaf);
+		v = aprep_read_limit_file(file);
+		if (v > 0 && (best < 0 || v < best))
+			best = v;
+
+		slash = strrchr(dir, '/');
+		if (slash == NULL)
+			break;
+		*slash = '\0';			/* "/a/b" -> "/a" -> "" (the root) */
+	}
+	return best;
+}
+
+/* The limit for this process: cgroup v2 and/or v1, whichever is present. */
+static int64
+aprep_cgroup_memory_limit(void)
+{
+	FILE	   *f = fopen("/proc/self/cgroup", "r");
+	char		line[MAXPGPATH + 128];
+	int64		best = -1;
+
+	if (f == NULL)
+		return -1;
+
+	/* lines look like "0::/path" (v2) or "4:memory:/path" (v1) */
+	while (fgets(line, sizeof(line), f) != NULL)
+	{
+		char	   *c1 = strchr(line, ':');
+		char	   *c2;
+		char	   *path;
+		int64		v = -1;
+
+		if (c1 == NULL)
+			continue;
+		c2 = strchr(c1 + 1, ':');
+		if (c2 == NULL)
+			continue;
+		*c2 = '\0';
+		path = c2 + 1;
+		path[strcspn(path, "\n")] = '\0';
+		if (path[0] != '\0' && path[strlen(path) - 1] == '/')
+			path[strlen(path) - 1] = '\0';	/* "/" is the root: "" */
+
+		if (c1[1] == '\0')
+			v = aprep_cgroup_walk("/sys/fs/cgroup", path, "memory.max");
+		else
+		{
+			char	   *save;
+			char	   *tok;
+
+			for (tok = strtok_r(c1 + 1, ",", &save); tok != NULL;
+				 tok = strtok_r(NULL, ",", &save))
+			{
+				if (strcmp(tok, "memory") == 0)
+				{
+					v = aprep_cgroup_walk("/sys/fs/cgroup/memory", path,
+										  "memory.limit_in_bytes");
+					break;
+				}
+			}
+		}
+		if (v > 0 && (best < 0 || v < best))
+			best = v;
+	}
+	fclose(f);
+	return best;
+}
+#endif							/* __linux__ */
+
+/*
+ * Memory this server can use, in bytes: the host's RAM, or the cgroup memory
+ * limit when that is lower.  -1 if neither is known.  Computed once and kept:
+ * the postmaster does it at startup (see AutoprepareReportClamp), so backends
+ * inherit the answer and read no files.
+ */
+static bool aprep_sysmem_known = false;
+static int64 aprep_sysmem_bytes = -1;
+static bool aprep_sysmem_from_cgroup = false;
+
+static int64
+aprep_total_system_memory_bytes(void)
+{
+	if (!aprep_sysmem_known)
+	{
+		int64		host = aprep_host_memory_bytes();
+
+#ifdef __linux__
+		int64		cg = aprep_cgroup_memory_limit();
+
+		if (cg > 0 && (host <= 0 || cg < host))
+		{
+			host = cg;
+			aprep_sysmem_from_cgroup = true;
+		}
+#endif
+		aprep_sysmem_bytes = host;
+		aprep_sysmem_known = true;
+	}
+	return aprep_sysmem_bytes;
 }
 
 /*
@@ -2003,10 +2158,10 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 	{
 		GUC_check_errmsg("\"dbblue_autoprepare_limit\" (%d) exceeds the estimated safe ceiling (%d) for this server",
 						  *newval, safe_limit);
-		GUC_check_errdetail("Worst case, each of the %d possible connections (\"max_connections\") could cache this many query shapes at roughly %dkB each, which would leave too little of the %.1fGB of RAM beyond shared_buffers (%dMB) for everything else running on this machine.",
+		GUC_check_errdetail("Worst case, each of the %d possible connections (\"max_connections\") could cache this many query shapes at roughly %dkB each, which would leave too little of the %.1fGB of memory beyond shared_buffers (%dMB) for everything else running on this machine.",
 							 MaxConnections,
 							 APREP_ASSUMED_BYTES_PER_SHAPE / 1024,
-							 (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+							 Max(total_ram - shared_buffers_bytes, 0) / (1024.0 * 1024 * 1024),
 							 (int) (shared_buffers_bytes / (1024 * 1024)));
 		GUC_check_errhint("Lower \"dbblue_autoprepare_limit\" to %d or less, or reduce \"max_connections\".",
 						   safe_limit);
@@ -2042,8 +2197,9 @@ AutoprepareReportClamp(void)
 	ereport(LOG,
 			(errmsg("\"dbblue_autoprepare_limit\" (%d) is capped to %d cached shapes per backend on this server",
 					autoprepare_limit, safe_limit),
-			 errdetail("The cap is 10%% of the RAM beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
-					   (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+			 errdetail("The cap is 10%% of the %s beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
+					   aprep_sysmem_from_cgroup ? "memory (the cgroup memory limit of this server)" : "RAM",
+					   Max(total_ram - shared_buffers_bytes, 0) / (1024.0 * 1024 * 1024),
 					   MaxConnections,
 					   APREP_ASSUMED_BYTES_PER_SHAPE / 1024),
 			 errhint("Reduce \"max_connections\" to raise the cap, or set \"dbblue_autoprepare_limit\" to %d or less to silence this message.",
