@@ -250,9 +250,10 @@ static AutoTuneSettings auto_tune_settings;
  * dbblue: --huge-pages.  Reserving huge pages takes root, which initdb never
  * has, so initdb only works out what the new cluster needs and, when told to,
  * runs "sudo dbblue_hugepages apply" to reserve them.  "ask" asks only on a
- * terminal and otherwise just prints the command.  An offer that is declined
- * or goes unanswered sets "huge_pages = off" (see disable_huge_pages); "skip"
- * makes no offer and leaves postgresql.conf as it is.
+ * terminal and otherwise just prints the command.  An offer that is declined,
+ * goes unanswered, or whose sudo apply fails sets "huge_pages = off" (see
+ * disable_huge_pages); "skip" makes no offer and leaves postgresql.conf as it
+ * is.
  */
 typedef enum
 {
@@ -1549,6 +1550,7 @@ setup_huge_pages(void)
 	long		shmem_mb;
 	bool		interactive = isatty(fileno(stdin)) && isatty(fileno(stdout));
 	bool		apply = false;
+	bool		reserved = false;
 
 	if (huge_pages_setup == HUGE_PAGES_SETUP_SKIP)
 		return;
@@ -1627,21 +1629,41 @@ setup_huge_pages(void)
 		appendPQExpBufferStr(&cmd, " apply -D ");
 		appendShellString(&cmd, datadir);
 		fflush(NULL);
-		if (system(cmd.data) != 0)
-			printf(_("huge pages: not reserved.  An administrator can reserve them with:\n"
-					 "    %s\n"),
-				   later.data);
+		reserved = (system(cmd.data) == 0);
 		termPQExpBuffer(&cmd);
 	}
-	else if (disable_huge_pages())
-		printf(_("huge pages: skipped, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
-				 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
-				 "            %s\n"),
-			   (long) sysconf(_SC_PAGESIZE) / 1024, later.data);
-	else
-		printf(_("huge pages: skipped, using normal %ld kB pages.\n"
-				 "            To turn them on later: %s\n"),
-			   (long) sysconf(_SC_PAGESIZE) / 1024, later.data);
+
+	/*
+	 * Not reserved: declined, unanswered, or accepted but sudo or the helper
+	 * failed (over the RAM limit, say).  Each leaves the cluster without a
+	 * reservation, so each sets "huge_pages = off"; see disable_huge_pages().
+	 * When reserved, the helper has already said what it did.
+	 */
+	if (!reserved)
+	{
+		long		page_kb = (long) sysconf(_SC_PAGESIZE) / 1024;
+		bool		off = disable_huge_pages();
+
+		if (apply && off)
+			printf(_("huge pages: not reserved, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
+					 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else if (apply)
+			printf(_("huge pages: not reserved, using normal %ld kB pages.\n"
+					 "            An administrator can reserve them with:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else if (off)
+			printf(_("huge pages: skipped, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
+					 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else
+			printf(_("huge pages: skipped, using normal %ld kB pages.\n"
+					 "            To turn them on later: %s\n"),
+				   page_kb, later.data);
+	}
 
 	termPQExpBuffer(&later);
 	free(datadir);
@@ -1650,11 +1672,12 @@ setup_huge_pages(void)
 
 #ifdef __linux__
 /*
- * dbblue: the huge page offer was declined, so set "huge_pages = off" in the
- * new cluster's postgresql.conf.  With the default "try" the server would
- * still take pages from the host's pool, which every cluster shares and which
- * may have been reserved for another one, and it would warn at every start
- * that it could not get them (see CreateAnonymousSegment).
+ * dbblue: the huge page offer was declined, went unanswered, or was accepted
+ * but nothing was reserved, so set "huge_pages = off" in the new cluster's
+ * postgresql.conf.  With the default "try" the server would still take pages
+ * from the host's pool, which every cluster shares and which may have been
+ * reserved for another one, and it would warn at every start that it could
+ * not get them (see CreateAnonymousSegment).
  *
  * The data directory is complete and synced by now, so the file is replaced
  * atomically and synced again, and no failure here may fail initdb: returns
