@@ -39,14 +39,33 @@ jobs:
             codename: jammy
           - os: ubuntu-24.04
             codename: noble
+          # Ubuntu 26.04 is built inside an ubuntu:26.04 container, so it does
+          # not depend on GitHub offering 26.04 machines.  Experimental: if
+          # this build fails, jammy and noble are still published.
+          - os: ubuntu-24.04
+            codename: resolute
+            container: ubuntu:26.04
+            experimental: true
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Check the Ubuntu release matches the codename
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config bison flex perl \
+          have="$(. /etc/os-release; echo "$VERSION_CODENAME")"
+          [ "$have" = "${{ matrix.codename }}" ] \
+            || { echo "building on '$have', expected '${{ matrix.codename }}'"; exit 1; }
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # GitHub's machines need sudo; the container already runs as root
+          if [ "$(id -u)" -eq 0 ]; then SUDO=; else SUDO=sudo; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y build-essential pkg-config bison flex perl file \
             libreadline-dev zlib1g-dev libicu-dev liblz4-dev dpkg-dev fakeroot \
             libssl-dev libcurl4-openssl-dev libzstd-dev libxml2-dev libxslt1-dev libpam0g-dev libsystemd-dev
 
