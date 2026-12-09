@@ -544,6 +544,21 @@ aprep_build_mutator(Node *node, void *context)
 		}
 	}
 
+	/*
+	 * WITH RECURSIVE ... CYCLE is not cached.  The CYCLE clause stores its mark
+	 * values as Consts (cycle_mark_value, cycle_mark_default), and ruleutils.c
+	 * casts them back to Const when it deparses the query.  Turning them into
+	 * Params makes that cast read a Param as a Const: an assertion failure in
+	 * assert builds, undefined behaviour otherwise.  Such queries are rare, so
+	 * they simply run uncached.
+	 */
+	if (IsA(node, CommonTableExpr) &&
+		((CommonTableExpr *) node)->cycle_clause != NULL)
+	{
+		ctx->decline_shape = true;
+		return node;
+	}
+
 	/* LIKE, ILIKE, regex ... with a constant pattern: see above */
 	if (IsA(node, OpExpr))
 	{

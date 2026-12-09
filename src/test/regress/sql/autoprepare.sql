@@ -324,6 +324,48 @@ DROP TABLE aprep_p;
 SET dbblue_autoprepare_enabled = off;
 DISCARD PLANS;
 
+-- WITH RECURSIVE ... CYCLE is not cached.  The CYCLE clause keeps its mark
+-- values as constants and the query is deparsed with them as constants, so
+-- turning them into parameters crashed an assert-enabled server (and read a
+-- Param as a Const otherwise).  The query must run, give the same rows each
+-- time, and count as a declined shape.
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+CREATE TEMP TABLE aprep_g (f int, t int);
+INSERT INTO aprep_g VALUES (1, 2), (2, 3), (3, 1), (3, 4);
+SELECT declines AS declines_before, promotions AS promotions_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 1
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 2
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 3
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle TO 'Y' DEFAULT 'N' USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 3
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle TO 'Y' DEFAULT 'N' USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+SELECT declines - :declines_before AS cycle_shapes_declined,
+       promotions - :promotions_before AS cycle_shapes_cached
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+DROP TABLE aprep_g;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
 -- the text kept with a cached shape is the parameterized statement, never the
 -- literal values of the statement that happened to promote it
 SELECT current_setting('dbblue_autoprepare_limit') AS saved_limit \gset
