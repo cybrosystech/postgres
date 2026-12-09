@@ -376,9 +376,19 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	 * inject the cached value and skip the full table scan.
 	 */
 	if (dbblue_capture_installed &&
-		!ScanDirectionIsNoMovement(direction) &&
-		dbblue_count_serve_if_cached(queryDesc))
-		goto dbblue_skip_execute;
+		!ScanDirectionIsNoMovement(direction))
+	{
+		/*
+		 * Already served the one result row on an earlier call (cursor
+		 * FETCH, SPI loop): the aggregate is exhausted, so return no rows
+		 * and do not run the plan, which would emit the row a second time.
+		 */
+		if (estate->es_dbblue_count_served)
+			goto dbblue_skip_execute;
+
+		if (dbblue_count_serve_if_cached(queryDesc))
+			goto dbblue_skip_execute;
+	}
 
 	/*
 	 * Run plan, unless direction is NoMovement.

@@ -39,6 +39,7 @@
 #include "catalog/pg_aggregate.h"
 #include "executor/execdesc.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/plannodes.h"
@@ -678,6 +679,7 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	TupleTableSlot *slot;
 	Datum		values[1];
 	bool		isnull[1];
+	EState	   *estate;
 
 	if (queryDesc == NULL)
 		return false;
@@ -741,7 +743,23 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	if (queryDesc->dest->receiveSlot == ccd_receiveSlot)
 		((CountCaptureDest *) queryDesc->dest)->served_from_cache = true;
 
+	estate = queryDesc->estate;
+	if (queryDesc->planstate && queryDesc->planstate->instrument)
+		InstrStartNode(queryDesc->planstate->instrument);
+
 	queryDesc->dest->receiveSlot(slot, queryDesc->dest);
+
+	/*
+	 * ExecutePlan is skipped, so do its bookkeeping here: count the row so
+	 * SPI, the command tag (CTAS, SELECT INTO, matviews) and statistics see
+	 * one processed tuple, and record it on the top node for EXPLAIN ANALYZE.
+	 * Mark the result served so a later ExecutorRun on this executor state
+	 * (cursor FETCH) returns end-of-data rather than another row.
+	 */
+	estate->es_processed++;
+	estate->es_dbblue_count_served = true;
+	if (queryDesc->planstate && queryDesc->planstate->instrument)
+		InstrStopNode(queryDesc->planstate->instrument, 1.0);
 
 	ExecDropSingleTupleTableSlot(slot);
 
