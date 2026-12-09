@@ -198,6 +198,8 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count,
 {
 	PendingCount *pc;
 	MemoryContext oldcxt;
+	DBBlueRelModStamp stamp;
+	uint64		current_epoch = 0;
 
 	if (!dbblue_count_cache)
 		return;
@@ -227,8 +229,14 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count,
 	 * horizon would see relative to the stamp we are about to record, so
 	 * refuse to cache it.  This is what keeps a REPEATABLE READ transaction
 	 * whose snapshot predates a concurrent commit from poisoning the cache.
+	 *
+	 * The stamp and the current commit epoch are read in one locked
+	 * critical section: dbblue_relmod_commit_visible() bumps both together,
+	 * so we can never pair a pre-commit epoch with a post-commit stamp (or
+	 * vice versa).
 	 */
-	if (snapshot_epoch != dbblue_relmod_current_commit_epoch())
+	stamp = dbblue_relmod_read_with_commit_epoch(reloid, &current_epoch);
+	if (snapshot_epoch != current_epoch)
 		return;
 	if (!IsTransactionState())
 		return;
@@ -246,7 +254,7 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count,
 	pc->reloid = reloid;
 	pc->fingerprint = fingerprint;
 	pc->count = count;
-	pc->relmod = dbblue_relmod_read(reloid);
+	pc->relmod = stamp;
 	pc->snapshot_epoch = snapshot_epoch;
 	pending_counts = lappend(pending_counts, pc);
 	MemoryContextSwitchTo(oldcxt);

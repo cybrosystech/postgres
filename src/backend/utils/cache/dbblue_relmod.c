@@ -220,7 +220,7 @@ dbblue_relmod_invalidate_all(void)
 }
 
 DBBlueRelModStamp
-dbblue_relmod_read(Oid reloid)
+dbblue_relmod_read_with_commit_epoch(Oid reloid, uint64 *commit_epoch)
 {
 	DBBlueRelModStamp result;
 	uint32		idx;
@@ -228,6 +228,8 @@ dbblue_relmod_read(Oid reloid)
 	result.stamp = 0;
 	result.slot_gen = 0;
 	result.global_epoch = 0;
+	if (commit_epoch != NULL)
+		*commit_epoch = 0;
 
 	if (relmod == NULL || !OidIsValid(reloid))
 	{
@@ -249,15 +251,28 @@ dbblue_relmod_read(Oid reloid)
 	 * A slot holding a different relation leaves stamp at 0: this relation has
 	 * no recorded history here.  The slot generation still comes back, and it
 	 * is what distinguishes "never written" from "written, then displaced".
+	 *
+	 * The commit epoch is read under the same lock hold as the stamp.
+	 * dbblue_relmod_commit_visible() bumps the epoch and the written
+	 * relations' stamps inside one critical section, so a reader here sees
+	 * either the pre-commit or the post-commit pair, never a mix.
 	 */
 	if (relmod->slots[idx].reloid == reloid)
 		result.stamp = relmod->slots[idx].stamp;
 	result.slot_gen = relmod->slots[idx].generation;
 	result.global_epoch = relmod->global_epoch;
+	if (commit_epoch != NULL)
+		*commit_epoch = relmod->commit_epoch;
 
 	SpinLockRelease(&relmod->mutex);
 
 	return result;
+}
+
+DBBlueRelModStamp
+dbblue_relmod_read(Oid reloid)
+{
+	return dbblue_relmod_read_with_commit_epoch(reloid, NULL);
 }
 
 void

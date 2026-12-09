@@ -395,14 +395,13 @@ dbblue_flip_sortclauses(List *sortcls)
 }
 
 /*
- * DBblue: state set when standard_planner() performs an offset-flip rewrite.
- * Read in create_ordered_paths() to guard against ordering-only index scans
- * via direction-aware prefix statistics when global selectivity is low.
+ * DBblue: offset-flip state lives in PlannerGlobal.dbblue_flip (one instance
+ * per standard_planner() call).  Read in create_ordered_paths() to guard
+ * against ordering-only index scans via direction-aware prefix statistics
+ * when global selectivity is low.  Because PlannerGlobal is shared with all
+ * subroots of the invocation, the guard additionally requires
+ * root->parent_root == NULL so subqueries never see the top-level flip.
  */
-static bool dbblue_current_did_flip = false;
-static Oid	dbblue_current_reloid = InvalidOid;
-static int64 dbblue_current_fp = INT64CONST(0);
-static DBBlueRelModStamp dbblue_current_stamp;
 
 /*
  * Return the underlying ordering-only IndexPath (no index qual clauses,
@@ -469,11 +468,6 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	Oid			dbblue_reloid = InvalidOid;
 	List	   *dbblue_orig_sortclause = NIL;
 
-	dbblue_current_did_flip = false;
-	dbblue_current_reloid = InvalidOid;
-	dbblue_current_fp = INT64CONST(0);
-	memset(&dbblue_current_stamp, 0, sizeof(dbblue_current_stamp));
-
 	/*
 	 * Set up global state for this planner invocation.  This data is needed
 	 * across all levels of sub-Query that might exist in the given command,
@@ -481,6 +475,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * PlannerInfo.
 	 */
 	glob = makeNode(PlannerGlobal);
+	glob->dbblue_flip.did_flip = false;
+	glob->dbblue_flip.reloid = InvalidOid;
+	glob->dbblue_flip.fp = INT64CONST(0);
+	memset(&glob->dbblue_flip.stamp, 0, sizeof(DBBlueRelModStamp));
 
 	glob->boundParams = boundParams;
 	glob->subplans = NIL;
@@ -739,10 +737,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 															   sizeof(int64),
 															   Int64GetDatum(actual_lim),
 															   false, true);
-									dbblue_current_did_flip = true;
-									dbblue_current_reloid = dbblue_reloid;
-									dbblue_current_fp = dbblue_fp;
-									dbblue_current_stamp = dbblue_relmod_read(dbblue_reloid);
+									glob->dbblue_flip.did_flip = true;
+									glob->dbblue_flip.reloid = dbblue_reloid;
+									glob->dbblue_flip.fp = dbblue_fp;
+									glob->dbblue_flip.stamp = dbblue_relmod_read(dbblue_reloid);
 									ereport(DEBUG1,
 											(errmsg("dbblue offset-flip: rel=%s N=%lld K=%lld L=%lld new_off=%lld",
 													get_rel_name(dbblue_reloid),
@@ -775,9 +773,29 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * order.  At this point top_plan delivers at most LIMIT rows, so the
 	 * Sort is essentially free.
 	 */
-	if (dbblue_current_did_flip)
-		top_plan = (Plan *) make_sort_from_sortclauses(dbblue_orig_sortclause,
+	if (glob->dbblue_flip.did_flip)
+	{
+		Sort	   *sort_plan = make_sort_from_sortclauses(dbblue_orig_sortclause,
 													   top_plan);
+
+		/*
+		 * initPlans must sit on the topmost plan node of the query level or
+		 * SS_finalize_plan() fails with "plan should not reference subplan's
+		 * variable" -- the same reason materialize_finished_plan() moves
+		 * them up.  The child's cost already includes its initPlans' cost,
+		 * and sorting at most LIMIT rows is ~free, so the child's figures
+		 * are the right ones for the Sort as well.
+		 */
+		sort_plan->plan.initPlan = top_plan->initPlan;
+		top_plan->initPlan = NIL;
+		sort_plan->plan.startup_cost = top_plan->startup_cost;
+		sort_plan->plan.total_cost = top_plan->total_cost;
+		sort_plan->plan.plan_rows = top_plan->plan_rows;
+		sort_plan->plan.plan_width = top_plan->plan_width;
+		sort_plan->plan.parallel_safe = top_plan->parallel_safe;
+
+		top_plan = (Plan *) sort_plan;
+	}
 
 	/*
 	 * If creating a plan for a scrollable cursor, make sure it can run
@@ -977,18 +995,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * revalidate the baked OFFSET/LIMIT constants against the relation's
 	 * write stamp before reusing this plan.
 	 */
-	if (dbblue_current_did_flip)
+	if (glob->dbblue_flip.did_flip)
 	{
-		result->dbblue_flip_reloid = dbblue_current_reloid;
-		result->dbblue_flip_stamp = dbblue_current_stamp.stamp;
-		result->dbblue_flip_slot_gen = dbblue_current_stamp.slot_gen;
-		result->dbblue_flip_epoch = dbblue_current_stamp.global_epoch;
+		result->dbblue_flip_reloid = glob->dbblue_flip.reloid;
+		result->dbblue_flip_stamp = glob->dbblue_flip.stamp.stamp;
+		result->dbblue_flip_slot_gen = glob->dbblue_flip.stamp.slot_gen;
+		result->dbblue_flip_epoch = glob->dbblue_flip.stamp.global_epoch;
 	}
-
-	dbblue_current_did_flip = false;
-	dbblue_current_reloid = InvalidOid;
-	dbblue_current_fp = INT64CONST(0);
-	memset(&dbblue_current_stamp, 0, sizeof(dbblue_current_stamp));
 
 	return result;
 }
@@ -5879,11 +5892,23 @@ create_ordered_paths(PlannerInfo *root,
 			 * DBblue: If offset-flip occurred, guard against ordering-only
 			 * index paths with low global selectivity by inspecting
 			 * direction-aware prefix statistics.
+			 *
+			 * PlannerGlobal is shared with all subroots, so the flip state
+			 * is only honoured at the top query level (parent_root == NULL);
+			 * subqueries must not probe with the outer relation's OID.  The
+			 * flip gate admits only single-relation queries, so at the top
+			 * level a RELOPT_BASEREL input_rel is the flipped relation.
+			 *
+			 * Rejecting an ordering-only path is only safe when a sort
+			 * fallback exists.  Only the cheapest total path gets a Sort
+			 * stacked on it below, so skip the guard if input_path is that
+			 * cheapest path.
 			 */
-			if (dbblue_current_did_flip &&
-				list_length(input_rel->pathlist) > 1 &&
-				input_rel->tuples > 1000.0 &&
-				input_rel->rows > 0)
+			if (root->parent_root == NULL &&
+				root->glob->dbblue_flip.did_flip &&
+				input_rel->reloptkind == RELOPT_BASEREL &&
+				input_path != cheapest_input_path &&
+				input_rel->tuples > 1000.0)
 			{
 				IndexPath  *ip = dbblue_find_ordering_only_index(root, input_path);
 
@@ -5898,10 +5923,10 @@ create_ordered_paths(PlannerInfo *root,
 						bool		probe_ok = false;
 						double		prefix_sel;
 
-						prefix_sel = dbblue_prefix_get_selectivity(dbblue_current_reloid,
+						prefix_sel = dbblue_prefix_get_selectivity(root->glob->dbblue_flip.reloid,
 																   ip->indexinfo->indexoid,
 																   ip->indexscandir,
-																   dbblue_current_fp,
+																   root->glob->dbblue_flip.fp,
 																   input_rel->baserestrictinfo,
 																   &probe_ok);
 						if (!probe_ok)

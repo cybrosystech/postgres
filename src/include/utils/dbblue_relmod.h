@@ -92,6 +92,15 @@ extern bool dbblue_relmod_xact_wrote(Oid reloid);
 extern DBBlueRelModStamp dbblue_relmod_read(Oid reloid);
 
 /*
+ * Read the modification stamp and the commit-visibility epoch in one locked
+ * critical section, so the pair is always observed consistently (both
+ * pre-commit or both post-commit relative to any tracked commit).  If
+ * commit_epoch is NULL the epoch is not returned.
+ */
+extern DBBlueRelModStamp dbblue_relmod_read_with_commit_epoch(Oid reloid,
+															uint64 *commit_epoch);
+
+/*
  * Invalidate all cached counts cluster-wide.  For paths where rows become
  * visible but the affected relations are not knowable from this backend's
  * write set -- COMMIT/ROLLBACK PREPARED.
