@@ -26,6 +26,25 @@ BEGIN
 END
 $$;
 NOTICE:  rejected, as expected
+-- the ceiling is published as a read-only setting.  Its value depends on the
+-- host, so only its properties are checked.  dbblue_autoprepare_limit itself
+-- may read higher than the ceiling (it is clamped when plans are cached).
+SELECT current_setting('dbblue_autoprepare_limit_ceiling')::int >= 1 AS ceiling_known;
+ ceiling_known 
+---------------
+ t
+(1 row)
+
+SET dbblue_autoprepare_limit_ceiling = 1;
+ERROR:  parameter "dbblue_autoprepare_limit_ceiling" cannot be changed
+ALTER SYSTEM SET dbblue_autoprepare_limit_ceiling = 1;
+ERROR:  parameter "dbblue_autoprepare_limit_ceiling" cannot be changed
+SELECT name, context FROM pg_settings WHERE name = 'dbblue_autoprepare_limit_ceiling';
+               name               | context  
+----------------------------------+----------
+ dbblue_autoprepare_limit_ceiling | internal
+(1 row)
+
 SET dbblue_autoprepare_threshold = 2;
 SET dbblue_autoprepare_limit = 4;
 DISCARD PLANS;

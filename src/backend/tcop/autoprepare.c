@@ -133,6 +133,7 @@
 bool		autoprepare_enabled = false;	/* off by default -- opt in */
 int			autoprepare_threshold = 2;		/* cache once seen this many times */
 int			autoprepare_limit = 256;		/* cap entries per backend */
+int			autoprepare_limit_ceiling = -1;	/* set at startup, see below */
 int			autoprepare_memory_limit = 65536;	/* kB of cached plans per
 												 * backend; 0 = no limit */
 
@@ -2058,7 +2059,7 @@ aprep_cgroup_memory_limit(void)
 /*
  * Memory this server can use, in bytes: the host's RAM, or the cgroup memory
  * limit when that is lower.  -1 if neither is known.  Computed once and kept:
- * the postmaster does it at startup (see AutoprepareReportClamp), so backends
+ * the postmaster does it at startup (see AutoprepareSetLimitCeiling), so backends
  * inherit the answer and read no files.
  */
 static bool aprep_sysmem_known = false;
@@ -2165,7 +2166,7 @@ aprep_effective_limit(void)
  *   also applied in file order, so max_connections and shared_buffers may
  *   still have their defaults when this runs and the ceiling would be wrong.
  *   The value is accepted instead, aprep_effective_limit() clamps it when
- *   plans are cached, and AutoprepareReportClamp() logs the limit in force
+ *   plans are cached, and AutoprepareSetLimitCeiling() logs the limit in force
  *   once shared memory is sized and the figures are final.
  */
 bool
@@ -2201,26 +2202,37 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 }
 
 /*
- * AutoprepareReportClamp
- *		Log once, at postmaster startup, when the safe ceiling is below
- *		dbblue_autoprepare_limit, so the limit actually in force is visible.
+ * AutoprepareSetLimitCeiling
+ *		Publish the safe ceiling as the read-only setting
+ *		dbblue_autoprepare_limit_ceiling, and log once, at postmaster startup,
+ *		when it is below dbblue_autoprepare_limit, so the limit actually in
+ *		force is visible.
  *
  * aprep_effective_limit() clamps the limit to the ceiling without a word,
- * because the check hook cannot reject the compiled-in default.  On a small
- * host or one with a high max_connections the default of 256 is therefore
- * cut down silently.  The ceiling depends only on settings fixed at server
- * start (RAM, shared_buffers, max_connections), so one message from the
- * postmaster, after shared memory is sized, is enough.  Nothing is logged
- * when the limit fits or when system memory cannot be determined.
+ * because the check hook cannot reject the compiled-in default and does not
+ * run while the postmaster reads its config.  So SHOW dbblue_autoprepare_limit
+ * can read higher than what is used.  The ceiling depends only on settings
+ * fixed at server start (RAM, shared_buffers, max_connections), so it is
+ * computed once here, after shared memory is sized, and backends inherit the
+ * value.  The setting is the ceiling and not the limit in force because a
+ * session may SET dbblue_autoprepare_limit lower; the limit in force is the
+ * lower of the two.  When system memory cannot be determined the ceiling is
+ * INT_MAX and nothing is logged.
  */
 void
-AutoprepareReportClamp(void)
+AutoprepareSetLimitCeiling(void)
 {
 	int64		total_ram;
 	double		shared_buffers_bytes;
 	int			safe_limit;
+	char		buf[32];
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
+
+	snprintf(buf, sizeof(buf), "%d", safe_limit);
+	SetConfigOption("dbblue_autoprepare_limit_ceiling", buf,
+					PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
 	if (total_ram <= 0 || autoprepare_limit <= safe_limit)
 		return;
 
