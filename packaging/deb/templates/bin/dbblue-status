@@ -1,0 +1,4 @@
+#!/bin/sh
+# dbblue-status — show all DBblue clusters (alias for dbblue-lsclusters).
+#   sudo dbblue-status
+exec dbblue-lsclusters "$@"
