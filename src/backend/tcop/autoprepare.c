@@ -2147,13 +2147,26 @@ aprep_effective_limit(void)
  * check_dbblue_autoprepare_limit
  *		Reject a limit above the safe ceiling.
  *
- * Only applied to values a user or the config file actually asked for
- * (never to the compiled-in boot_val: InitializeOneGUCOption() treats a
- * check-hook failure there as FATAL, since there is no prior good value to
- * fall back to -- see guc.c; the default is clamped at use instead, see
- * aprep_effective_limit()).  A config-file value that fails here is logged
- * and the GUC keeps its previous value, same as any other invalid setting
- * in postgresql.conf; it does not stop the server from starting.
+ * Only applied to values a user asked for in a session (SET, ALTER SYSTEM),
+ * where max_connections and shared_buffers are final and the person gets an
+ * immediate error with a hint.  It is not applied:
+ *
+ * - to the compiled-in boot_val: InitializeOneGUCOption() treats a check-hook
+ *   failure there as FATAL, since there is no prior good value to fall back
+ *   to -- see guc.c; the default is clamped at use instead, see
+ *   aprep_effective_limit().
+ *
+ * - in the postmaster (!IsUnderPostmaster), that is while it reads
+ *   postgresql.conf and the command line at startup, or reloads them.  An
+ *   invalid value there is FATAL at startup ("configuration file contains
+ *   errors"): a limit that was fine yesterday would stop the server from
+ *   starting after max_connections or shared_buffers was raised, or the
+ *   machine or its cgroup memory limit was made smaller.  The settings are
+ *   also applied in file order, so max_connections and shared_buffers may
+ *   still have their defaults when this runs and the ceiling would be wrong.
+ *   The value is accepted instead, aprep_effective_limit() clamps it when
+ *   plans are cached, and AutoprepareReportClamp() logs the limit in force
+ *   once shared memory is sized and the figures are final.
  */
 bool
 check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
@@ -2164,6 +2177,8 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 
 	if (source <= PGC_S_DEFAULT)
 		return true;			/* never reject our own compiled-in default */
+	if (!IsUnderPostmaster)
+		return true;			/* postmaster reading its config: clamp instead */
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
 	if (total_ram <= 0)
