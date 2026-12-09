@@ -104,7 +104,8 @@
  *
  * The database the pinner worker connects to. For single-database
  * Odoo setups, set this to your Odoo database name. Only one database is
- * served per server.
+ * served per server.  Empty (the default) means the worker is not
+ * registered at all, see DBBlueRegisterPinnerWorker().
  */
 
 /*
@@ -378,7 +379,7 @@ PinnerConnectBackoff(int code, Datum arg)
     elog(LOG, "db_blue pinner: could not connect to database \"%s\"; "
          "set dbblue_pinner_database to your Odoo database. "
          "Retrying in %d s",
-         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         DBBluePinner_database,
          PINNER_CONNECT_BACKOFF_MS / 1000);
 
     /*
@@ -427,7 +428,7 @@ DBBluePinnerMain(Datum main_arg)
     /* Connect to Odoo database (see PinnerConnectBackoff for failures) */
     before_shmem_exit(PinnerConnectBackoff, (Datum) 0);
     BackgroundWorkerInitializeConnection(
-        DBBluePinner_database ? DBBluePinner_database : "postgres",
+        DBBluePinner_database,
         NULL,
         0
     );
@@ -438,7 +439,7 @@ DBBluePinnerMain(Datum main_arg)
 
     elog(LOG, "db_blue pinner started (database: %s, interval: %ds, "
          "max_pin_pct: %d%%)",
-         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         DBBluePinner_database,
          DBBluePinner_check_interval,
          DBBluePinner_max_pin_percent);
 

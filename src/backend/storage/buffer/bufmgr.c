@@ -122,6 +122,19 @@ DBBlueRegisterPinnerWorker(void)
 	if (!DBBluePinner_enabled)
 		return;
 
+	/*
+	 * No database named: nothing to pin, and the worker would otherwise have
+	 * to connect somewhere and create two extensions there.  The default is
+	 * empty on purpose; the setting needs a restart, so say it once here.
+	 */
+	if (DBBluePinner_database == NULL || DBBluePinner_database[0] == '\0')
+	{
+		ereport(LOG,
+				(errmsg("dbblue_pinner_enabled is on but dbblue_pinner_database is empty; the pinner will not run and pins nothing"),
+				 errhint("Set dbblue_pinner_database to your Odoo database and restart the server.")));
+		return;
+	}
+
 	MemSet(&worker, 0, sizeof(worker));
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
 		BGWORKER_BACKEND_DATABASE_CONNECTION;
@@ -344,8 +357,10 @@ check_dbblue_pinner_enabled(bool *newval, void **extra, GucSource source)
 	if (*newval && IsUnderPostmaster && IsTransactionState())
 		ereport(WARNING,
 				(errmsg("enabling the db_blue pinner will create the pg_prewarm and pg_buffercache extensions"),
+				 DBBluePinner_database == NULL || DBBluePinner_database[0] == '\0' ?
+				 errdetail("dbblue_pinner_database is empty, so the pinner will not run until a database is set.") :
 				 errdetail("When the server restarts, the pinner worker runs CREATE EXTENSION IF NOT EXISTS for both in database \"%s\".",
-						   DBBluePinner_database ? DBBluePinner_database : "postgres"),
+						   DBBluePinner_database),
 				 errhint("Set dbblue_pinner_database to your Odoo database first, and make sure the contrib modules are installed.")));
 
 	return true;

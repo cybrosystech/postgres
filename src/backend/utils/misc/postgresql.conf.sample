@@ -173,8 +173,9 @@
                                         # creates the pg_prewarm and pg_buffercache
                                         # extensions in dbblue_pinner_database
                                         # (change requires restart)
-#dbblue_pinner_database = 'postgres'    # database the pinner connects to; set to
-                                        # your Odoo database
+#dbblue_pinner_database = ''            # database the pinner connects to; set to
+                                        # your Odoo database; empty = the pinner
+                                        # does not run
                                         # (change requires restart)
 #dbblue_pinned_tables = ''              # comma-separated tables to keep in cache;
                                         # [schema.]table[:tier1|:tier2]
