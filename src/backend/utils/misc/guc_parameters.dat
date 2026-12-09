@@ -671,7 +671,7 @@
 
 { name => 'dbblue_max_pin_size_percent', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'Max percentage of shared_buffers used for pinned tables.',
-  long_desc => 'The pinned share is a reservation: pinned pages are not released automatically, even if the pinned tables go unused. If the rest of the workload needs more cache, lower this setting or raise shared_buffers.',
+  long_desc => 'The pinned share is a reservation. Pinned pages are never evicted to make room for other data, because at most 60 percent of the pool can be pinned and the pool-pressure thresholds that would release them (under 5 percent evictable) can never be reached. They are released only when the table leaves dbblue_pinned_tables, is dropped or rewritten, or no longer fits this budget, even if the pinned tables go unused. Values above 35 are not recommended: the rest of the workload must fit in what is left. If it needs more cache, lower this setting or raise shared_buffers.',
   variable => 'DBBluePinner_max_pin_percent',
   boot_val => '35',
   min => '5',

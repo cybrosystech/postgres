@@ -180,6 +180,8 @@
 #dbblue_pinned_tables = ''              # comma-separated tables to keep in cache;
                                         # [schema.]table[:tier1|:tier2]
 #dbblue_max_pin_size_percent = 35       # max % of shared_buffers to pin; range 5-60
+                                        # pins are never evicted for other data
+                                        # (reserved share); do not raise above 35
 #dbblue_pin_check_interval = 30         # seconds between pinner cycles;
                                         # 0 = prewarm at startup only
 #dbblue_min_access_count = 0            # skip listed tables used fewer times than

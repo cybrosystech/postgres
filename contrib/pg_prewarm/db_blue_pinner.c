@@ -95,8 +95,20 @@
  * order they appear in dbblue_pinned_tables, until this budget is used up.
  * The share is a reservation: pinned pages are not released automatically.
  *
+ * Soft pins behave like hard pins within this budget. The clock sweep
+ * (StrategyGetBuffer) only evicts a soft-pinned buffer when the pool is
+ * under pressure (ComputePoolPressure in bufmgr.c: fewer than 5% of
+ * buffers evictable for tier 2, fewer than 2% for tier 1). With the
+ * budget capped at 60%, at least 40% of the pool is always evictable, so
+ * neither threshold can be reached and the sweep never gives a pin back.
+ * Pins are released only by the pinner itself: the table leaves
+ * dbblue_pinned_tables, is dropped or rewritten, or no longer fits the
+ * budget. Whatever is pinned is therefore permanently unavailable to the
+ * rest of the workload.
+ *
  * IMPORTANT: Leave at least 60% free for normal OLTP working set.
- * Recommended: 25-40%. Never set above 60%.
+ * Recommended: 25-40%. Do not raise above 35 without measuring.
+ * Never set above 60%.
  */
 
 /*
