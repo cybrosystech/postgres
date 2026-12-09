@@ -27,6 +27,35 @@ case "$1" in
         echo "       run it manually with:  sudo dbblue-createcluster main"
       fi
     fi
+
+    # 4. start every cluster that is enabled at boot.  On an upgrade the old
+    #    package's prerm stopped them all and nothing else starts them again;
+    #    after "apt remove" + reinstall they are still enabled but stopped.
+    #    "start" leaves a cluster that is already running alone.
+    if [ -d /run/systemd/system ]; then
+      started=""
+      for link in /etc/systemd/system/*.wants/dbblue@*.service; do
+        [ -L "$link" ] || continue
+        unit="$(basename "$link")"
+        n="${unit#dbblue@}"; n="${n%.service}"
+        [ -e "/var/lib/dbblue/clusters/$n/PG_VERSION" ] || continue
+        systemctl reset-failed "$unit" 2>/dev/null || true
+        systemctl start "$unit" || true
+        started="$started $unit"
+      done
+      # the unit is Type=simple, so "start" succeeds even if the server
+      # exits right away: give it a moment, then check each one
+      if [ -n "$started" ]; then
+        sleep 3
+        for unit in $started; do
+          if ! systemctl is-active --quiet "$unit"; then
+            echo "DBblue: $unit did not stay running; see:"
+            echo "       sudo journalctl -u $unit"
+            echo "       sudo dbblue-lsclusters"
+          fi
+        done
+      fi
+    fi
     ;;
 esac
 

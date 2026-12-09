@@ -50,6 +50,17 @@ jobs:
             libreadline-dev zlib1g-dev libicu-dev liblz4-dev dpkg-dev fakeroot \
             libssl-dev libcurl4-openssl-dev libzstd-dev libxml2-dev libxslt1-dev libpam0g-dev libsystemd-dev
 
+      # The packaged server runs as the "dbblue" user, which cannot create its
+      # socket in /var/run/postgresql: that folder belongs to the stock
+      # postgres user, and is missing where stock PostgreSQL is not installed.
+      # Build with /tmp as the default socket folder, as the beta packages did.
+      # Only the CI copy of the source is changed; the tree keeps its default.
+      - name: Use /tmp as the default socket folder
+        run: |
+          sed -i 's|^#define DEFAULT_PGSOCKET_DIR  "[^"][^"]*"$|#define DEFAULT_PGSOCKET_DIR  "/tmp"|' src/include/pg_config_manual.h
+          grep -q '^#define DEFAULT_PGSOCKET_DIR  "/tmp"$' src/include/pg_config_manual.h \
+            || { echo "could not set DEFAULT_PGSOCKET_DIR to /tmp"; exit 1; }
+
       - name: Configure + build DBblue
         run: |
           ./configure --prefix=/opt/dbblue/19 --with-lz4 --with-zstd --with-openssl --with-icu --with-libxml --with-libxslt --with-pam --with-systemd CFLAGS="-O2"
