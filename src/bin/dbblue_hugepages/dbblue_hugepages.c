@@ -83,7 +83,7 @@ usage(void)
 	printf(_("Usage:\n"));
 	printf(_("  %s apply -D DATADIR [OPTION]...   reserve huge pages for a cluster\n"), progname);
 	printf(_("  %s remove -D DATADIR [OPTION]...  give a cluster's huge pages back\n"), progname);
-	printf(_("  %s status                         show what is reserved\n"), progname);
+	printf(_("  %s status [-D DATADIR]            show what is reserved\n"), progname);
 	printf(_("\nOptions:\n"));
 	printf(_("  -D, --pgdata=DATADIR     data directory of the cluster\n"));
 	printf(_("  -n, --dry-run            show what would be done, change nothing\n"));
@@ -93,7 +93,8 @@ usage(void)
 			 "                           apply remembers it\n"));
 	printf(_("  -V, --version            output version information, then exit\n"));
 	printf(_("  -?, --help               show this help, then exit\n"));
-	printf(_("\napply and remove change kernel settings, so they must be run as root.\n"));
+	printf(_("\napply and remove change kernel settings, so they must be run as root.\n"
+			 "status -D exits with status 1 when nothing is recorded for that cluster.\n"));
 }
 
 /*
@@ -822,30 +823,73 @@ do_remove(const char *datadir_arg)
 }
 
 static int
-do_status(void)
+do_status(const char *datadir_arg)
 {
+	char		datadir[MAXPGPATH];
+	char		pgversion[MAXPGPATH];
 	HpRecord	recs[MAX_RECORDS];
 	int			nrecs = load_records(recs);
 	long		recorded = 0,
+				mine = -1,
 				base_nr,
 				base_oc,
 				now = read_long_file(PROC_NR_HUGEPAGES);
 	bool		have_baseline;
+	int			result = 0;
 
 	load_max_percent();
-	printf(_("dbblue clusters with huge pages:\n"));
-	if (nrecs == 0)
-		printf(_("  (none)\n"));
+
+	/*
+	 * With -D, report on that cluster only; the lines about the kernel below
+	 * still apply, as every cluster shares the pool.  The directory may be
+	 * gone while its record is not.
+	 */
+	if (datadir_arg != NULL)
+		(void) canonical_datadir(datadir_arg, datadir, true);
+	else
+	{
+		printf(_("dbblue clusters with huge pages:\n"));
+		if (nrecs == 0)
+			printf(_("  (none)\n"));
+	}
 	for (int i = 0; i < nrecs; i++)
 	{
-		char		pgversion[MAXPGPATH];
 		bool		gone;
 
 		snprintf(pgversion, sizeof(pgversion), "%s/PG_VERSION", recs[i].datadir);
 		gone = access(pgversion, F_OK) != 0 && errno == ENOENT;
-		printf("  %-60s %8ld pages%s\n", recs[i].datadir, recs[i].pages,
-			   gone ? _("  (directory gone: run remove for it)") : "");
 		recorded += recs[i].pages;
+		if (datadir_arg == NULL)
+			printf("  %-60s %8ld pages%s\n", recs[i].datadir, recs[i].pages,
+				   gone ? _("  (directory gone: run remove for it)") : "");
+		else if (strcmp(recs[i].datadir, datadir) == 0)
+		{
+			mine = recs[i].pages;
+			printf(_("huge pages: %s has %ld pages recorded%s\n"),
+				   datadir, mine,
+				   gone ? _("  (directory gone: run remove for it)") : "");
+		}
+	}
+	if (datadir_arg != NULL)
+	{
+		if (mine < 0)
+		{
+			/* another user's cluster gives EACCES: that is still a cluster */
+			snprintf(pgversion, sizeof(pgversion), "%s/PG_VERSION", datadir);
+			if (access(pgversion, F_OK) != 0 && errno == ENOENT)
+			{
+				pg_log_error("\"%s\" is not a database cluster directory, and no huge pages are recorded for it",
+							 datadir);
+				exit(1);
+			}
+			printf(_("huge pages: no huge pages are recorded for %s\n"
+					 "            To reserve them: sudo %s apply -D %s\n"),
+				   datadir, self_cmd, shell_quote(datadir));
+			result = 1;
+			mine = 0;
+		}
+		if (recorded > mine)
+			printf(_("            other dbblue clusters: %ld pages\n"), recorded - mine);
 	}
 	have_baseline = load_baseline(&base_nr, &base_oc, recorded);
 	if (have_baseline && base_nr > 0)
@@ -864,7 +908,7 @@ do_status(void)
 				 "            the rest are reserved at the next boot\n"),
 			   now, base_nr + recorded);
 	warn_other_sysctl_files();
-	return 0;
+	return result;
 }
 
 #endif							/* __linux__ */
@@ -955,7 +999,17 @@ main(int argc, char *argv[])
 #ifdef __linux__
 	umask(022);
 	if (strcmp(cmd, "status") == 0)
-		return do_status();
+	{
+		/* status changes nothing, so -n is harmless; these would mislead */
+		if (pages > 0 || max_percent_given)
+		{
+			pg_log_error("option %s cannot be used with \"status\"",
+						 pages > 0 ? "--pages" : "--max-percent");
+			pg_log_error_hint("Try \"%s --help\" for more information.", progname);
+			exit(1);
+		}
+		return do_status(datadir);
+	}
 	if (strcmp(cmd, "apply") != 0 && strcmp(cmd, "remove") != 0)
 	{
 		pg_log_error("unrecognized command \"%s\"", cmd);
