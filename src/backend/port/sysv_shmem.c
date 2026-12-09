@@ -648,6 +648,31 @@ appendShellQuoted(StringInfo buf, const char *str)
 	}
 	appendStringInfoChar(buf, '\'');
 }
+
+/*
+ * dbblue: the command that reserves this server's huge pages, for a hint:
+ * "sudo <bindir>/dbblue_hugepages apply -D <DataDir> --pages=N".  The helper
+ * is named by its full path: it is installed next to postgres, a directory
+ * that sudo's PATH does not include.  Result is palloc'd.
+ */
+static char *
+HugePagesApplyCommand(Size pages)
+{
+	char		helper[MAXPGPATH];
+	StringInfoData cmd;
+
+	strlcpy(helper, my_exec_path, sizeof(helper));
+	get_parent_directory(helper);
+	join_path_components(helper, helper, "dbblue_hugepages");
+
+	initStringInfo(&cmd);
+	appendStringInfoString(&cmd, "sudo ");
+	appendShellQuoted(&cmd, helper);
+	appendStringInfoString(&cmd, " apply -D ");
+	appendShellQuoted(&cmd, DataDir);
+	appendStringInfo(&cmd, " --pages=%zu", pages);
+	return cmd.data;
+}
 #endif							/* MAP_HUGETLB */
 
 /*
@@ -664,6 +689,9 @@ CreateAnonymousSegment(Size *size)
 	void	   *ptr = MAP_FAILED;
 	int			mmap_errno = 0;
 	int			mmap_flags = MAP_SHARED | MAP_ANONYMOUS | MAP_HASSEMAPHORE;
+#ifdef MAP_HUGETLB
+	Size		hugepagesize = 0;	/* dbblue: also for the FATAL below */
+#endif
 
 #ifndef MAP_HUGETLB
 	/* PGSharedMemoryCreate should have dealt with this case */
@@ -674,7 +702,6 @@ CreateAnonymousSegment(Size *size)
 		/*
 		 * Round up the request size to a suitable large value.
 		 */
-		Size		hugepagesize;
 		int			huge_mmap_flags;
 
 		GetHugePageSize(&hugepagesize, &huge_mmap_flags);
@@ -699,23 +726,7 @@ CreateAnonymousSegment(Size *size)
 
 			if (configured)
 			{
-				char		helper[MAXPGPATH];
-				StringInfoData cmd;
-
-				/*
-				 * Name the helper by its full path: it is installed next to
-				 * postgres, a directory that sudo's PATH does not include.
-				 */
-				strlcpy(helper, my_exec_path, sizeof(helper));
-				get_parent_directory(helper);
-				join_path_components(helper, helper, "dbblue_hugepages");
-
-				initStringInfo(&cmd);
-				appendStringInfoString(&cmd, "sudo ");
-				appendShellQuoted(&cmd, helper);
-				appendStringInfoString(&cmd, " apply -D ");
-				appendShellQuoted(&cmd, DataDir);
-				appendStringInfo(&cmd, " --pages=%zu", allocsize / hugepagesize);
+				char	   *cmd = HugePagesApplyCommand(allocsize / hugepagesize);
 
 				errno = mmap_errno;
 				ereport(WARNING,
@@ -723,8 +734,8 @@ CreateAnonymousSegment(Size *size)
 						 errdetail("This server needs %zu huge pages of %zu kB.",
 								   allocsize / hugepagesize, hugepagesize / 1024),
 						 errhint("Reserve them with \"%s\", or set \"huge_pages\" to \"off\".",
-								 cmd.data)));
-				pfree(cmd.data);
+								 cmd)));
+				pfree(cmd);
 			}
 			else
 			{
@@ -762,6 +773,28 @@ CreateAnonymousSegment(Size *size)
 
 	if (ptr == MAP_FAILED)
 	{
+#ifdef MAP_HUGETLB
+
+		/*
+		 * dbblue: with huge_pages = on only huge pages were tried, so ENOMEM
+		 * means too few huge pages, not too little memory: the stock hint
+		 * below would have shared_buffers lowered for nothing.  Say how to
+		 * reserve them instead, with the same command as the WARNING above.
+		 */
+		if (huge_pages == HUGE_PAGES_ON && mmap_errno == ENOMEM &&
+			IsPostmasterEnvironment)
+		{
+			char	   *cmd = HugePagesApplyCommand(allocsize / hugepagesize);
+
+			errno = mmap_errno;
+			ereport(FATAL,
+					(errmsg("could not map anonymous shared memory: %m"),
+					 errdetail("\"huge_pages\" is \"on\", and this server needs %zu huge pages of %zu kB, more than the kernel has free.",
+							   allocsize / hugepagesize, hugepagesize / 1024),
+					 errhint("Reserve them with \"%s\", or set \"huge_pages\" to \"try\".",
+							 cmd)));
+		}
+#endif
 		errno = mmap_errno;
 		ereport(FATAL,
 				(errmsg("could not map anonymous shared memory: %m"),
