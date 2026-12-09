@@ -280,6 +280,7 @@
    </para>
   </partintro>
 
+   &dbblueHugepages;
    &initdb;
    &pgarchivecleanup;
    &pgChecksums;

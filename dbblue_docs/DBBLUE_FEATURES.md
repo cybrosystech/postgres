@@ -275,6 +275,25 @@ removes old rows on a timer. Restores, per-database settings and performance: se
 the audit section of [DBblue_Phase1_Feature_Guide.html](DBblue_Phase1_Feature_Guide.html);
 every setting is described in `config.sgml`.
 
+## Also in DBblue: huge pages set up at install
+
+Not a query-speed feature either, but a memory saving: on Linux, the package puts each
+new cluster's shared memory on **2 MB huge pages**, which saves the page-table memory
+every connection would otherwise need (about 2 MB per GB of shared memory, so up to
+15 MB per connection on a 32 GB server) and keeps that memory in RAM.
+`dbblue-createcluster`, which also creates `main` at install, asks the cluster how many
+pages it needs, reserves them as root with `dbblue_hugepages`, and saves them for every
+boot; its last line says how many (`huge pages: 3960 pages of 2 MB reserved`). It does
+this for clusters with 4 GB or more of shared memory (servers with about 16 GB of RAM or
+more) and sets `huge_pages = off` on smaller ones. All huge pages together never take
+more than 40% of RAM, so Odoo and the operating system keep theirs.
+`dbblue-dropcluster` and purging the package give the memory back. Check with
+`dbblue_hugepages status`. **After changing `shared_buffers`**: stop the cluster, run
+`sudo /opt/dbblue/19/bin/dbblue_hugepages apply -D <data directory>`, start it. `initdb`
+run by hand offers the same with `--huge-pages`. Reference: the `dbblue_hugepages` page
+and initdb's "Huge Pages" notes in the documentation; for developers,
+[HUGE_PAGES_ARCHITECTURE.md](HUGE_PAGES_ARCHITECTURE.md).
+
 ---
 
 ## Reproduce the numbers
