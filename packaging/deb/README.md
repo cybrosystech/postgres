@@ -71,6 +71,29 @@ Each cluster: data in `/var/lib/dbblue/clusters/<name>`, managed with
 **Logs:** file logs at `/var/log/dbblue/<name>/postgresql-YYYY-MM-DD.log`, plus
 the systemd journal (`journalctl -u dbblue@<name>`).
 
+**Huge pages:** `dbblue-createcluster` reserves Linux huge pages for a cluster
+whose shared memory is 4 GB or more (its last output line says how many), and
+sets `huge_pages = off` on smaller ones. `dbblue-dropcluster` gives them back.
+See what is reserved with `dbblue_hugepages status`.
+
+The reservation is sized for `shared_buffers` as it was when the cluster was
+created, and is not updated by itself. **After changing `shared_buffers`**
+(or anything else that changes shared memory, such as `max_connections` or
+`shared_preload_libraries`), **stop, apply, start**:
+
+```bash
+sudo systemctl stop dbblue@main
+sudo /opt/dbblue/19/bin/dbblue_hugepages apply -D /var/lib/dbblue/clusters/main
+sudo systemctl start dbblue@main
+```
+
+Stop first: a running server still reports its old size, while a stopped one
+lets `apply` read the new size from the config. Without this, a smaller
+`shared_buffers` leaves the extra pages reserved and unused (memory Odoo cannot
+use, with no warning), and a much larger one makes the server fall back to
+normal pages while the reserved ones sit idle. A cluster set to
+`huge_pages = off` needs `huge_pages = try` first, or `apply` refuses it.
+
 ## Files
 
 - `build-deb.sh` — the packager (staging → `.deb`)
