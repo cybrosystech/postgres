@@ -61,21 +61,27 @@ fi
 
 # Huge pages: reserve them now, while the server is still stopped, so that
 # the helper can ask the cluster how many it needs.  Same 4 GB threshold as
-# initdb's offer (HUGE_PAGES_MIN_SHMEM_MB).  If they cannot be reserved,
-# turn them off, so that this cluster does not take pages reserved for
-# another one.
-HP_STATUS="not used (shared memory under 4 GB)"
+# initdb's offer (HUGE_PAGES_MIN_SHMEM_MB).  A cluster that gets none
+# reserved -- too small, or the helper refused -- is set to off, not left at
+# try: the huge page pool is shared by the whole host, and with try, a
+# cluster that starts first (at boot, all start at once) takes the free
+# pages reserved for another one.
 HP_KB=$(awk '/^Hugepagesize:/ {print $2}' /proc/meminfo)
 HP_PAGES=$(su -s /bin/sh dbblue -c "$BIN/postgres -D '$DATA' -C shared_memory_size_in_huge_pages" 2>/dev/null || echo 0)
 if [ ! -x "$BIN/dbblue_hugepages" ] || [ -z "$HP_KB" ]; then
   HP_STATUS="not available on this system"
-elif [ "$HP_PAGES" -gt 0 ] 2>/dev/null && [ $((HP_PAGES * HP_KB / 1024)) -ge 4096 ]; then
+elif ! [ "$HP_PAGES" -gt 0 ] 2>/dev/null; then
+  HP_STATUS="not set up (could not get the cluster's shared memory size)"
+elif [ $((HP_PAGES * HP_KB / 1024)) -ge 4096 ]; then
   if "$BIN/dbblue_hugepages" apply -D "$DATA" >>"$INITLOG" 2>&1; then
     HP_STATUS="$HP_PAGES pages of $((HP_KB / 1024)) MB reserved"
   else
     echo "huge_pages = off    # could not reserve them, see $INITLOG" >> "$DATA/postgresql.conf"
     HP_STATUS="off (could not reserve them; see $INITLOG)"
   fi
+else
+  echo "huge_pages = off    # shared memory under 4 GB: too small to reserve huge pages for" >> "$DATA/postgresql.conf"
+  HP_STATUS="off (shared memory under 4 GB)"
 fi
 
 if [ -d /run/systemd/system ]; then
