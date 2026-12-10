@@ -641,7 +641,16 @@ dbblue_audit_prune_batch(void)
             "       - pg_catalog.make_interval(months => %d,"
             "                                  days => %d,"
             "                                  secs => %.6f::pg_catalog.float8)"
-            "   ORDER BY id LIMIT %d)",
+            /*
+             * Oldest first, in the order of dbblue_audit_log_logged_at_idx,
+             * so the scan that finds expired rows also returns them sorted
+             * and stops at the limit.  ORDER BY id needed a column the
+             * filter's index does not sort by: with statistics taken while
+             * the log held few expired rows, the planner read every expired
+             * row through that index and sorted them all to keep one batch,
+             * once per batch, so a backlog of millions took minutes.
+             */
+            "   ORDER BY logged_at LIMIT %d)",
             audit_retention_iv.month, audit_retention_iv.day,
             (double) audit_retention_iv.time / USECS_PER_SEC,
             DBBLUE_AUDIT_PRUNE_BATCH);
