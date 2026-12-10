@@ -11174,17 +11174,17 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         (if <productname>PostgreSQL</productname> was compiled with
         <option>--with-lz4</option>) <literal>lz4</literal>, and
         <literal>zstd</literal>.
-        The default is <literal>zstd</literal> if the server was compiled
-        with <option>--with-zstd</option>, otherwise <literal>lz4</literal>
-        (if available); otherwise <literal>pglz</literal>.
+        The default is <literal>lz4</literal> if the server was compiled
+        with <option>--with-lz4</option>, otherwise <literal>pglz</literal>.
+        <literal>zstd</literal> is never the default, even on a server
+        compiled with <option>--with-zstd</option>; it is used only where
+        it is chosen explicitly.
        </para>
 
        <para>
-        <literal>zstd</literal> requires either a server compiled with
-        <option>--with-zstd</option> or a loaded module that supplies zstd
-        support, such as
-        <filename>contrib/zstd_toast_compat</filename>; otherwise setting
-        this parameter to <literal>zstd</literal> is rejected.  It is also
+        <literal>zstd</literal> requires a server compiled with
+        <option>--with-zstd</option>; otherwise setting this parameter to
+        <literal>zstd</literal> is rejected.  It is also
         rejected outright when <xref linkend="guc-dbblue-allow-zstd"/> is
         off.  Note that data compressed with <literal>zstd</literal> cannot
         be read by a server that lacks zstd support, which matters when a
@@ -11244,8 +11244,8 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
 
        <para>
         Turning it off does not convert data that is already compressed with
-        zstd.  Use the <filename>contrib/dbblue_toast_tools</filename>
-        extension to find and rewrite such values.
+        zstd; that data remains readable only by a server with zstd
+        support.
        </para>
       </listitem>
      </varlistentry>

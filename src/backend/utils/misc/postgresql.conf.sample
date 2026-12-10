@@ -904,8 +904,8 @@
 #row_security = on
 #default_table_access_method = 'heap'
 #default_tablespace = ''                # a tablespace name, '' uses the default
-#default_toast_compression = lz4        # pglz, lz4, or zstd (default: zstd if
-                                        # built with zstd, else lz4, else pglz)
+#default_toast_compression = lz4        # pglz, lz4, or zstd (default: lz4 if
+                                        # built with lz4, else pglz)
 #temp_tablespaces = ''                  # a list of tablespace names, '' uses
                                         # only default tablespace
 #check_function_bodies = on

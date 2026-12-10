@@ -58,7 +58,7 @@ zstd_decompress_datum_hook_type zstd_decompress_datum_hook = NULL;
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
 			 errmsg("compression method zstd is not available"), \
 			 errdetail("This server was not built with --with-zstd, and no module supplying zstd support is loaded."), \
-			 errhint("Load the zstd_toast_compat module (for example via session_preload_libraries), or rebuild the server with --with-zstd.")))
+			 errhint("Use lz4 or pglz instead, or rebuild the server with --with-zstd.")))
 
 #define ZSTD_DISABLED() \
 	ereport(ERROR, \
@@ -150,7 +150,7 @@ check_default_toast_compression(int *newval, void **extra, GucSource source)
 		GUC_check_errcode(ERRCODE_FEATURE_NOT_SUPPORTED);
 		GUC_check_errmsg("compression method zstd is not available");
 		GUC_check_errdetail("This server was not built with --with-zstd, and no module supplying zstd support is loaded.");
-		GUC_check_errhint("Load the zstd_toast_compat module (for example via session_preload_libraries), or rebuild the server with --with-zstd.");
+		GUC_check_errhint("Use lz4 or pglz instead, or rebuild the server with --with-zstd.");
 		return false;
 	}
 

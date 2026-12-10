@@ -64,13 +64,14 @@ typedef enum ToastCompressionId
 #define CompressionMethodIsValid(cm)  ((cm) != InvalidCompressionMethod)
 
 /*
- * Choose an appropriate default toast compression method.  Prefer zstd if
- * compiled-in (best ratio for Odoo's HTML/XML/JSON workloads); fall back to
- * lz4, then pglz.
+ * Choose the default toast compression method: lz4 if compiled-in, else
+ * pglz.  zstd is never the default, even when compiled-in: data it
+ * compresses cannot be read by a server without zstd support -- stock
+ * PostgreSQL, its pg_restore of a dump naming zstd columns, or amcheck --
+ * so it is only used where asked for, per column or by setting
+ * default_toast_compression.
  */
-#if defined(USE_ZSTD)
-#define DEFAULT_TOAST_COMPRESSION	TOAST_ZSTD_COMPRESSION
-#elif defined(USE_LZ4)
+#if defined(USE_LZ4)
 #define DEFAULT_TOAST_COMPRESSION	TOAST_LZ4_COMPRESSION
 #else
 #define DEFAULT_TOAST_COMPRESSION	TOAST_PGLZ_COMPRESSION
