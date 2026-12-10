@@ -7,13 +7,20 @@
 #                           (must be passphraseless — the same key used locally)
 #   DBBLUE_APT_TOKEN        a token with write access to cybrosystech/dbblue-apt
 #                           (fine-grained PAT: Contents = read/write on that repo)
+#   DOCKERHUB_USERNAME      the Docker Hub account the image goes to (cybropostgres)
+#   DOCKERHUB_TOKEN         a Docker Hub access token for that account
+#                           (Account settings → Personal access tokens: Read & Write)
 #
 # ── How to cut a release ──
 #   Manual:  Actions → "release-deb" → Run workflow (set the version), OR
-#   Tag:     git tag v19beta2-1 && git push origin v19beta2-1
+#   Tag:     put the new version in packaging/deb/VERSION (e.g. 19.0-4) and
+#            commit it, then:  git tag v19.0-4 && git push origin v19.0-4
+#            (a tag run takes the version from that file, not from the tag)
 #
 # Each OS release builds its own .deb (dpkg-shlibdeps picks the right libicu/…
 # per release); the publish job files each into its codename pocket and signs.
+# The docker job then builds the Docker image from the noble .deb and pushes
+# it to Docker Hub as cybropostgres/dbblue:<version> and :19.
 
 name: release-deb
 
@@ -148,3 +155,80 @@ jobs:
           git commit -m "publish ${GITHUB_REF_NAME:-manual} (jammy + noble)" \
             || { echo "nothing to publish"; exit 0; }
           git push
+
+  # Build the Docker image (packaging/docker) and push it to Docker Hub.  It
+  # installs the noble .deb built above, the same file just published, rather
+  # than fetching it from the APT repo: GitHub Pages can serve the repo's old
+  # index for up to 10 minutes after a publish.  Runs only after publish
+  # succeeds, so Docker Hub never gets a version the APT repo doesn't have.
+  docker:
+    needs: publish
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: docker.io/cybropostgres/dbblue
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the noble .deb into the image's build folder
+        uses: actions/download-artifact@v4
+        with:
+          name: deb-noble
+          path: packaging/docker
+
+      - name: Work out the image tags from the .deb's version
+        id: tags
+        run: |
+          set -- packaging/docker/dbblue-postgres_*.deb
+          [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "expected one .deb, found: $*"; exit 1; }
+          ver="$(dpkg-deb -f "$1" Version)"                       # e.g. 19.0-4
+          tag="$(printf '%s' "$ver" | sed 's/[^A-Za-z0-9_.-]/-/g')" # Docker tags can't have ~ + :
+          tags="$IMAGE:$tag"
+          # A release also moves the major tag (:19).  A pre-release, whose
+          # Debian version has "~" (19~beta3-1), gets only its own tag.
+          case "$ver" in
+            *~*) ;;
+            *)   tags="$tags,$IMAGE:${ver%%[.~-]*}" ;;
+          esac
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags"   >> "$GITHUB_OUTPUT"
+          echo ">> $ver -> $tags"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: packaging/docker
+          build-args: DBBLUE_VERSION=${{ steps.tags.outputs.version }}
+          tags: dbblue:ci-test
+          load: true
+
+      # Start it as a user would and check it answers as DBblue.  psql runs
+      # without -U, which needs the image's OS user and role to be "postgres".
+      - name: Test the image
+        run: |
+          docker run -d --name t -e POSTGRES_PASSWORD=test dbblue:ci-test
+          for i in $(seq 60); do
+            docker logs t 2>&1 | grep -q 'DBblue init complete' \
+              && docker exec t pg_isready -q && break
+            sleep 2
+          done
+          docker exec t psql -Atc "select current_user, version()" | tee result.txt \
+            || { docker logs t; exit 1; }
+          grep -q '^postgres|DBblue ' result.txt || { docker logs t; exit 1; }
+          docker exec t psql -Atc "select count(*) || ' dbblue settings' from pg_settings where name ilike '%dbblue%'"
+          docker rm -f -v t
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: packaging/docker
+          build-args: DBBLUE_VERSION=${{ steps.tags.outputs.version }}
+          tags: ${{ steps.tags.outputs.tags }}
+          push: true
