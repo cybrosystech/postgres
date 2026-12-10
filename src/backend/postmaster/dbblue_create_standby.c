@@ -329,6 +329,12 @@ static bool space_short_warned = false;
 static bool tablespace_warned = false;
 
 /*
+ * Whether vet_existing_standby() has said, since the last reload, that it
+ * keeps a standby it would rebuild, as no new one could be built yet.
+ */
+static bool old_standby_kept_noted = false;
+
+/*
  * What standby_replication() saw at the last tick: how far the standby had
  * replayed, and how far we had flushed.  Invalid until it has looked once
  * since the standby was started.  And since when the standby has neither
@@ -3091,6 +3097,7 @@ apply_config_reload(void)
 	space_short_warned = false;
 	/* and say again why a cluster with tablespaces gets none */
 	tablespace_warned = false;
+	old_standby_kept_noted = false;
 	/* and have the standby, which shares our files, reload too */
 	standby_reload_pending = true;
 }
@@ -4429,6 +4436,9 @@ retire_previous_standby(const char *dir)
 	return ok;
 }
 
+static bool standby_copyable(void);
+static bool standby_has_room(const char *dir, bool counting_old);
+
 /*
  * standby_lead
  *		Does the standby in dir hold WAL that we do not have?  Sets *their_lsn
@@ -4549,7 +4559,9 @@ keep_standby_ahead(const char *dir, const char *logfile,
  *
  * Returns true if it is, or if it was not but has been cleared away for
  * run_standby_tick() to rebuild; false if it is unusable and must be left
- * for the operator, after saying why.
+ * for the operator, after saying why, or kept until a new one can be built,
+ * in which case *waiting is set: that is no failure, and the next tick looks
+ * again, as run_standby_tick() does while it waits to build one.
  *
  * Only a standby of ours is ever stopped or deleted here, and only once our
  * replication slot has been invalidated or is gone.  Invalidated, it fell
@@ -4591,7 +4603,7 @@ keep_standby_ahead(const char *dir, const char *logfile,
  * from it again, and it would hold back WAL until max_slot_wal_keep_size.
  */
 static bool
-vet_existing_standby(const char *dir, const char *logfile)
+vet_existing_standby(const char *dir, const char *logfile, bool *waiting)
 {
 	uint64		their_sysid = 0;
 	StandbySlotState slot_state;
@@ -4829,6 +4841,30 @@ vet_existing_standby(const char *dir, const char *logfile)
 		return false;
 	}
 
+	/*
+	 * Nor is it deleted while no new one could be built in its place: the
+	 * build would refuse to copy a cluster with tablespaces, or one there is
+	 * no room for, and there would be no standby at all, where there was at
+	 * least an old copy to look at or promote.  The room it frees counts.
+	 * Kept stopped, it waits as the build would; each check says why once.
+	 */
+	if (!standby_copyable() || !standby_has_room(dir, true))
+	{
+		if (!old_standby_kept_noted)
+		{
+			ereport(LOG,
+					(errmsg("dbblue create standby: keeping the old standby in \"%s\", stopped, until a new one can be built there",
+							dir),
+					 errdetail("It can no longer stream from this server, and is deleted only once this server has no tablespaces and there is room for a new copy; the warning before says which is missing.")));
+			old_standby_kept_noted = true;
+		}
+		if (slot_owner)
+			pfree(slot_owner);
+		*waiting = true;
+		return false;
+	}
+	old_standby_kept_noted = false;
+
 	switch (slot_state)
 	{
 		case STANDBY_SLOT_IDLE:
@@ -4985,13 +5021,16 @@ pretty_size(uint64 bytes)
  * grow, and the slot may hold back WAL up to max_slot_wal_keep_size, twice
  * max_wal_size as initdb's auto-tune sets it.
  *
+ * With counting_old, dir still holds an old standby, to be deleted for the
+ * new one: the room its files take counts as free.
+ *
  * Counting our data directory means reading all of it, so while there is no
  * room this is done only once a minute, and the warning given only once,
  * until there is room or the configuration is reloaded.  If the free space
  * cannot be found out at all, the copy goes ahead, as it did before.
  */
 static bool
-standby_has_room(const char *dir)
+standby_has_room(const char *dir, bool counting_old)
 {
 	char		target[MAXPGPATH];
 	char		waldir[MAXPGPATH];
@@ -5004,6 +5043,7 @@ standby_has_room(const char *dir)
 	uint64		needed;
 	uint64		reserve = 0;
 	uint64		avail;
+	uint64		old_size = 0;
 	bool		shared;
 	char	   *s_copy;
 	char	   *s_avail;
@@ -5042,6 +5082,11 @@ standby_has_room(const char *dir)
 	}
 	avail = (uint64) fs.f_bavail * fs.f_frsize;
 
+	/* the whole of it, its pg_wal included, which goes with it */
+	if (counting_old)
+		add_directory_size(dir, false, &old_size);
+	avail += old_size;
+
 	if (avail >= needed)
 	{
 		space_short_warned = false;
@@ -5061,10 +5106,13 @@ standby_has_room(const char *dir)
 			(errmsg("dbblue create standby: not enough free disk space to build the standby in \"%s\"",
 					dir),
 			 shared ?
-			 errdetail("The copy needs about %s, and %s is free there.  This server's data is on the same filesystem, so %s more is kept free for it.",
-					   s_copy, s_avail, s_reserve) :
-			 errdetail("The copy needs about %s, and %s is free there.",
-					   s_copy, s_avail),
+			 errdetail("The copy needs about %s, and %s is free there%s.  This server's data is on the same filesystem, so %s more is kept free for it.",
+					   s_copy, s_avail,
+					   old_size > 0 ? ", counting the old standby's files" : "",
+					   s_reserve) :
+			 errdetail("The copy needs about %s, and %s is free there%s.",
+					   s_copy, s_avail,
+					   old_size > 0 ? ", counting the old standby's files" : ""),
 			 errhint("Free up disk space, or point dbblue_standby_directory to a directory on another filesystem.  The check is repeated every minute.")));
 	pfree(s_copy);
 	pfree(s_avail);
@@ -5424,11 +5472,16 @@ run_standby_tick(bool *watched)
 	 * A standby that exists is only fine if it is ours and can still stream.
 	 * Vetting it may also clear it out for a rebuild, below.
 	 */
-	if (standby_has_data(dir) && !vet_existing_standby(dir, logfile))
+	if (standby_has_data(dir))
 	{
-		pfree(logfile);
-		pfree(dir);
-		return false;
+		bool		waiting = false;
+
+		if (!vet_existing_standby(dir, logfile, &waiting))
+		{
+			pfree(logfile);
+			pfree(dir);
+			return waiting;
+		}
 	}
 
 	/* from here on, the standby in dir is looked after below */
@@ -5589,7 +5642,7 @@ run_standby_tick(bool *watched)
 		}
 
 		/* a copy that fills the disk would take us down; see there */
-		if (!standby_has_room(dir))
+		if (!standby_has_room(dir, false))
 		{
 			pfree(logfile);
 			pfree(dir);
