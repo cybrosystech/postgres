@@ -301,7 +301,16 @@ dbblue_prefix_get_selectivity(Oid reloid,
 							&probed, &matched))
 		return 0.0;
 
-	prefix_sel = (probed > 0) ? ((double) matched / (double) probed) : 1.0;
+	/*
+	 * probed == 0 means the probe measured nothing (it hit the time ceiling
+	 * before the first visible tuple, or saw only dead entries).  That is not
+	 * evidence of a dense prefix, so report "unavailable" and do not cache it:
+	 * a transient timeout must not become a persistent answer.
+	 */
+	if (probed <= 0)
+		return 0.0;
+
+	prefix_sel = (double) matched / (double) probed;
 
 	if (prefixstats_count >= DBBLUE_PREFIXSTATS_DEFAULT_SIZE)
 		prefixstats_evict_oldest();

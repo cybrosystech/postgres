@@ -395,6 +395,41 @@ dbblue_flip_sortclauses(List *sortcls)
 }
 
 /*
+ * dbblue_flip_shape_refusal -- return NULL if the query's output is one row
+ * per qualifying table row, in table-row order, so the flip's positional
+ * arithmetic (OFFSET N-K-L, with N the cached count of qualifying rows) is
+ * valid; otherwise return a short reason the flip must be refused.
+ *
+ * The flip's duality (DESC position p == ASC position N+1-p) holds only when
+ * the number of output rows equals N.  DISTINCT / DISTINCT ON, aggregates,
+ * GROUP BY / HAVING and set-returning functions change that count; window
+ * functions and volatile target-list expressions depend on the order in which
+ * rows are produced, which the flip reverses; row-locking clauses would take
+ * locks in the opposite order (deadlock risk) and with SKIP LOCKED would
+ * change which rows form the window.
+ *
+ * This runs before subquery_planner(), so the parser-set flags are used.
+ */
+static const char *
+dbblue_flip_shape_refusal(Query *parse)
+{
+	if (parse->distinctClause != NIL)
+		return "DISTINCT / DISTINCT ON";
+	if (parse->hasAggs || parse->groupClause != NIL ||
+		parse->groupingSets != NIL || parse->havingQual != NULL)
+		return "aggregate / GROUP BY / HAVING";
+	if (parse->hasTargetSRFs)
+		return "set-returning function in target list";
+	if (parse->hasWindowFuncs)
+		return "window function";
+	if (parse->rowMarks != NIL)
+		return "row-locking clause";
+	if (contain_volatile_functions((Node *) parse->targetList))
+		return "volatile expression in target list";
+	return NULL;
+}
+
+/*
  * DBblue: offset-flip state lives in PlannerGlobal.dbblue_flip (one instance
  * per standard_planner() call).  Read in create_ordered_paths() to guard
  * against ordering-only index scans via direction-aware prefix statistics
@@ -664,7 +699,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	{
 		RangeTblEntry *rte = linitial_node(RangeTblEntry, parse->rtable);
 
-		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+		/*
+		 * TABLESAMPLE lives on the RTE, not in jointree->quals, so the
+		 * predicate fingerprint cannot see it.  Sampled queries must not share
+		 * a cache key with unsampled ones.
+		 */
+		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid) &&
+			rte->tablesample == NULL)
 		{
 			int64		fp = dbblue_predicate_fingerprint(rte->relid,
 														  parse->jointree->quals);
@@ -694,7 +735,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 					int64		K = dbblue_extract_offset_int64(folded_off);
 					int64		L = dbblue_extract_offset_int64(folded_lim);
 
-					if (K > 0 && L > 0)
+					const char *refusal = dbblue_flip_shape_refusal(parse);
+
+					if (refusal != NULL)
+						ereport(DEBUG1,
+								(errmsg("dbblue offset-flip: refusing flip (%s)",
+										refusal)));
+					else if (K > 0 && L > 0)
 					{
 						const CountCacheEntry *ce =
 							dbblue_countcache_lookup(dbblue_reloid, dbblue_fp);
@@ -702,7 +749,6 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 						if (ce != NULL)
 						{
 							int64		N = ce->count;
-							int64		new_off = N - K - L;
 
 							/*
 							 * Flip when K is past the midpoint and there are
@@ -714,6 +760,11 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 							 */
 							if (K > N / 2 && K < N)
 							{
+								/*
+								 * Safe from overflow only here: K < N makes
+								 * N - K positive, and L > 0.
+								 */
+								int64		new_off = N - K - L;
 								List	   *flipped =
 									dbblue_flip_sortclauses(parse->sortClause);
 
@@ -5929,48 +5980,42 @@ create_ordered_paths(PlannerInfo *root,
 																   root->glob->dbblue_flip.fp,
 																   input_rel->baserestrictinfo,
 																   &probe_ok);
+						/*
+						 * The probe could not run (probing disabled by
+						 * dbblue_prefix_probe_time = 0, recovery, no active
+						 * snapshot, write tracking off, or this transaction
+						 * wrote the relation).  With no measurement there is
+						 * no evidence the index scan reaches qualifying rows
+						 * cheaply, so reject the candidate conservatively.
+						 */
 						if (!probe_ok)
 						{
 							ereport(DEBUG1,
-									(errmsg("dbblue offset-flip: rejecting ordering only index scan "
-											"(sel=%.3f < %.2f, prefix probe unavailable)",
+									(errmsg("dbblue offset-flip: rejecting ordering-only index scan "
+											"(global sel=%.3f <= %.2f, prefix probe unavailable)",
 											selectivity, dbblue_index_selectivity)));
 							continue;
 						}
-						else
-						{
-							/*
-							 * No matches found in the probed prefix: there is
-							 * no positive evidence the index scan reaches
-							 * qualifying rows cheaply, so reject the candidate
-							 * outright rather than guessing a density.
-							 */
-							if (prefix_sel <= 0.0)
-							{
-								ereport(DEBUG1,
-										(errmsg("dbblue offset-flip: rejecting ordering only index scan "
-												"(sel=%.3f < %.2f, no matches in probed prefix)",
-												selectivity, dbblue_index_selectivity)));
-								continue;
-							}
 
-							/*
-							 * Keep the candidate only if the measured prefix
-							 * selectivity is at least 0.50: the index
-							 * ordering must not be much sparser than a
-							 * coin flip for this predicate, otherwise the
-							 * scan would examine far more entries than the
-							 * sort-based alternative is worth.
-							 */
-							if (prefix_sel < 0.50)
-							{
-								ereport(DEBUG1,
-										(errmsg("dbblue offset-flip: rejecting ordering only index scan "
-												"(sel=%.3f < %.2f, prefix_sel=%.4f < 0.50)",
-												selectivity, dbblue_index_selectivity,
-												prefix_sel)));
-								continue;
-							}
+						/*
+						 * Keep the candidate only if at least half of the
+						 * probed index entries, taken from the starting end
+						 * of the scan, satisfy the quals.  A sparser prefix
+						 * means the scan would walk many non-matching entries
+						 * before collecting enough rows, so the sort-based
+						 * alternative is the better bet.  prefix_sel == 0 (no
+						 * match anywhere in the sample) is simply the
+						 * sparsest case and is rejected here too.
+						 */
+						if (prefix_sel < 0.50)
+						{
+							ereport(DEBUG1,
+									(errmsg("dbblue offset-flip: rejecting ordering-only index scan "
+											"(global sel=%.3f <= %.2f, probed prefix density %.3f < 0.50%s)",
+											selectivity, dbblue_index_selectivity,
+											prefix_sel,
+											prefix_sel <= 0.0 ? ", no matches in sample" : "")));
+							continue;
 						}
 					}
 				}
