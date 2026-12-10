@@ -125,7 +125,7 @@ a request running on the replica at that moment fails. Odoo retries the replica 
 | `wal_level` | `replica` or higher (the default) | Streaming replication |
 | `max_wal_senders` | at least 1 free | The standby's connection |
 | `max_slot_wal_keep_size` | **not** `-1` (auto-tune sets 2× `max_wal_size`) | Without a limit, a stopped standby could fill the disk with WAL. The worker refuses to build one. |
-| `pg_hba.conf` | a `replication` entry that needs no typed password: `local replication all peer` or `trust`, or a password from a `.pgpass` file | The worker connects over the first Unix socket directory, or `localhost`, with `pg_basebackup -w` |
+| `pg_hba.conf` | a `replication` entry that needs no typed password: `local replication all peer` or `trust`, or a password from a `.pgpass` file | The worker connects over the first Unix socket directory, or `localhost`, with `pg_basebackup -w`, to build the standby. Dropping the replication slot (turning the feature `off`, or before a rebuild) happens inside the server and needs no connection or password |
 | `synchronous_standby_names` | empty (the default), or a list of **names** — never `'*'` | `'*'` makes this standby synchronous, and commits hang while it is down (see Troubleshooting) |
 | Tablespaces | **none** | On the same host the standby would use the primary's own tablespace directories and overwrite its files. The worker will not build a standby while a tablespace exists, and `CREATE TABLESPACE` is refused while the feature is `on` or `paused` |
 

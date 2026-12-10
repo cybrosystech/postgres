@@ -118,6 +118,7 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lock.h"
+#include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "utils/builtins.h"
 #include "utils/conffiles.h"
@@ -3405,7 +3406,7 @@ replication_host(void)
 /*
  * replication_conn_opts
  *		Connection options for the client programs we run against ourselves
- *		(pg_basebackup, pg_receivewal).  An empty dbblue_standby_user means
+ *		(pg_basebackup).  An empty dbblue_standby_user means
  *		"connect as the OS user", which works out of the box with initdb's
  *		default replication pg_hba entries.  Result is palloc'd.
  */
@@ -4030,21 +4031,28 @@ standby_fence_changes(const char *dir, bool fenced)
  * or another standby configured with the same slot name.  Refuse, and let
  * the operator sort it out.  The walsender of a standby we have just stopped
  * may not have noticed yet, so it is given a few seconds to let go first.
+ *
+ * The slot is dropped here, in this process, as pg_drop_replication_slot()
+ * drops it, not by pg_receivewal --drop-slot connecting back to us.  That
+ * had to get past pg_hba.conf: where it asks for a password on our socket,
+ * and none was at hand -- no .pgpass, no PGPASSFILE, or a password changed
+ * since the standby was built -- the drop failed, and the slot held back WAL
+ * up to max_slot_wal_keep_size for a standby that was gone.  Nothing here
+ * needs a connection.
+ *
+ * ReplicationSlotDrop() raises an ERROR if the slot is taken, or dropped,
+ * between our look at it and the drop: a standby reconnecting just then.
+ * Here that would cost us the worker, so the error is caught and reported as
+ * a WARNING, and the next tick tries again.
  */
 static bool
-drop_standby_slot(const char *logfile)
+drop_standby_slot(void)
 {
-	char		binpath[MAXPGPATH];
-	char	   *qbin;
-	char	   *connopts;
-	char	   *cmd;
-	bool		ok;
+	MemoryContext oldcxt = CurrentMemoryContext;
+	bool		ok = true;
 	long		waited = 0;
 
-	/*
-	 * run_shell() would not run pg_receivewal anyway, and the slot can wait:
-	 * the next build drops it.
-	 */
+	/* the slot can wait: the next build drops it */
 	if (ShutdownRequestPending)
 		return false;
 
@@ -4076,17 +4084,39 @@ drop_standby_slot(const char *logfile)
 			(errmsg("dbblue create standby: dropping replication slot \"%s\"",
 					DBBLUE_STANDBY_SLOT)));
 
-	resolve_bin_path("pg_receivewal", binpath, sizeof(binpath));
-	qbin = shell_quote(binpath);
-	connopts = replication_conn_opts();
-	cmd = psprintf("%s %s --drop-slot -S %s -w",
-				   qbin, connopts, DBBLUE_STANDBY_SLOT);
+	PG_TRY();
+	{
+		ReplicationSlotDrop(DBBLUE_STANDBY_SLOT, true);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
 
-	ok = run_shell(cmd, logfile, "pg_receivewal --drop-slot");
+		/* as AbortTransaction() would, had we a transaction */
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		LWLockReleaseAll();
+		if (MyReplicationSlot != NULL)
+			ReplicationSlotRelease();
 
-	pfree(cmd);
-	pfree(connopts);
-	pfree(qbin);
+		/*
+		 * Dropped meanwhile by someone else is what we wanted.  No return
+		 * from here: PG_END_TRY() must restore the outer error handler.
+		 */
+		if (standby_slot_state() != STANDBY_SLOT_ABSENT)
+		{
+			ereport(WARNING,
+					(errmsg("dbblue create standby: could not drop replication slot \"%s\": %s",
+							DBBLUE_STANDBY_SLOT, edata->message),
+					 errhint("It is tried again at the next check. It can also be dropped with pg_drop_replication_slot('%s').",
+							 DBBLUE_STANDBY_SLOT)));
+			ok = false;
+		}
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+
 	return ok;
 }
 
@@ -4151,7 +4181,7 @@ standby_log_path(const char *dir)
  * The standby is built there, and its log, logfile, may be next to it; see
  * standby_log_path().  The shell opens that log before every command we run.
  * Without this check, a parent we cannot write to shows up as whichever of
- * pg_receivewal, pg_basebackup or pg_ctl happens to run first failing.
+ * pg_basebackup or pg_ctl happens to run first failing.
  *
  * A missing parent is refused, not created.  ALTER SYSTEM refuses a standby
  * directory that does not exist (see check_dbblue_standby_directory()), and
@@ -4622,7 +4652,7 @@ vet_existing_standby(const char *dir, const char *logfile, bool *waiting)
 					 errhint("If this server is to stay the primary, remove \"%s\" to have a new standby built. Otherwise turn dbblue_create_standby off here, and make this server a standby of the new primary.",
 							 dir)));
 			/* a primary never streams from us; the slot would only hold back */
-			(void) drop_standby_slot(logfile);
+			(void) drop_standby_slot();
 			return false;
 		case STANDBY_FOREIGN:
 			forget_standby_port();
@@ -5237,7 +5267,7 @@ set_standby_aside(bool drop_slot)
 				 errhint("Turning dbblue_create_standby on again starts it, and it resumes streaming where it left off.")));
 
 	if (ok && drop_slot)
-		ok = drop_standby_slot(logfile);
+		ok = drop_standby_slot();
 
 	if (dir)
 		pfree(dir);
@@ -5654,7 +5684,7 @@ run_standby_tick(bool *watched)
 		 * behind belongs to a standby that no longer exists; see
 		 * drop_standby_slot().
 		 */
-		if (!drop_standby_slot(logfile))
+		if (!drop_standby_slot())
 		{
 			pfree(logfile);
 			pfree(dir);
@@ -5770,7 +5800,7 @@ run_standby_tick(bool *watched)
 			 * that point leaves it behind, holding WAL for a standby that
 			 * does not exist.
 			 */
-			(void) drop_standby_slot(logfile);
+			(void) drop_standby_slot();
 			pfree(logfile);
 			pfree(dir);
 
