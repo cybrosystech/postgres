@@ -117,15 +117,25 @@ SELECT c, d FROM aprep_t WHERE c = 2;					-- F qualifies
 SET dbblue_autoprepare_enabled = off;
 
 -- Which shapes survive the eviction depends on measured planning times, so
--- only the states and counts are shown, not the shape texts.
-SELECT state, count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
-GROUP BY state ORDER BY state;
-SELECT promoted, tracking, declined, not_tracked, tracking_evicted, cached_evicted
+-- only the counts are shown, not the shape texts.  They are also not split
+-- into promoted and declined: a plan reused 20 times is judged by whether
+-- reusing it costs less than planning the query again, a wall-clock
+-- comparison that these trivial queries decide either way on a busy machine,
+-- and the entry becomes declined.  The number of cached entries (promoted or
+-- declined) does not depend on that.
+SELECT CASE WHEN state IN ('promoted', 'declined') THEN 'cached' ELSE state END AS state,
+       count(*)
+FROM dbblue_autoprepare_shapes(pg_backend_pid())
+GROUP BY 1 ORDER BY 1;
+SELECT promoted + declined AS cached, tracking, not_tracked, tracking_evicted,
+       cached_evicted
 FROM dbblue_autoprepare_stats(pg_backend_pid());
 
-SELECT pid = pg_backend_pid() AS own, state, count(*) AS shapes
+SELECT pid = pg_backend_pid() AS own,
+       CASE WHEN state IN ('promoted', 'declined') THEN 'cached' ELSE state END AS state,
+       count(*) AS shapes
 FROM dbblue_autoprepare_shapes(pg_backend_pid())
-GROUP BY pid, state ORDER BY state;
+GROUP BY 1, 2 ORDER BY 2;
 
 -- queryid is the core query jumble, so it is never 0 here
 SELECT count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
