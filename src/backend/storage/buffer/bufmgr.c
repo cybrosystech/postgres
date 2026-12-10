@@ -135,9 +135,19 @@ DBBlueRegisterPinnerWorker(void)
 		return;
 	}
 
+	/*
+	 * BGWORKER_INTERRUPTIBLE: the pinner stays connected to the pinned
+	 * database, which makes DROP DATABASE, CREATE DATABASE ... TEMPLATE and
+	 * ALTER DATABASE ... RENAME of that database fail with "being accessed by
+	 * other users".  With the flag those commands terminate the pinner, as
+	 * they do autovacuum workers.  It exits with an error status, so the
+	 * postmaster starts it again after bgw_restart_time and it reconnects
+	 * once the database exists.
+	 */
 	MemSet(&worker, 0, sizeof(worker));
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
-		BGWORKER_BACKEND_DATABASE_CONNECTION;
+		BGWORKER_BACKEND_DATABASE_CONNECTION |
+		BGWORKER_INTERRUPTIBLE;
 	worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
 	worker.bgw_restart_time = 10;
 	strlcpy(worker.bgw_library_name, "pg_prewarm",
