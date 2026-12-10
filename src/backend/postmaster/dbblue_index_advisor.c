@@ -107,6 +107,7 @@
 #include "parser/analyze.h"
 #include "parser/parser.h"
 #include "parser/parsetree.h"
+#include "parser/scanner.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/dbblue_index_advisor.h"
@@ -298,6 +299,7 @@ static void add_candidate(List **candidates, Oid relid,
 static bool existing_index_covers(Oid relid, int nkeys,
 								  const AttrNumber *keys);
 static void advisor_prune_stale(TimestampTz pass_start);
+static char *advisor_fix_typed_placeholders(const char *query);
 static double advisor_plan_cost(const char *query_text, Oid userid);
 static void advisor_evaluate_candidate(WorkloadEntry *entry,
 									   const char *query_text,
@@ -341,6 +343,20 @@ dbblue_check_advisor_enabled(bool *newval, void **extra, GucSource source)
 
 	/* Only in a backend with catalog access and settled GUC state. */
 	if (!IsUnderPostmaster || !IsTransactionState())
+		return true;
+
+	/*
+	 * Nor as a session starts.  The feature is turned on per database, with
+	 * ALTER DATABASE ... SET, which every new connection then applies to its
+	 * own copy of the setting -- off until then, so each one looks like the
+	 * switch being turned on, and Odoo, opening connections all day, got the
+	 * warning on every one of them, in its own log and ours.  It is given
+	 * when the setting is changed instead: ALTER DATABASE, ALTER ROLE and
+	 * ALTER SYSTEM check the value as PGC_S_TEST or PGC_S_FILE, SET as
+	 * PGC_S_SESSION.
+	 */
+	if (source == PGC_S_DATABASE || source == PGC_S_USER ||
+		source == PGC_S_DATABASE_USER || source == PGC_S_CLIENT)
 		return true;
 
 	libs = GetConfigOption("shared_preload_libraries", true, false);
@@ -2004,7 +2020,13 @@ advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
 			{
 				advisor_store_suggestion(entry, cand, baseline, hypo_cost,
 										 reduction);
-				ereport(LOG,
+				/*
+				 * DEBUG1, not LOG: every pass finds most suggestions again,
+				 * and logged each time they filled the log with the same
+				 * hundreds of lines every pass.  They are all in the results
+				 * table.
+				 */
+				ereport(DEBUG1,
 						(errmsg("dbblue index advisor: suggestion recorded for database \"%s\": %s (cost %.2f -> %.2f, %.1f%% reduction, queryid %lld)",
 								advisor_dbname, cand->ddl, baseline, hypo_cost,
 								reduction * 100.0,
@@ -2157,6 +2179,216 @@ advisor_simplify_grouped(RawStmt *raw)
 }
 
 /*
+ * Type names whose literal form "<type> '<text>'" pg_stat_statements turns
+ * into "<type> $n" when it normalises query text; see
+ * advisor_fix_typed_placeholders().  Only names that, followed by a
+ * placeholder, cannot be anything but such a literal: none of them begins
+ * an expression in front of $n, as AND, LIMIT or THEN do.
+ */
+static const char *const advisor_literal_types[] = {
+	"interval", "date", "time", "timestamp", "timestamptz", "timetz",
+	"json", "jsonb", "uuid", "numeric", "boolean", "text", NULL
+};
+
+/* the fields an interval literal may be qualified with, as in "... day" */
+static const char *const advisor_interval_fields[] = {
+	"year", "month", "day", "hour", "minute", "second", "to", NULL
+};
+
+typedef struct AdvisorToken
+{
+	int			loc;			/* byte offset in the query */
+	int			len;			/* bytes of the token's text */
+	char		kind;			/* 'w' unquoted word, 'p' $n, 'o' other */
+	char	   *word;			/* lower-cased text, for words */
+} AdvisorToken;
+
+static bool
+advisor_word_in(const AdvisorToken *t, const char *const *list)
+{
+	if (t->kind != 'w')
+		return false;
+	for (int i = 0; list[i] != NULL; i++)
+		if (strcmp(t->word, list[i]) == 0)
+			return true;
+	return false;
+}
+
+static bool
+advisor_token_is(const AdvisorToken *t, const char *text)
+{
+	return (t->kind == 'w' && strcmp(t->word, text) == 0) ||
+		(t->kind == 'o' && t->len == (int) strlen(text) &&
+		 strncmp(t->word, text, t->len) == 0);
+}
+
+/*
+ * advisor_fix_typed_placeholders
+ *		The query with each "<type> $n" made "CAST($n AS <type>)", palloc'd,
+ *		or NULL if it has none.
+ *
+ * pg_stat_statements replaces the string of a typed literal, as in Odoo's
+ * "now() - interval '1 hour'", with a placeholder, leaving
+ * "now() - interval $2": no longer SQL, as that syntax takes a string
+ * constant only.  Parsing it failed, and the statement was never analysed;
+ * the cast is what the literal meant, and parses with any $n.  An interval
+ * keeps its qualifying fields ("interval $2 day to second"), a time or
+ * timestamp its precision and time zone, and a schema-qualified name its
+ * schema.
+ *
+ * The text is split into tokens by the SQL scanner itself, so a type name
+ * inside a string, a quoted identifier or a comment is never taken for one.
+ * The scanner raises an ERROR on text it cannot scan, which the caller's
+ * subtransaction catches; such text would not parse either.
+ */
+static char *
+advisor_fix_typed_placeholders(const char *query)
+{
+	core_yyscan_t yyscanner;
+	core_yy_extra_type yyextra;
+	core_YYSTYPE yylval;
+	YYLTYPE		yylloc;
+	AdvisorToken *toks;
+	int			ntoks = 0;
+	int			maxtoks = 64;
+	StringInfoData out;
+	int			copied = 0;
+	bool		changed = false;
+
+	/* cheap test first: most statements have no placeholder after a word */
+	if (strchr(query, '$') == NULL)
+		return NULL;
+
+	toks = palloc(maxtoks * sizeof(AdvisorToken));
+	yyscanner = scanner_init(query, &yyextra, &ScanKeywords, ScanKeywordTokens);
+	for (;;)
+	{
+		int			tok = core_yylex(&yylval, &yylloc, yyscanner);
+		const char *text;
+		AdvisorToken *t;
+
+		if (tok == 0)
+			break;
+		if (ntoks == maxtoks)
+		{
+			maxtoks *= 2;
+			toks = repalloc(toks, maxtoks * sizeof(AdvisorToken));
+		}
+		/* flex leaves a NUL after the current token's text in scanbuf */
+		text = yyextra.scanbuf + yylloc;
+		t = &toks[ntoks++];
+		t->loc = yylloc;
+		t->len = strlen(text);
+		if (text[0] == '$' && isdigit((unsigned char) text[1]))
+			t->kind = 'p';
+		else if (isalpha((unsigned char) text[0]) || text[0] == '_')
+			t->kind = 'w';
+		else
+			t->kind = 'o';
+		t->word = pnstrdup(text, t->len);
+		if (t->kind == 'w')
+			for (char *c = t->word; *c; c++)
+				*c = pg_ascii_tolower((unsigned char) *c);
+	}
+	scanner_finish(yyscanner);
+
+	initStringInfo(&out);
+	for (int i = 0; i < ntoks; i++)
+	{
+		int			start = i;
+		int			type_end = i;
+		int			j = i + 1;
+		int			last;
+		bool		is_interval;
+		bool		is_time;
+
+		if (!advisor_word_in(&toks[i], advisor_literal_types))
+			continue;
+		is_interval = strcmp(toks[i].word, "interval") == 0;
+		is_time = strcmp(toks[i].word, "time") == 0 ||
+			strcmp(toks[i].word, "timestamp") == 0;
+
+		/* precision: interval(2), timestamp(3) */
+		if ((is_interval || is_time) && j + 2 < ntoks &&
+			advisor_token_is(&toks[j], "(") && toks[j + 1].kind == 'o' &&
+			isdigit((unsigned char) toks[j + 1].word[0]) &&
+			advisor_token_is(&toks[j + 2], ")"))
+		{
+			type_end = j + 2;
+			j += 3;
+		}
+		/* timestamp with time zone, time without time zone */
+		if (is_time && j + 2 < ntoks &&
+			(advisor_token_is(&toks[j], "with") ||
+			 advisor_token_is(&toks[j], "without")) &&
+			advisor_token_is(&toks[j + 1], "time") &&
+			advisor_token_is(&toks[j + 2], "zone"))
+		{
+			type_end = j + 2;
+			j += 3;
+		}
+		if (j >= ntoks || toks[j].kind != 'p')
+			continue;
+
+		/* pg_catalog.date $1 */
+		if (start >= 2 && advisor_token_is(&toks[start - 1], ".") &&
+			toks[start - 2].kind == 'w')
+			start -= 2;
+
+		/* the fields of interval $2 day to second, and second's precision */
+		last = j;
+		if (is_interval)
+		{
+			int			k = j + 1;
+
+			while (k < ntoks)
+			{
+				if (advisor_word_in(&toks[k], advisor_interval_fields))
+					k++;
+				else if (k + 2 < ntoks && advisor_token_is(&toks[k - 1], "second") &&
+						 advisor_token_is(&toks[k], "(") &&
+						 advisor_token_is(&toks[k + 2], ")"))
+					k += 3;
+				else
+					break;
+			}
+			last = k - 1;
+		}
+
+		appendBinaryStringInfo(&out, query + copied, toks[start].loc - copied);
+		appendStringInfoString(&out, "CAST(");
+		appendBinaryStringInfo(&out, query + toks[j].loc, toks[j].len);
+		appendStringInfoString(&out, " AS ");
+		appendBinaryStringInfo(&out, query + toks[start].loc,
+							   toks[type_end].loc + toks[type_end].len -
+							   toks[start].loc);
+		if (last > j)
+		{
+			appendStringInfoChar(&out, ' ');
+			appendBinaryStringInfo(&out, query + toks[j + 1].loc,
+								   toks[last].loc + toks[last].len -
+								   toks[j + 1].loc);
+		}
+		appendStringInfoChar(&out, ')');
+		copied = toks[last].loc + toks[last].len;
+		changed = true;
+		i = last;
+	}
+
+	for (int i = 0; i < ntoks; i++)
+		pfree(toks[i].word);
+	pfree(toks);
+
+	if (!changed)
+	{
+		pfree(out.data);
+		return NULL;
+	}
+	appendStringInfoString(&out, query + copied);
+	return out.data;
+}
+
+/*
  * advisor_analyse_statement
  *		Parse and analyse entry's text as the user who ran it, and return
  *		the candidate indexes for it (NIL for a statement of a kind that is
@@ -2281,6 +2513,20 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
+		/*
+		 * "interval $2" and the like parse once made casts.  The fixed text
+		 * is kept, for the retry below, the pricing, and the sample query
+		 * stored with a suggestion.
+		 */
+		char	   *fixed = advisor_fix_typed_placeholders(entry->query_text);
+
+		if (fixed != NULL)
+		{
+			entry->query_text = MemoryContextStrdup(advisor_cxt, fixed);
+			analysed_text = entry->query_text;
+			pfree(fixed);
+		}
+
 		candidates = advisor_analyse_statement(entry, false, NULL);
 
 		ReleaseCurrentSubTransaction();
