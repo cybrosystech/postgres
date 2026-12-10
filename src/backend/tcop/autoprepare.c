@@ -2216,7 +2216,7 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
  * AutoprepareCapLimit
  *		Lower dbblue_autoprepare_limit to the safe ceiling when it is above it,
  *		so that SHOW displays the limit in use, and log it once, at postmaster
- *		startup.
+ *		startup (when autoprepare is enabled).
  *
  * aprep_effective_limit() clamps the limit to the ceiling without a word,
  * because the check hook cannot reject the compiled-in default and does not
@@ -2226,8 +2226,9 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
  * max_connections), so it is computed once here, after shared memory is
  * sized, and remembered for the check hook, which applies it on a reload.
  * Backends inherit the lowered setting.  A session may still SET it lower
- * than the ceiling.  When system memory cannot be determined nothing is
- * changed or logged.
+ * than the ceiling.  The cap is logged at LOG level only when autoprepare is
+ * enabled, otherwise at DEBUG1.  When system memory cannot be determined
+ * nothing is changed or logged.
  */
 void
 AutoprepareCapLimit(void)
@@ -2246,7 +2247,12 @@ AutoprepareCapLimit(void)
 	if (autoprepare_limit <= safe_limit)
 		return;
 
-	ereport(LOG,
+	/*
+	 * Only worth a LOG line when autoprepare is on.  With it off the cap is
+	 * still applied, so SHOW is right if it is turned on later, but a line at
+	 * every startup of a server that does not use the feature is noise.
+	 */
+	ereport(autoprepare_enabled ? LOG : DEBUG1,
 			(errmsg("\"dbblue_autoprepare_limit\" (%d) is capped to %d cached shapes per backend on this server",
 					autoprepare_limit, safe_limit),
 			 errdetail("The cap is 10%% of the %s beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
