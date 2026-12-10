@@ -641,22 +641,12 @@
 
 { name => 'dbblue_autoprepare_limit', type => 'int', context => 'PGC_SUSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Maximum number of cached query shapes per backend.',
-  long_desc => 'The limit in force is capped at the ceiling shown by dbblue_autoprepare_limit_ceiling, so this setting can read higher than what is used. A SET or ALTER SYSTEM above the ceiling is rejected. The ceiling is the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) staying within 10% of the memory left after shared_buffers (the host RAM, or the cgroup memory limit if that is lower).',
+  long_desc => 'The value shown is the limit in use. The limit has a ceiling: the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) must stay within 10% of the memory left after shared_buffers (the host RAM, or the cgroup memory limit if that is lower). A value above it in postgresql.conf or on the command line is lowered to it at server start and the cap is logged. A SET or ALTER SYSTEM above it is rejected, with the ceiling in the hint.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
   variable => 'autoprepare_limit',
   check_hook => 'check_dbblue_autoprepare_limit',
   boot_val => '256',
   min => '1',
-  max => 'INT_MAX',
-},
-
-{ name => 'dbblue_autoprepare_limit_ceiling', type => 'int', context => 'PGC_INTERNAL', group => 'PRESET_OPTIONS',
-  short_desc => 'Shows the highest dbblue_autoprepare_limit this server allows.',
-  long_desc => 'Computed at server start from max_connections, shared_buffers and the host RAM or cgroup memory limit. The limit in force is the lower of this and dbblue_autoprepare_limit. -1 means it was not computed (single-user mode); a very large value means the memory could not be determined.',
-  flags => 'GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_RUNTIME_COMPUTED',
-  variable => 'autoprepare_limit_ceiling',
-  boot_val => '-1',
-  min => '-1',
   max => 'INT_MAX',
 },
 

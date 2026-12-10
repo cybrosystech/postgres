@@ -1027,10 +1027,10 @@ PostmasterMain(int argc, char *argv[])
 	CreateSharedMemoryAndSemaphores();
 
 	/*
-	 * Publish the ceiling for dbblue_autoprepare_limit, and say so if it
-	 * caps the configured limit.
+	 * Lower dbblue_autoprepare_limit to its safe ceiling if it is above it,
+	 * and say so, so that SHOW displays the limit in use.
 	 */
-	AutoprepareSetLimitCeiling();
+	AutoprepareCapLimit();
 
 	/*
 	 * Estimate number of openable files.  This must happen after setting up

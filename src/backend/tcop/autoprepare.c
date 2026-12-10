@@ -133,7 +133,7 @@
 bool		autoprepare_enabled = false;	/* off by default -- opt in */
 int			autoprepare_threshold = 2;		/* cache once seen this many times */
 int			autoprepare_limit = 256;		/* cap entries per backend */
-int			autoprepare_limit_ceiling = -1;	/* set at startup, see below */
+static int	autoprepare_limit_ceiling = -1; /* set at startup by AutoprepareCapLimit */
 int			autoprepare_memory_limit = 65536;	/* kB of cached plans per
 												 * backend; 0 = no limit */
 
@@ -2059,7 +2059,7 @@ aprep_cgroup_memory_limit(void)
 /*
  * Memory this server can use, in bytes: the host's RAM, or the cgroup memory
  * limit when that is lower.  -1 if neither is known.  Computed once and kept:
- * the postmaster does it at startup (see AutoprepareSetLimitCeiling), so backends
+ * the postmaster does it at startup (see AutoprepareCapLimit), so backends
  * inherit the answer and read no files.
  */
 static bool aprep_sysmem_known = false;
@@ -2166,7 +2166,7 @@ aprep_effective_limit(void)
  *   also applied in file order, so max_connections and shared_buffers may
  *   still have their defaults when this runs and the ceiling would be wrong.
  *   The value is accepted instead, aprep_effective_limit() clamps it when
- *   plans are cached, and AutoprepareSetLimitCeiling() logs the limit in force
+ *   plans are cached, and AutoprepareCapLimit() logs the limit in force
  *   once shared memory is sized and the figures are final.
  */
 bool
@@ -2179,7 +2179,18 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 	if (source <= PGC_S_DEFAULT)
 		return true;			/* never reject our own compiled-in default */
 	if (!IsUnderPostmaster)
-		return true;			/* postmaster reading its config: clamp instead */
+	{
+		/*
+		 * The postmaster reading its config.  Before startup has computed the
+		 * ceiling the settings it depends on may not be applied yet, so accept
+		 * the value as is; AutoprepareCapLimit() caps it afterwards.
+		 * Once the ceiling is known (a reload), apply it here so the setting
+		 * keeps showing the value in use.
+		 */
+		if (autoprepare_limit_ceiling > 0)
+			*newval = Min(*newval, autoprepare_limit_ceiling);
+		return true;
+	}
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
 	if (total_ram <= 0)
@@ -2202,25 +2213,24 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 }
 
 /*
- * AutoprepareSetLimitCeiling
- *		Publish the safe ceiling as the read-only setting
- *		dbblue_autoprepare_limit_ceiling, and log once, at postmaster startup,
- *		when it is below dbblue_autoprepare_limit, so the limit actually in
- *		force is visible.
+ * AutoprepareCapLimit
+ *		Lower dbblue_autoprepare_limit to the safe ceiling when it is above it,
+ *		so that SHOW displays the limit in use, and log it once, at postmaster
+ *		startup.
  *
  * aprep_effective_limit() clamps the limit to the ceiling without a word,
  * because the check hook cannot reject the compiled-in default and does not
- * run while the postmaster reads its config.  So SHOW dbblue_autoprepare_limit
- * can read higher than what is used.  The ceiling depends only on settings
- * fixed at server start (RAM, shared_buffers, max_connections), so it is
- * computed once here, after shared memory is sized, and backends inherit the
- * value.  The setting is the ceiling and not the limit in force because a
- * session may SET dbblue_autoprepare_limit lower; the limit in force is the
- * lower of the two.  When system memory cannot be determined the ceiling is
- * INT_MAX and nothing is logged.
+ * run while the postmaster reads its config.  Left alone, SHOW
+ * dbblue_autoprepare_limit would read higher than what is used.  The ceiling
+ * depends only on settings fixed at server start (RAM, shared_buffers,
+ * max_connections), so it is computed once here, after shared memory is
+ * sized, and remembered for the check hook, which applies it on a reload.
+ * Backends inherit the lowered setting.  A session may still SET it lower
+ * than the ceiling.  When system memory cannot be determined nothing is
+ * changed or logged.
  */
 void
-AutoprepareSetLimitCeiling(void)
+AutoprepareCapLimit(void)
 {
 	int64		total_ram;
 	double		shared_buffers_bytes;
@@ -2229,11 +2239,11 @@ AutoprepareSetLimitCeiling(void)
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
 
-	snprintf(buf, sizeof(buf), "%d", safe_limit);
-	SetConfigOption("dbblue_autoprepare_limit_ceiling", buf,
-					PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+	if (total_ram <= 0)
+		return;
+	autoprepare_limit_ceiling = safe_limit;
 
-	if (total_ram <= 0 || autoprepare_limit <= safe_limit)
+	if (autoprepare_limit <= safe_limit)
 		return;
 
 	ereport(LOG,
@@ -2246,6 +2256,24 @@ AutoprepareSetLimitCeiling(void)
 					   APREP_ASSUMED_BYTES_PER_SHAPE / 1024),
 			 errhint("Reduce \"max_connections\" to raise the cap, or set \"dbblue_autoprepare_limit\" to %d or less to silence this message.",
 					 safe_limit)));
+
+	/*
+	 * Make the setting itself show the limit in use, as shared_memory_size and
+	 * num_os_semaphores show what they computed.  Written with the lowest
+	 * source that takes effect, so a later reload can still change it: first
+	 * as if from postgresql.conf, and if the value came from the command line
+	 * (a higher source, which would ignore that) as if from there.  The
+	 * original value stays in postgresql.conf and is in the log line above.
+	 */
+	{
+		static const GucSource sources[] = {PGC_S_FILE, PGC_S_ARGV};
+
+		snprintf(buf, sizeof(buf), "%d", safe_limit);
+
+		for (int i = 0; i < lengthof(sources) && autoprepare_limit > safe_limit; i++)
+			SetConfigOption("dbblue_autoprepare_limit", buf,
+							PGC_POSTMASTER, sources[i]);
+	}
 }
 
 /* ----------------------------------------------------------------

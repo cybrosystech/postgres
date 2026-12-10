@@ -28,14 +28,6 @@ BEGIN
 END
 $$;
 
--- the ceiling is published as a read-only setting.  Its value depends on the
--- host, so only its properties are checked.  dbblue_autoprepare_limit itself
--- may read higher than the ceiling (it is clamped when plans are cached).
-SELECT current_setting('dbblue_autoprepare_limit_ceiling')::int >= 1 AS ceiling_known;
-SET dbblue_autoprepare_limit_ceiling = 1;
-ALTER SYSTEM SET dbblue_autoprepare_limit_ceiling = 1;
-SELECT name, context FROM pg_settings WHERE name = 'dbblue_autoprepare_limit_ceiling';
-
 SET dbblue_autoprepare_threshold = 2;
 SET dbblue_autoprepare_limit = 4;
 DISCARD PLANS;
