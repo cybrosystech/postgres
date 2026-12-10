@@ -1447,6 +1447,21 @@ export PG_OOM_ADJUST_VALUE=0
   <sect2 id="linux-huge-pages">
    <title>Linux Huge Pages</title>
 
+   <note>
+    <para>
+     In <productname>DBblue</productname>,
+     <xref linkend="app-dbblue-hugepages"/> does the steps described below:
+     it asks the cluster how many huge pages it needs, reserves them, and
+     saves them for every boot.  The package's
+     <command>dbblue-createcluster</command> runs it for every new cluster
+     with 4 GB or more of shared memory, and <xref linkend="app-initdb"/>
+     offers it (see <xref linkend="app-initdb-huge-pages"/>).  Use it rather
+     than setting <varname>vm.nr_hugepages</varname> by hand: while it has
+     clusters recorded, it replaces that setting with its own total each time
+     it runs.
+    </para>
+   </note>
+
    <para>
     Using huge pages reduces overhead when using large contiguous chunks of
     memory, as <productname>PostgreSQL</productname> does, particularly when

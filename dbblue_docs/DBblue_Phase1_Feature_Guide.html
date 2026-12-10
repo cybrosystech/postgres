@@ -167,7 +167,7 @@ table.glance th {
   text-align: left; font-size: 7.2pt; text-transform: uppercase; letter-spacing: 0.1em;
   color: var(--muted); font-weight: 700; padding: 0 8pt 5pt; border-bottom: 1.5px solid var(--ink);
 }
-table.glance td { padding: 2.1pt 7pt; border-bottom: 1px solid var(--line); vertical-align: middle; }
+table.glance td { padding: 1.8pt 7pt; border-bottom: 1px solid var(--line); vertical-align: middle; }
 table.glance tr.group td {
   padding-top: 5pt; padding-bottom: 1pt; border-bottom: none;
   font-size: 7.4pt; font-weight: 700; color: var(--blue); text-transform: uppercase; letter-spacing: 0.12em;
@@ -305,10 +305,10 @@ html.measure body { width: 182mm; }
 
   <div class="eyebrow">Phase 1 &nbsp;·&nbsp; Feature Guide</div>
   <h1>The PostgreSQL that <span class="accent">tunes, protects and maintains itself.</span></h1>
-  <p class="lede">DBblue is built on PostgreSQL&nbsp;19 and made for business applications such as Odoo. It keeps everything you rely on in PostgreSQL and adds 20 features that make your database quicker to set up, safer to run and easier to look after.</p>
+  <p class="lede">DBblue is built on PostgreSQL&nbsp;19 and made for business applications such as Odoo. It keeps everything you rely on in PostgreSQL and adds 21 features that make your database quicker to set up, safer to run and easier to look after.</p>
 
   <div class="stats">
-    <div class="stat"><b>20</b><span>features in the Phase&nbsp;1 release</span></div>
+    <div class="stat"><b>21</b><span>features in the Phase&nbsp;1 release</span></div>
     <div class="stat"><b>PG&nbsp;19</b><span>PostgreSQL at its core: same SQL, drivers and tools</span></div>
     <div class="stat"><b>0</b><span>changes to your application code</span></div>
     <div class="stat"><b>Opt-in</b><span>every automation stays off until you switch it on</span></div>
@@ -349,30 +349,31 @@ html.measure body { width: 182mm; }
       <tr><td class="n">02</td><td class="f">Fast parallel restore</td><td>pg_restore uses the available CPUs without being told</td><td class="d"><span class="badge on">On</span></td></tr>
       <tr><td class="n">03</td><td class="f">Built-in Unicode locale</td><td>Fast C.UTF-8 collation for new databases, independent of the OS</td><td class="d"><span class="badge on">On</span></td></tr>
       <tr><td class="n">04</td><td class="f">Production-ready defaults</td><td>Compressed WAL, steadier response times, query statistics</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">05</td><td class="f">Huge pages at install</td><td>Shared memory on 2&nbsp;MB pages: less memory per connection</td><td class="d"><span class="badge on">On</span></td></tr>
 
       <tr class="group"><td colspan="4">Protect your data</td></tr>
-      <tr><td class="n">05</td><td class="f">Automatic backups</td><td>Scheduled, rotated, space-aware backups with a history table</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">06</td><td class="f">Built-in read replica</td><td>A streaming standby on the same server, built and watched for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">07</td><td class="f">Dedicated audit log</td><td>Who changed which row, with before and after values</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">08</td><td class="f">Safe mode</td><td>Stops UPDATE and DELETE statements that would change every row</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">06</td><td class="f">Automatic backups</td><td>Scheduled, rotated, space-aware backups with a history table</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">07</td><td class="f">Built-in read replica</td><td>A streaming standby on the same server, built and watched for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">08</td><td class="f">Dedicated audit log</td><td>Who changed which row, with before and after values</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">09</td><td class="f">Safe mode</td><td>Stops UPDATE and DELETE statements that would change every row</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
 
       <tr class="group"><td colspan="4">A database that maintains itself</td></tr>
-      <tr><td class="n">09</td><td class="f">Index advisor</td><td>Finds the indexes your expensive, frequent queries are missing</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">10</td><td class="f">Automatic BRIN indexes</td><td>Small, fast date-range indexes on large tables, made for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">11</td><td class="f">Automatic repack</td><td>Shrinks bloated tables online and gives the disk space back</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">12</td><td class="f">Fillfactor map</td><td>Room for fast updates, set by table or Odoo model name</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">10</td><td class="f">Index advisor</td><td>Finds the indexes your expensive, frequent queries are missing</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">11</td><td class="f">Automatic BRIN indexes</td><td>Small, fast date-range indexes on large tables, made for you</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">12</td><td class="f">Automatic repack</td><td>Shrinks bloated tables online and gives the disk space back</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">13</td><td class="f">Fillfactor map</td><td>Room for fast updates, set by table or Odoo model name</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
 
       <tr class="group"><td colspan="4">Speed and insight</td></tr>
-      <tr><td class="n">13</td><td class="f">AutoPrepare</td><td>Repeated queries reuse a saved plan, with no code changes</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">14</td><td class="f">Fast bulk load</td><td>Quicker CREATE TABLE AS and materialized view builds</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
-      <tr><td class="n">15</td><td class="f">Columnar engine</td><td>An in-memory column store for analytic reports</td><td class="d"><span class="badge exp">Experimental</span></td></tr>
-      <tr><td class="n">16</td><td class="f">Wait sampling</td><td>A 7-day record of what every session was waiting on</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">14</td><td class="f">AutoPrepare</td><td>Repeated queries reuse a saved plan, with no code changes</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">15</td><td class="f">Fast bulk load</td><td>Quicker CREATE TABLE AS and materialized view builds</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
+      <tr><td class="n">16</td><td class="f">Columnar engine</td><td>An in-memory column store for analytic reports</td><td class="d"><span class="badge exp">Experimental</span></td></tr>
+      <tr><td class="n">17</td><td class="f">Wait sampling</td><td>A 7-day record of what every session was waiting on</td><td class="d"><span class="badge opt">Switch on</span></td></tr>
 
       <tr class="group"><td colspan="4">Scale and modern data</td></tr>
-      <tr><td class="n">17</td><td class="f">Global unique indexes</td><td>UNIQUE and PRIMARY KEY constraints across every partition</td><td class="d"><span class="badge on">On</span></td></tr>
-      <tr><td class="n">18</td><td class="f">In-place partitioning</td><td>Turn a large live table into date partitions in one call</td><td class="d"><span class="badge ext">Extension</span></td></tr>
-      <tr><td class="n">19</td><td class="f">Vector search</td><td>pgvector 0.8.7 for AI embeddings and similarity search</td><td class="d"><span class="badge ext">Extension</span></td></tr>
-      <tr><td class="n">20</td><td class="f">Accent-insensitive search</td><td>unaccent 1.2, usable in indexes without a superuser step</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+      <tr><td class="n">18</td><td class="f">Global unique indexes</td><td>UNIQUE and PRIMARY KEY constraints across every partition</td><td class="d"><span class="badge on">On</span></td></tr>
+      <tr><td class="n">19</td><td class="f">In-place partitioning</td><td>Turn a large live table into date partitions in one call</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+      <tr><td class="n">20</td><td class="f">Vector search</td><td>pgvector 0.8.7 for AI embeddings and similarity search</td><td class="d"><span class="badge ext">Extension</span></td></tr>
+      <tr><td class="n">21</td><td class="f">Accent-insensitive search</td><td>unaccent 1.2, usable in indexes without a superuser step</td><td class="d"><span class="badge ext">Extension</span></td></tr>
     </tbody>
   </table>
   <div class="legend">
@@ -452,7 +453,7 @@ auto-tune: probing "shared_buffers" = 7680MB ... ok</span>
 <span class="o">pg_restore: restoring with 8 parallel jobs; use -j/--jobs to choose a different number</span></pre>
   </div>
   <p class="note"><b>Good to know:</b> an explicit <code>-j</code> always wins. Input from a pipe, tar archives, <code>--single-transaction</code> and data-only restores use one job. The job count comes from the CPUs of the machine running pg_restore, so set <code>-j</code> yourself when restoring to a remote server.</p>
-  <p class="note"><b>Odoo backups:</b> the speedup applies when <code>pg_restore</code> reads a custom-format file: Odoo's "pg_dump custom format" backups, DBblue's automatic backups (feature 05), or your own <code>pg_dump -Fc</code>. Odoo's default zip backup holds plain SQL, which Odoo restores with <code>psql</code>, so it does not restore any faster. A large restore through Odoo's database manager can also be cut off by Odoo's <code>limit_time_real</code> (120&nbsp;s by default): restore large databases from the terminal with <code>pg_restore</code> and copy the filestore, as described under "Restoring for Odoo" in feature 05.</p>
+  <p class="note"><b>Odoo backups:</b> the speedup applies when <code>pg_restore</code> reads a custom-format file: Odoo's "pg_dump custom format" backups, DBblue's automatic backups (feature 06), or your own <code>pg_dump -Fc</code>. Odoo's default zip backup holds plain SQL, which Odoo restores with <code>psql</code>, so it does not restore any faster. A large restore through Odoo's database manager can also be cut off by Odoo's <code>limit_time_real</code> (120&nbsp;s by default): restore large databases from the terminal with <code>pg_restore</code> and copy the filestore, as described under "Restoring for Odoo" in feature 06.</p>
 </section>
 
 <div class="page-break"></div>
@@ -499,10 +500,46 @@ SET dbblue_default_builtin_locale = off;   <span class="c">-- opt out for this s
       <tr><td><code>wal_compression</code></td><td><b>lz4</b></td><td class="old">off</td><td>Compresses full-page images in the write-ahead log: less WAL to write to disk, archive and send to replicas</td></tr>
       <tr><td><code>jit</code></td><td><b>off</b></td><td class="old">on up to PostgreSQL 18</td><td>No compile pauses on short business queries, so response times are steadier</td></tr>
       <tr><td><code>max_worker_processes</code></td><td><b>20</b></td><td class="old">8</td><td>Room for parallel query alongside DBblue's background workers; the server warns if too few slots are free</td></tr>
-      <tr><td><code>shared_preload_libraries</code></td><td><b>pg_stat_statements, hypopg</b></td><td class="old">empty</td><td>Query statistics from day one, and what the index advisor (feature 09) needs</td></tr>
+      <tr><td><code>shared_preload_libraries</code></td><td><b>pg_stat_statements, hypopg</b></td><td class="old">empty</td><td>Query statistics from day one, and what the index advisor (feature 10) needs</td></tr>
     </tbody>
   </table>
   <p class="note"><b>Good to know:</b> these are ordinary PostgreSQL settings, and you can change any of them in postgresql.conf. PostgreSQL 19 itself also turns <code>jit</code> off by default. DBblue packages are built without LLVM, so <code>jit</code> cannot be turned on.</p>
+</section>
+
+<div class="page-break"></div>
+<section class="feature">
+  <header>
+    <div class="num">05</div>
+    <div class="titles"><h3>Huge pages set up at install</h3><p class="tagline">Shared memory on 2&nbsp;MB pages, reserved for you, so every connection needs less memory.</p></div>
+    <div class="badges"><span class="badge on">On by default</span></div>
+  </header>
+  <div class="cols">
+    <div>
+      <h4>What it does</h4>
+      <p>On Linux, PostgreSQL's shared memory can live on huge pages of 2&nbsp;MB instead of 4&nbsp;kB, which saves the page-table memory every connection would otherwise need. Stock PostgreSQL leaves this to the administrator: work out the number of pages, reserve them as root, and make that last across reboots. When the DBblue package creates a cluster, it asks the cluster how many pages it needs, reserves them, and keeps them reserved at every boot.</p>
+    </div>
+    <div>
+      <h4>Highlights</h4>
+      <ul>
+        <li>Saves up to 15&nbsp;MB of RAM per connection on a 32&nbsp;GB server, and keeps shared memory in RAM</li>
+        <li>Done for clusters with 4&nbsp;GB or more of shared memory, that is, servers with about 16&nbsp;GB of RAM or more</li>
+        <li>Huge pages never take more than 40% of RAM, so Odoo and the operating system keep their memory</li>
+        <li>Dropping a cluster or uninstalling DBblue gives the memory back</li>
+      </ul>
+    </div>
+  </div>
+  <div class="use">
+    <h4>How to use it</h4>
+<pre><span class="p">$</span> sudo apt install dbblue-postgres
+<span class="o">Created DBblue cluster 'main' on port 5432
+  data: /var/lib/dbblue/clusters/main
+  logs: /var/log/dbblue/main
+  huge pages: 3960 pages of 2 MB reserved</span>
+
+<span class="c"># see what is reserved</span>
+<span class="p">$</span> dbblue_hugepages status</pre>
+  </div>
+  <p class="note"><b>Good to know:</b> the reservation is sized for <code>shared_buffers</code> when the cluster is created. After changing it, stop the cluster, run <code>sudo /opt/dbblue/19/bin/dbblue_hugepages apply -D</code> with its data directory, and start it again. <code>initdb</code> run by hand offers the same with a yes/no question. In a container, huge pages are reserved on the host.</p>
 </section>
 
 <!-- ===================== GROUP 2 ===================== -->
@@ -515,7 +552,7 @@ SET dbblue_default_builtin_locale = off;   <span class="c">-- opt out for this s
 
 <section class="feature">
   <header>
-    <div class="num">05</div>
+    <div class="num">06</div>
     <div class="titles"><h3>Automatic backups</h3><p class="tagline">Scheduled backups with rotation, free-space checks and a history you can query. No cron jobs, no scripts.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -561,7 +598,7 @@ WHERE l.relation = 'dbblue.dbblue_backup_history'::regclass AND l.granted;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">06</div>
+    <div class="num">07</div>
     <div class="titles"><h3>Built-in read replica</h3><p class="tagline">One setting builds and runs a streaming read replica, so reports and list views stop competing with writes.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -596,7 +633,7 @@ FROM pg_stat_replication WHERE application_name = 'dbblue_standby';</pre>
 <div class="page-break"></div>
 <section class="feature">
   <header>
-    <div class="num">07</div>
+    <div class="num">08</div>
     <div class="titles"><h3>Dedicated audit log</h3><p class="tagline">Who changed which row, when, from where, and what it was before, recorded in the same transaction.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -639,7 +676,7 @@ WHERE rel_name = 'res_partner' ORDER BY id DESC LIMIT 20;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">08</div>
+    <div class="num">09</div>
     <div class="titles"><h3>Safe mode</h3><p class="tagline">Stops a classic and costly mistake: an UPDATE or DELETE that forgot its WHERE clause.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -684,7 +721,7 @@ UPDATE res_partner p SET phone = i.phone
 
 <section class="feature">
   <header>
-    <div class="num">09</div>
+    <div class="num">10</div>
     <div class="titles"><h3>Index advisor</h3><p class="tagline">Finds the indexes your expensive, frequent queries are missing, and gives you the exact statement to create each one.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -718,7 +755,7 @@ ORDER BY estimated_benefit DESC LIMIT 10;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">10</div>
+    <div class="num">11</div>
     <div class="titles"><h3>Automatic BRIN indexes</h3><p class="tagline">Date-range filters on big tables get a very small, fast index, created for you.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -751,7 +788,7 @@ WHERE indexname LIKE '%create_date_brin_idx';</pre>
 <div class="page-break"></div>
 <section class="feature">
   <header>
-    <div class="num">11</div>
+    <div class="num">12</div>
     <div class="titles"><h3>Automatic repack</h3><p class="tagline">Tables bloated by heavy updates and deletes are rewritten online, and the disk space comes back.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -788,7 +825,7 @@ FROM pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY xact_start;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">12</div>
+    <div class="num">13</div>
     <div class="titles"><h3>Fillfactor map</h3><p class="tagline">Reserve room for fast updates in the tables that need it, by table name or Odoo model name.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -802,7 +839,7 @@ FROM pg_stat_activity WHERE backend_xid IS NOT NULL ORDER BY xact_start;</pre>
       <ul>
         <li>Use Odoo model names (<code>res.partner</code>) or table names (<code>res_partner</code>)</li>
         <li>Applies to tables created by the application, by restores and by upgrades</li>
-        <li>Partitions created by in-place partitioning (feature 18) get the same value</li>
+        <li>Partitions created by in-place partitioning (feature 19) get the same value</li>
         <li>A table that sets its own fillfactor keeps it</li>
       </ul>
     </div>
@@ -814,7 +851,7 @@ dbblue_fillfactor_map = 'res.partner:70, stock.move:75, account.move.line:80'
 
 SELECT dbblue_fillfactor_lookup('res.partner');   <span class="c">-- 70</span></pre>
   </div>
-  <p class="note"><b>Good to know:</b> the map applies when a table is created. For an existing table, use <code>ALTER TABLE … SET (fillfactor = 70)</code>; the free space appears as pages are rewritten, for example by automatic repack (feature 11).</p>
+  <p class="note"><b>Good to know:</b> the map applies when a table is created. For an existing table, use <code>ALTER TABLE … SET (fillfactor = 70)</code>; the free space appears as pages are rewritten, for example by automatic repack (feature 12).</p>
 </section>
 
 <!-- ===================== GROUP 4 ===================== -->
@@ -827,7 +864,7 @@ SELECT dbblue_fillfactor_lookup('res.partner');   <span class="c">-- 70</span></
 
 <section class="feature">
   <header>
-    <div class="num">13</div>
+    <div class="num">14</div>
     <div class="titles"><h3>AutoPrepare</h3><p class="tagline">Repeated queries reuse a saved plan, with no prepared statements and no code changes.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -861,7 +898,7 @@ ORDER BY seen_count DESC LIMIT 10;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">14</div>
+    <div class="num">15</div>
     <div class="titles"><h3>Fast bulk load</h3><p class="tagline">CREATE TABLE AS and materialized view builds write whole pages at once.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -894,7 +931,7 @@ CREATE TABLE move_lines_2025 AS
 <div class="page-break"></div>
 <section class="feature">
   <header>
-    <div class="num">15</div>
+    <div class="num">16</div>
     <div class="titles"><h3>Columnar engine</h3><p class="tagline">An in-memory column store for analytic reports over large tables, with results identical to the table's.</p></div>
     <div class="badges"><span class="badge exp">Experimental</span></div>
   </header>
@@ -931,7 +968,7 @@ SELECT dbblue_columnar_populate('account_move_line');</pre>
 
 <section class="feature">
   <header>
-    <div class="num">16</div>
+    <div class="num">17</div>
     <div class="titles"><h3>Wait sampling</h3><p class="tagline">A record of what every session waited on (locks, disk, CPU), kept for 7 days.</p></div>
     <div class="badges"><span class="badge opt">Switch on</span></div>
   </header>
@@ -977,7 +1014,7 @@ GROUP BY 1, 2 ORDER BY samples DESC LIMIT 10;</pre>
 
 <section class="feature">
   <header>
-    <div class="num">17</div>
+    <div class="num">18</div>
     <div class="titles"><h3>Global unique indexes</h3><p class="tagline">UNIQUE constraints and primary keys that span every partition, even without the partition column.</p></div>
     <div class="badges"><span class="badge on">On by default</span></div>
   </header>
@@ -1009,7 +1046,7 @@ ALTER TABLE orders ADD CONSTRAINT orders_ref_key UNIQUE (ref);  <span class="c">
 
 <section class="feature">
   <header>
-    <div class="num">18</div>
+    <div class="num">19</div>
     <div class="titles"><h3>In-place partitioning</h3><p class="tagline">Turn a large existing table into date partitions with one call, keeping everything attached to it.</p></div>
     <div class="badges"><span class="badge ext">Extension</span></div>
   </header>
@@ -1023,7 +1060,7 @@ ALTER TABLE orders ADD CONSTRAINT orders_ref_key UNIQUE (ref);  <span class="c">
       <ul>
         <li>Estimate first: it predicts how long the conversion takes and how long the table stays locked, without blocking anything</li>
         <li>Accepts Odoo model names such as <code>'sale.order'</code></li>
-        <li>The primary key stays unique across all partitions as a global index (feature 17)</li>
+        <li>The primary key stays unique across all partitions as a global index (feature 18)</li>
         <li>Progress can be checked at any time, and the conversion can be undone while the original table is kept</li>
       </ul>
     </div>
@@ -1044,7 +1081,7 @@ SELECT * FROM dbblue_partition_status('sale.order');</pre>
 <div class="page-break"></div>
 <section class="feature">
   <header>
-    <div class="num">19</div>
+    <div class="num">20</div>
     <div class="titles"><h3>Vector search (pgvector 0.8.7)</h3><p class="tagline">Store AI embeddings next to your business data and search them by similarity.</p></div>
     <div class="badges"><span class="badge ext">Extension</span></div>
   </header>
@@ -1077,7 +1114,7 @@ ORDER BY embedding &lt;=&gt; $1 LIMIT 5;   <span class="c">-- $1 = the search te
 
 <section class="feature">
   <header>
-    <div class="num">20</div>
+    <div class="num">21</div>
     <div class="titles"><h3>Accent-insensitive search (unaccent 1.2)</h3><p class="tagline">Search for “Jose” and find “José”, with an index to make it fast.</p></div>
     <div class="badges"><span class="badge ext">Extension</span></div>
   </header>

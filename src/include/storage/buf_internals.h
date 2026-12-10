@@ -359,7 +359,7 @@ typedef struct BufferDesc
 
 	/*
 	 * Soft-pin tier (dbblue pinner).  Atomic so that every transition between
-	 * "not pinned" and "pinned" can be counted exactly once in
+	 * "not pinned" and "pinned" is counted exactly once in
 	 * StrategyControl->nSoftPinned; always change it with SoftPinSetTier().
 	 */
 	pg_atomic_uint32 soft_pin_tier;

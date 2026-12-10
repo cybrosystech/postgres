@@ -198,6 +198,7 @@ Complete list of usable sgml source files in this directory.
 <!ENTITY dropdb             SYSTEM "dropdb.sgml">
 <!ENTITY dropuser           SYSTEM "dropuser.sgml">
 <!ENTITY ecpgRef            SYSTEM "ecpg-ref.sgml">
+<!ENTITY dbblueHugepages    SYSTEM "dbblue_hugepages.sgml">
 <!ENTITY initdb             SYSTEM "initdb.sgml">
 <!ENTITY pgamcheck          SYSTEM "pg_amcheck.sgml">
 <!ENTITY pgarchivecleanup   SYSTEM "pgarchivecleanup.sgml">

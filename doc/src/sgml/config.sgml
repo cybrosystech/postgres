@@ -1877,6 +1877,21 @@ include_dir 'conf.d'
        </para>
 
        <para>
+        On Linux, <productname>DBblue</productname> reports more than stock
+        <productname>PostgreSQL</productname> does.  A server that gets huge
+        pages logs how many it uses.  With <literal>try</literal>, a server
+        that cannot get them on a host where huge pages are set up logs a
+        <literal>WARNING</literal> with the number it needs and the
+        <xref linkend="app-dbblue-hugepages"/> command that reserves them,
+        instead of falling back silently.  With <literal>on</literal>, the
+        error that stops the server gives the same command when there are too
+        few huge pages.  <xref linkend="app-initdb"/> and the package's
+        <command>dbblue-createcluster</command> set this parameter to
+        <literal>off</literal> for a new cluster they could not reserve huge
+        pages for; see <xref linkend="app-initdb-huge-pages"/>.
+       </para>
+
+       <para>
         Huge pages are known as large pages on Windows.  To use them, you need to
         assign the user right <quote>Lock pages in memory</quote> to the Windows user account
         that runs <productname>PostgreSQL</productname>.

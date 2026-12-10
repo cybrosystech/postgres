@@ -1,0 +1,55 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  purge)
+    # disable every DBblue cluster instance
+    if [ -d /run/systemd/system ] && [ -d /var/lib/dbblue/clusters ]; then
+      for d in /var/lib/dbblue/clusters/*/; do
+        [ -e "$d/PG_VERSION" ] || continue
+        n="$(basename "$d")"
+        systemctl disable "dbblue@$n.service" 2>/dev/null || true
+      done
+    fi
+
+    # Give back the huge pages that dbblue_hugepages reserved.  The helper is
+    # already deleted when postrm runs, so do here what its last "remove"
+    # does: put the kernel back as it was before dbblue, and delete the boot
+    # file and the records, so that nothing is reserved at the next boot.
+    HP_DIR=/etc/dbblue/hugepages.d
+    HP_SYSCTL=/etc/sysctl.d/60-dbblue-hugepages.conf
+    PROC_VM=/proc/sys/vm
+    if [ -d "$HP_DIR" ] || [ -e "$HP_SYSCTL" ]; then
+      if [ -r "$HP_DIR/baseline" ]; then
+        # what the kernel had before dbblue's first apply
+        base_nr=$(sed -n 's/^nr_hugepages = \([0-9]*\)$/\1/p' "$HP_DIR/baseline")
+        base_oc=$(sed -n 's/^nr_overcommit_hugepages = \([0-9]*\)$/\1/p' "$HP_DIR/baseline")
+      else
+        # no baseline: keep whatever is reserved beyond dbblue's records
+        recorded=$(cat "$HP_DIR"/*.conf 2>/dev/null |
+                   sed -n 's/^pages = \([0-9]*\)$/\1/p' | awk '{ s += $1 } END { print s + 0 }')
+        now=$(cat "$PROC_VM/nr_hugepages" 2>/dev/null || echo 0)
+        base_nr=$((now > recorded ? now - recorded : 0))
+        base_oc=0
+      fi
+      # read-only in a container: then only the files are cleaned up
+      if [ -w "$PROC_VM/nr_hugepages" ]; then
+        echo "${base_nr:-0}" > "$PROC_VM/nr_hugepages" 2>/dev/null || true
+        echo "${base_oc:-0}" > "$PROC_VM/nr_overcommit_hugepages" 2>/dev/null || true
+      fi
+      rm -f "$HP_SYSCTL"
+      rm -rf "$HP_DIR"
+      rmdir /etc/dbblue 2>/dev/null || true
+    fi
+
+    # NOTE: cluster data in /var/lib/dbblue is deliberately NOT deleted on purge,
+    # to avoid accidental data loss. Remove it manually if intended:
+    #   sudo rm -rf /var/lib/dbblue /var/log/dbblue
+    ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+
+exit 0

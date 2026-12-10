@@ -1,0 +1,150 @@
+# Build the dbblue-postgres .deb for each supported Ubuntu release and publish
+# them to the signed APT repo (cybrosystech/dbblue-apt, served via GitHub Pages).
+#
+# ── One-time setup (repository Settings → Secrets and variables → Actions) ──
+#   DBBLUE_GPG_PRIVATE_KEY  armored private signing key:
+#                             gpg --armor --export-secret-keys dbblue@cybrosys.info
+#                           (must be passphraseless — the same key used locally)
+#   DBBLUE_APT_TOKEN        a token with write access to cybrosystech/dbblue-apt
+#                           (fine-grained PAT: Contents = read/write on that repo)
+#
+# ── How to cut a release ──
+#   Manual:  Actions → "release-deb" → Run workflow (set the version), OR
+#   Tag:     git tag v19beta2-1 && git push origin v19beta2-1
+#
+# Each OS release builds its own .deb (dpkg-shlibdeps picks the right libicu/…
+# per release); the publish job files each into its codename pocket and signs.
+
+name: release-deb
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (Debian format, e.g. 19~beta2-1)"
+        default: "19~beta2-1"
+  push:
+    tags: ["v*", "rebuild-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            codename: jammy
+          - os: ubuntu-24.04
+            codename: noble
+          # Ubuntu 26.04 is built inside an ubuntu:26.04 container, so it does
+          # not depend on GitHub offering 26.04 machines.  Experimental: if
+          # this build fails, jammy and noble are still published.
+          - os: ubuntu-24.04
+            codename: resolute
+            container: ubuntu:26.04
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Ubuntu release matches the codename
+        run: |
+          have="$(. /etc/os-release; echo "$VERSION_CODENAME")"
+          [ "$have" = "${{ matrix.codename }}" ] \
+            || { echo "building on '$have', expected '${{ matrix.codename }}'"; exit 1; }
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # GitHub's machines need sudo; the container already runs as root
+          if [ "$(id -u)" -eq 0 ]; then SUDO=; else SUDO=sudo; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y build-essential pkg-config bison flex perl file \
+            libreadline-dev zlib1g-dev libicu-dev liblz4-dev dpkg-dev fakeroot \
+            libssl-dev libcurl4-openssl-dev libzstd-dev libxml2-dev libxslt1-dev libpam0g-dev libsystemd-dev
+
+      # The packaged server runs as the "dbblue" user, which cannot create its
+      # socket in /var/run/postgresql: that folder belongs to the stock
+      # postgres user, and is missing where stock PostgreSQL is not installed.
+      # Build with /tmp as the default socket folder, as the beta packages did.
+      # Only the CI copy of the source is changed; the tree keeps its default.
+      - name: Use /tmp as the default socket folder
+        run: |
+          sed -i 's|^#define DEFAULT_PGSOCKET_DIR  "[^"][^"]*"$|#define DEFAULT_PGSOCKET_DIR  "/tmp"|' src/include/pg_config_manual.h
+          grep -q '^#define DEFAULT_PGSOCKET_DIR  "/tmp"$' src/include/pg_config_manual.h \
+            || { echo "could not set DEFAULT_PGSOCKET_DIR to /tmp"; exit 1; }
+
+      - name: Configure + build DBblue
+        run: |
+          ./configure --prefix=/opt/dbblue/19 --with-lz4 --with-zstd --with-openssl --with-icu --with-libxml --with-libxslt --with-pam --with-systemd CFLAGS="-O2"
+          make -j"$(nproc)"
+          make install            DESTDIR="$PWD/stage"
+          make -C contrib install DESTDIR="$PWD/stage"
+
+      - name: Package the .deb
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: packaging/deb/build-deb.sh
+
+      - name: Upload the .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.codename }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the source (for the packaging scripts)
+        uses: actions/checkout@v4
+
+      - name: Install repo-building tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+
+      - name: Download all built .debs
+        uses: actions/download-artifact@v4
+        with:
+          path: debs        # -> debs/deb-jammy/*.deb, debs/deb-noble/*.deb
+
+      - name: Import the signing key
+        run: |
+          printf '%s' "${{ secrets.DBBLUE_GPG_PRIVATE_KEY }}" | gpg --batch --import
+
+      - name: Check out the APT repo
+        uses: actions/checkout@v4
+        with:
+          repository: cybrosystech/dbblue-apt
+          token: ${{ secrets.DBBLUE_APT_TOKEN }}
+          path: dbblue-apt
+
+      - name: Assemble + sign the repo (per codename)
+        run: |
+          for d in debs/deb-*; do
+            cn="${d#debs/deb-}"
+            for deb in "$d"/*.deb; do
+              echo ">> adding $deb to pocket '$cn'"
+              CODENAME="$cn" GPG_KEY=dbblue@cybrosys.info REPO="$PWD/dbblue-apt" \
+                packaging/apt/build-repo.sh "$deb"
+            done
+          done
+          cp packaging/apt/setup-dbblue-repo.sh dbblue-apt/
+
+      - name: Commit + push the repo
+        run: |
+          cd dbblue-apt
+          git config user.name  "DBblue CI"
+          git config user.email "dbblue@cybrosys.info"
+          git add -A
+          git commit -m "publish ${GITHUB_REF_NAME:-manual} (jammy + noble)" \
+            || { echo "nothing to publish"; exit 0; }
+          git push

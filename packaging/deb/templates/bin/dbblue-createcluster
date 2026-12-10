@@ -1,0 +1,99 @@
+#!/bin/sh
+# dbblue-createcluster NAME [PORT]
+# Create, configure, and start a new DBblue cluster (like pg_createcluster).
+#   sudo dbblue-createcluster main          # auto-picks a free port
+#   sudo dbblue-createcluster test 5440     # explicit port
+set -e
+
+BIN=/opt/dbblue/19/bin
+CLUSTERS=/var/lib/dbblue/clusters
+LOGS=/var/log/dbblue
+
+NAME="$1"
+if [ -z "$NAME" ]; then echo "usage: dbblue-createcluster NAME [PORT]"; exit 1; fi
+case "$NAME" in
+  *[!a-zA-Z0-9_-]*) echo "cluster name may contain only letters, digits, '-' and '_'"; exit 1;;
+esac
+if [ "$(id -u)" -ne 0 ]; then echo "run with sudo"; exit 1; fi
+if ! getent passwd dbblue >/dev/null; then
+  echo "the 'dbblue' system user is missing — is the dbblue-postgres package installed?"; exit 1
+fi
+
+DATA="$CLUSTERS/$NAME"
+if [ -e "$DATA/PG_VERSION" ]; then echo "cluster '$NAME' already exists at $DATA"; exit 1; fi
+
+# port: explicit arg, else first free from 5432 up
+PORT="$2"
+if [ -z "$PORT" ]; then
+  PORT=5432
+  while [ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null)" ]; do PORT=$((PORT + 1)); done
+fi
+
+install -d -o dbblue -g dbblue -m 700 "$DATA"
+install -d -o dbblue -g dbblue -m 750 "$LOGS/$NAME"
+
+# initdb's own output (incl. its generic "start with pg_ctl" hint) goes to a
+# log, not the console — this cluster is managed by systemd, not pg_ctl.
+# --huge-pages=skip: initdb runs as dbblue without a terminal, so its huge
+# page offer would go unanswered and set "huge_pages = off"; this script is
+# root and reserves them itself below.
+INITLOG="$LOGS/$NAME/initdb.log"
+if ! su -s /bin/sh dbblue -c "$BIN/initdb -D '$DATA' --encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256 --huge-pages=skip >'$INITLOG' 2>&1"; then
+  if ! su -s /bin/sh dbblue -c "$BIN/initdb -D '$DATA' --huge-pages=skip >>'$INITLOG' 2>&1"; then
+    echo "dbblue-createcluster: initdb failed — see $INITLOG" >&2
+    tail -n 20 "$INITLOG" >&2
+    exit 1
+  fi
+fi
+
+{
+  echo ""
+  echo "# --- DBblue cluster: $NAME ---"
+  echo "listen_addresses = 'localhost'"
+  echo "port = $PORT"
+  echo "logging_collector = on"
+  echo "log_directory = '$LOGS/$NAME'"
+  echo "log_filename = 'postgresql-%Y-%m-%d.log'"
+  echo "# To enable the columnar engine, uncomment the next two lines and restart:"
+  echo "#shared_preload_libraries = 'dbblue_columnar'"
+  echo "#dbblue_columnar.enabled = on"
+} >> "$DATA/postgresql.conf"
+
+# Huge pages: reserve them now, while the server is still stopped, so that
+# the helper can ask the cluster how many it needs.  Same 4 GB threshold as
+# initdb's offer (HUGE_PAGES_MIN_SHMEM_MB).  A cluster that gets none
+# reserved -- too small, or the helper refused -- is set to off, not left at
+# try: the huge page pool is shared by the whole host, and with try, a
+# cluster that starts first (at boot, all start at once) takes the free
+# pages reserved for another one.
+HP_KB=$(awk '/^Hugepagesize:/ {print $2}' /proc/meminfo)
+HP_PAGES=$(su -s /bin/sh dbblue -c "$BIN/postgres -D '$DATA' -C shared_memory_size_in_huge_pages" 2>/dev/null || echo 0)
+if [ ! -x "$BIN/dbblue_hugepages" ] || [ -z "$HP_KB" ]; then
+  HP_STATUS="not available on this system"
+elif ! [ "$HP_PAGES" -gt 0 ] 2>/dev/null; then
+  HP_STATUS="not set up (could not get the cluster's shared memory size)"
+elif [ $((HP_PAGES * HP_KB / 1024)) -ge 4096 ]; then
+  if "$BIN/dbblue_hugepages" apply -D "$DATA" >>"$INITLOG" 2>&1; then
+    HP_STATUS="$HP_PAGES pages of $((HP_KB / 1024)) MB reserved"
+  else
+    echo "huge_pages = off    # could not reserve them, see $INITLOG" >> "$DATA/postgresql.conf"
+    HP_STATUS="off (could not reserve them; see $INITLOG)"
+  fi
+else
+  echo "huge_pages = off    # shared memory under 4 GB: too small to reserve huge pages for" >> "$DATA/postgresql.conf"
+  HP_STATUS="off (shared memory under 4 GB)"
+fi
+
+if [ -d /run/systemd/system ]; then
+  systemctl enable "dbblue@$NAME.service" >/dev/null 2>&1 || true
+  systemctl start  "dbblue@$NAME.service"
+fi
+
+echo "Created DBblue cluster '$NAME' on port $PORT"
+echo "  data: $DATA"
+echo "  logs: $LOGS/$NAME"
+echo "  huge pages: $HP_STATUS"
+echo ""
+echo "Success. You can now connect to the database server using:"
+echo ""
+echo "    sudo dbblue-psql $NAME"

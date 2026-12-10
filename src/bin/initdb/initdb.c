@@ -247,6 +247,30 @@ static bool auto_tune_enabled = true;
 static AutoTuneSettings auto_tune_settings;
 
 /*
+ * dbblue: --huge-pages.  Reserving huge pages takes root, which initdb never
+ * has, so initdb only works out what the new cluster needs and, when told to,
+ * runs "sudo dbblue_hugepages apply" to reserve them.  "ask" asks only on a
+ * terminal and otherwise just prints the command.  An offer that is declined,
+ * goes unanswered, or whose sudo apply fails sets "huge_pages = off" (see
+ * disable_huge_pages); "skip" makes no offer and leaves postgresql.conf as it
+ * is.
+ */
+typedef enum
+{
+	HUGE_PAGES_SETUP_ASK,
+	HUGE_PAGES_SETUP_APPLY,
+	HUGE_PAGES_SETUP_SKIP,
+} HugePagesSetup;
+
+static HugePagesSetup huge_pages_setup = HUGE_PAGES_SETUP_ASK;
+
+/*
+ * Below this much shared memory the page tables that huge pages save (2 MB
+ * per GB, per connection) are too small to be worth locking RAM away for.
+ */
+#define HUGE_PAGES_MIN_SHMEM_MB	4096
+
+/*
  * Warning messages for authentication methods
  */
 #define AUTHTRUST_WARNING \
@@ -322,6 +346,10 @@ static void test_config_settings(void);
 static bool test_specific_config_settings(int test_conns, int test_av_slots,
 										  int test_buffs);
 static void apply_auto_tune(void);
+static void setup_huge_pages(void);
+#ifdef __linux__
+static bool disable_huge_pages(void);
+#endif
 static void setup_config(void);
 static char *format_kb(int kb);
 static void bootstrap_template1(void);
@@ -1499,6 +1527,221 @@ apply_auto_tune(void)
 
 	auto_tune_settings = s;
 }
+
+/*
+ * dbblue: offer to reserve huge pages for the new cluster's shared memory;
+ * see HugePagesSetup.  Runs once the data directory is complete, so that the
+ * count comes from the new cluster itself ("postgres -C
+ * shared_memory_size_in_huge_pages") with every setting and preloaded library
+ * included.  Nothing here can make initdb fail.
+ */
+static void
+setup_huge_pages(void)
+{
+#ifdef __linux__
+	PQExpBufferData cmd;
+	PQExpBufferData later;
+	FILE	   *fp;
+	char		line[128];
+	char		helper[MAXPGPATH];
+	char	   *datadir;
+	long		hp_kb = 0;
+	long		pages = -1;
+	long		shmem_mb;
+	bool		interactive = isatty(fileno(stdin)) && isatty(fileno(stdout));
+	bool		apply = false;
+	bool		reserved = false;
+
+	if (huge_pages_setup == HUGE_PAGES_SETUP_SKIP)
+		return;
+
+	/* Huge pages set with -c are the user's own business. */
+	for (_stringlist *gname = extra_guc_names; gname; gname = gname->next)
+	{
+		if (pg_strcasecmp(gname->str, "huge_pages") == 0 ||
+			pg_strcasecmp(gname->str, "huge_page_size") == 0)
+			return;
+	}
+
+	if ((fp = fopen("/proc/meminfo", "r")) != NULL)
+	{
+		while (fgets(line, sizeof(line), fp))
+			if (sscanf(line, "Hugepagesize: %ld kB", &hp_kb) == 1)
+				break;
+		fclose(fp);
+	}
+	if (hp_kb <= 0)
+		return;					/* the kernel has no huge pages */
+
+	/* without the helper installed there is nothing to offer */
+	join_path_components(helper, bin_path, "dbblue_hugepages");
+	if (access(helper, X_OK) != 0)
+		return;
+
+	datadir = make_absolute_path(pg_data);
+
+	initPQExpBuffer(&cmd);
+	appendShellString(&cmd, backend_exec);
+	appendPQExpBufferStr(&cmd, " -D ");
+	appendShellString(&cmd, datadir);
+	appendPQExpBufferStr(&cmd, " -C shared_memory_size_in_huge_pages 2>" DEVNULL);
+	fflush(NULL);
+	if ((fp = popen(cmd.data, "r")) != NULL)
+	{
+		if (fgets(line, sizeof(line), fp))
+			pages = strtol(line, NULL, 10);
+		pclose(fp);
+	}
+	termPQExpBuffer(&cmd);
+
+	shmem_mb = pages * hp_kb / 1024;
+	if (pages <= 0 || shmem_mb < HUGE_PAGES_MIN_SHMEM_MB)
+		return;
+
+	/* the command an administrator can run later */
+	initPQExpBuffer(&later);
+	appendPQExpBufferStr(&later, "sudo ");
+	appendShellString(&later, helper);
+	appendPQExpBufferStr(&later, " apply -D ");
+	appendShellString(&later, datadir);
+
+	/* page tables take 8 bytes per normal page: shared memory / 512 */
+	printf(_("\nhuge pages: this server can use %ld MB huge pages: %ld pages (%.1f GB).\n"
+			 "            They save up to %ld MB of RAM per connection. Reserving them needs root.\n"),
+		   hp_kb / 1024, pages, shmem_mb / 1024.0, shmem_mb / 512);
+
+	if (huge_pages_setup == HUGE_PAGES_SETUP_APPLY)
+		apply = true;
+	else if (interactive)
+	{
+		printf(_("Reserve them now with sudo? [y/N]: "));
+		fflush(stdout);
+		apply = fgets(line, sizeof(line), stdin) != NULL &&
+			(line[0] == 'y' || line[0] == 'Y');
+	}
+
+	if (apply)
+	{
+		/* without a terminal, sudo must fail rather than wait for a password */
+		initPQExpBuffer(&cmd);
+		appendPQExpBufferStr(&cmd, interactive ? "sudo " : "sudo -n ");
+		appendShellString(&cmd, helper);
+		appendPQExpBufferStr(&cmd, " apply -D ");
+		appendShellString(&cmd, datadir);
+		fflush(NULL);
+		reserved = (system(cmd.data) == 0);
+		termPQExpBuffer(&cmd);
+	}
+
+	/*
+	 * Not reserved: declined, unanswered, or accepted but sudo or the helper
+	 * failed (over the RAM limit, say).  Each leaves the cluster without a
+	 * reservation, so each sets "huge_pages = off"; see disable_huge_pages().
+	 * When reserved, the helper has already said what it did.
+	 */
+	if (!reserved)
+	{
+		long		page_kb = (long) sysconf(_SC_PAGESIZE) / 1024;
+		bool		off = disable_huge_pages();
+
+		if (apply && off)
+			printf(_("huge pages: not reserved, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
+					 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else if (apply)
+			printf(_("huge pages: not reserved, using normal %ld kB pages.\n"
+					 "            An administrator can reserve them with:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else if (off)
+			printf(_("huge pages: skipped, using normal %ld kB pages (\"huge_pages = off\" in postgresql.conf).\n"
+					 "            To turn them on later, set \"huge_pages = try\" there and run:\n"
+					 "            %s\n"),
+				   page_kb, later.data);
+		else
+			printf(_("huge pages: skipped, using normal %ld kB pages.\n"
+					 "            To turn them on later: %s\n"),
+				   page_kb, later.data);
+	}
+
+	termPQExpBuffer(&later);
+	free(datadir);
+#endif							/* __linux__ */
+}
+
+#ifdef __linux__
+/*
+ * dbblue: the huge page offer was declined, went unanswered, or was accepted
+ * but nothing was reserved, so set "huge_pages = off" in the new cluster's
+ * postgresql.conf.  With the default "try" the server would still take pages
+ * from the host's pool, which every cluster shares and which may have been
+ * reserved for another one, and it would warn at every start that it could
+ * not get them (see CreateAnonymousSegment).
+ *
+ * The data directory is complete and synced by now, so the file is replaced
+ * atomically and synced again, and no failure here may fail initdb: returns
+ * false, after saying why, if the file could not be changed.
+ */
+static bool
+disable_huge_pages(void)
+{
+	char		path[MAXPGPATH];
+	char		tmppath[MAXPGPATH];
+	char	  **lines;
+	FILE	   *out;
+	bool		ok = true;
+
+	snprintf(path, sizeof(path), "%s/postgresql.conf", pg_data);
+	snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
+
+	/* readfile() exits on failure */
+	if (access(path, R_OK) != 0)
+	{
+		pg_log_warning("could not read file \"%s\": %m", path);
+		return false;
+	}
+	lines = replace_guc_value(readfile(path), "huge_pages", "off", false);
+
+	if ((out = fopen(tmppath, "w")) == NULL)
+	{
+		pg_log_warning("could not open file \"%s\" for writing: %m", tmppath);
+		ok = false;
+	}
+	for (char **line = lines; *line != NULL; line++)
+	{
+		if (ok && fputs(*line, out) < 0)
+		{
+			pg_log_warning("could not write file \"%s\": %m", tmppath);
+			ok = false;
+		}
+		free(*line);
+	}
+	free(lines);
+	if (out != NULL && fclose(out) != 0 && ok)
+	{
+		pg_log_warning("could not write file \"%s\": %m", tmppath);
+		ok = false;
+	}
+	if (ok && chmod(tmppath, pg_file_create_mode) != 0)
+	{
+		pg_log_warning("could not change permissions of \"%s\": %m", tmppath);
+		ok = false;
+	}
+	if (ok && do_sync)
+		ok = durable_rename(tmppath, path) == 0;	/* reports its own errors */
+	else if (ok && rename(tmppath, path) != 0)
+	{
+		pg_log_warning("could not rename file \"%s\" to \"%s\": %m",
+					   tmppath, path);
+		ok = false;
+	}
+
+	if (!ok)
+		unlink(tmppath);
+	return ok;
+}
+#endif							/* __linux__ */
 
 /*
  * Calculate the default wal_size with a "pretty" unit.
@@ -2951,6 +3194,8 @@ usage(const char *progname)
 	printf(_("  -d, --debug               generate lots of debugging output\n"));
 	printf(_("      --discard-caches      set debug_discard_caches=1\n"));
 	printf(_("      --no-auto-tune        skip auto-tuning postgresql.conf for the host\n"));
+	printf(_("      --huge-pages=MODE     reserve huge pages for shared memory with sudo:\n"
+			 "                            ask (default on a terminal), apply or skip\n"));
 	printf(_("  -L DIRECTORY              where to find the input files\n"));
 	printf(_("  -n, --no-clean            do not clean up after errors\n"));
 	printf(_("  -N, --no-sync             do not wait for changes to be written safely to disk\n"));
@@ -3699,6 +3944,7 @@ main(int argc, char *argv[])
 		{"no-auto-tune", no_argument, NULL, 22},
 		{"tde-keyring-dir", required_argument, NULL, 23},
 		{"enable-tde", no_argument, NULL, 24},
+		{"huge-pages", required_argument, NULL, 25},
 		{NULL, 0, NULL, 0}
 	};
 
@@ -3906,6 +4152,17 @@ main(int argc, char *argv[])
 			case 24:
 				tde_enabled = true;
 				break;
+			case 25:
+				if (strcmp(optarg, "ask") == 0)
+					huge_pages_setup = HUGE_PAGES_SETUP_ASK;
+				else if (strcmp(optarg, "apply") == 0)
+					huge_pages_setup = HUGE_PAGES_SETUP_APPLY;
+				else if (strcmp(optarg, "skip") == 0)
+					huge_pages_setup = HUGE_PAGES_SETUP_SKIP;
+				else
+					pg_fatal("invalid value \"%s\" for option %s, must be \"ask\", \"apply\" or \"skip\"",
+							 optarg, "--huge-pages");
+				break;
 			default:
 				/* getopt_long already emitted a complaint */
 				pg_log_error_hint("Try \"%s --help\" for more information.", progname);
@@ -4025,6 +4282,8 @@ main(int argc, char *argv[])
 	}
 	else
 		printf(_("\nSync to disk skipped.\nThe data directory might become corrupt if the operating system crashes.\n"));
+
+	setup_huge_pages();
 
 	if (authwarning)
 	{

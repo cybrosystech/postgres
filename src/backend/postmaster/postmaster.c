@@ -124,6 +124,7 @@
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/shmem_internal.h"
+#include "tcop/autoprepare.h"
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
 #include "utils/datetime.h"
@@ -1109,6 +1110,9 @@ PostmasterMain(int argc, char *argv[])
 	 * clean up dead IPC objects if the postmaster crashes and is restarted.
 	 */
 	CreateSharedMemoryAndSemaphores();
+
+	/* Say so if dbblue_autoprepare_limit is capped by its safe ceiling. */
+	AutoprepareReportClamp();
 
 	/*
 	 * Estimate number of openable files.  This must happen after setting up

@@ -116,14 +116,16 @@ SELECT c, d FROM aprep_t WHERE c = 1;					-- F
 SELECT c, d FROM aprep_t WHERE c = 2;					-- F qualifies
 SET dbblue_autoprepare_enabled = off;
 
-SELECT state, query FROM dbblue_autoprepare_shapes(pg_backend_pid())
-ORDER BY query COLLATE "C";
+-- Which shapes survive the eviction depends on measured planning times, so
+-- only the states and counts are shown, not the shape texts.
+SELECT state, count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
+GROUP BY state ORDER BY state;
 SELECT promoted, tracking, declined, not_tracked, tracking_evicted, cached_evicted
 FROM dbblue_autoprepare_stats(pg_backend_pid());
 
-SELECT pid = pg_backend_pid() AS own, state, seen_count, num_params, query
+SELECT pid = pg_backend_pid() AS own, state, count(*) AS shapes
 FROM dbblue_autoprepare_shapes(pg_backend_pid())
-ORDER BY state, query COLLATE "C";
+GROUP BY pid, state ORDER BY state;
 
 -- queryid is the core query jumble, so it is never 0 here
 SELECT count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
@@ -196,6 +198,205 @@ SELECT dbblue_autoprepare_reset(pg_backend_pid());
 SELECT entries, promotions FROM dbblue_autoprepare_stats(pg_backend_pid());
 SELECT dbblue_autoprepare_reset(0);
 SELECT dbblue_autoprepare_reset() >= 1 AS reached_this_backend;
+
+-- memory budget: dbblue_autoprepare_memory_limit (kB per backend)
+DISCARD PLANS;
+SET dbblue_autoprepare_threshold = 2;
+SET dbblue_autoprepare_limit = 4;
+SET dbblue_autoprepare_enabled = on;
+
+-- a plan larger than the whole budget is declined, not cached
+SET dbblue_autoprepare_memory_limit = 1;
+SELECT a FROM aprep_t WHERE a = 11;
+SELECT a FROM aprep_t WHERE a = 12;
+SELECT state, plan_bytes IS NULL AS no_plan_kept
+FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state IN ('promoted', 'declined') ORDER BY 1;
+SELECT cached_bytes, memory_evicted FROM dbblue_autoprepare_stats(pg_backend_pid());
+
+-- 0 means no limit: promoted, and its size is reported
+DISCARD PLANS;
+SET dbblue_autoprepare_memory_limit = 0;
+SELECT a FROM aprep_t WHERE a = 21;
+SELECT a FROM aprep_t WHERE a = 22;
+SELECT state, plan_bytes > 0 AS has_size
+FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state = 'promoted';
+SELECT cached_bytes > 0 AS counted, memory_evicted
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+
+-- a budget that fits one shape but not two: caching the second drops one
+DISCARD PLANS;
+SELECT a FROM aprep_t WHERE a = 31;
+SELECT a FROM aprep_t WHERE a = 32;
+SELECT set_config('dbblue_autoprepare_memory_limit',
+                  ((max(plan_bytes) * 3 / 2) / 1024 + 1)::text, false) IS NOT NULL AS limit_set
+FROM dbblue_autoprepare_shapes(pg_backend_pid()) WHERE state = 'promoted';
+SELECT b FROM aprep_t WHERE b = 41;
+SELECT b FROM aprep_t WHERE b = 42;
+SELECT count(*) FILTER (WHERE state = 'promoted') AS promoted
+FROM dbblue_autoprepare_shapes(pg_backend_pid());
+SELECT memory_evicted, cached_bytes <= 1024 * (SELECT setting::int FROM pg_settings
+                          WHERE name = 'dbblue_autoprepare_memory_limit') AS within_budget
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+RESET dbblue_autoprepare_memory_limit;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- an entry that is over the whole budget by itself (as happens when its
+-- generic plan is built after it was cached) becomes a declined marker: it is
+-- freed, and not cached again on its next sighting
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+SET dbblue_autoprepare_memory_limit = 0;
+SELECT a FROM aprep_t WHERE a = 51;
+SELECT a FROM aprep_t WHERE a = 52;
+SELECT state, count(*) AS shapes FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state <> 'tracking' GROUP BY state ORDER BY state;
+SELECT promotions AS promotions_before, memory_evicted AS evicted_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+SET dbblue_autoprepare_memory_limit = 1;
+SELECT a FROM aprep_t WHERE a = 53;
+SELECT a FROM aprep_t WHERE a = 54;
+SELECT a FROM aprep_t WHERE a = 55;
+SELECT a FROM aprep_t WHERE a = 56;
+SELECT state, count(*) AS shapes, bool_and(plan_bytes IS NULL) AS no_plan
+FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state <> 'tracking' GROUP BY state ORDER BY state;
+SELECT memory_evicted - :evicted_before AS evicted,
+       promotions - :promotions_before AS promoted_again,
+       cached_bytes
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+RESET dbblue_autoprepare_memory_limit;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- compute_query_id = off leaves autoprepare without a fingerprint: nothing is
+-- cached, and the server log (shown here as LOG) says so, once per backend
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+SET compute_query_id = off;
+SET client_min_messages = log;
+SELECT a FROM aprep_t WHERE a = 61;
+SELECT a FROM aprep_t WHERE a = 62;
+SELECT a FROM aprep_t WHERE a = 63;
+RESET client_min_messages;
+SELECT count(*) AS cached FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state <> 'tracking';
+RESET compute_query_id;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- pattern matching against a constant is not cached: once the pattern is a
+-- parameter the planner cannot estimate how many rows it matches, and a
+-- reused plan can be far slower for a rare pattern.  Shapes that only use a
+-- column as the pattern, or that do no pattern matching, are cached as usual.
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+CREATE TEMP TABLE aprep_p (n text, b int);
+INSERT INTO aprep_p VALUES ('alpha', 1), ('Beta', 2), ('gamma', 3);
+SELECT declines AS declines_before, promotions AS promotions_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+SELECT b FROM aprep_p WHERE n ILIKE '%a%' ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n ILIKE '%b%' ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n LIKE 'a%' ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n LIKE 'g%' ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n NOT ILIKE '%a%' ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n NOT ILIKE '%b%' ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n ~ '^a' ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n ~ '^g' ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n SIMILAR TO 'a%' ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n SIMILAR TO 'g%' ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n ILIKE lower('%A%') ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n ILIKE lower('%B%') ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n ILIKE ANY (ARRAY['%a%', '%b%']) ORDER BY b LIMIT 5;
+SELECT b FROM aprep_p WHERE n ILIKE ANY (ARRAY['%g%', '%b%']) ORDER BY b LIMIT 6;
+SELECT b FROM aprep_p WHERE n ILIKE n AND b = 1;
+SELECT b FROM aprep_p WHERE n ILIKE n AND b = 2;
+SELECT b FROM aprep_p WHERE b = 1;
+SELECT b FROM aprep_p WHERE b = 2;
+-- counted from the cumulative counters: the table itself may already have
+-- dropped some entries to stay within the limit set earlier in this file
+SELECT declines - :declines_before AS pattern_shapes_declined,
+       promotions - :promotions_before AS other_shapes_cached
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+DROP TABLE aprep_p;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- the text kept with a cached shape is the parameterized statement, never the
+-- literal values of the statement that happened to promote it
+SELECT current_setting('dbblue_autoprepare_limit') AS saved_limit \gset
+SET dbblue_autoprepare_limit = 100;
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+SELECT a FROM aprep_t WHERE c = 424242 AND d = 313131;
+SELECT a FROM aprep_t WHERE c = 424243 AND d = 313132;
+UPDATE aprep_t SET d = 777001 WHERE c = 777002;
+UPDATE aprep_t SET d = 777003 WHERE c = 777004;
+INSERT INTO aprep_t VALUES (888001, 888002, 888003, 888004);
+INSERT INTO aprep_t VALUES (888011, 888012, 888013, 888014);
+SELECT a FROM aprep_t WHERE a IN (SELECT b FROM aprep_t WHERE c = 999001) AND d = 999002;
+SELECT a FROM aprep_t WHERE a IN (SELECT b FROM aprep_t WHERE c = 999011) AND d = 999012;
+SELECT count(*) FILTER (WHERE query ~ '[0-9]{6}') AS with_literal,
+       count(*) FILTER (WHERE query LIKE '%$1%') AS with_parameter,
+       count(*) AS cached
+FROM dbblue_autoprepare_shapes(pg_backend_pid()) WHERE state = 'promoted';
+SELECT query FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state = 'promoted' ORDER BY query COLLATE "C";
+DELETE FROM aprep_t;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+SET dbblue_autoprepare_limit = :saved_limit;
+
+-- length-coercion casts: the size in x::numeric(p,s) / x::varchar(n) is part of
+-- the shape, not a parameter.  Casts that differ only in that size must never
+-- share one cached plan (and a cached plan must keep reporting the real size).
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+SELECT 1.2345::numeric(10,2) AS n, 'abcdefgh'::varchar(3) AS v;
+SELECT 1.2345::numeric(10,2) AS n, 'abcdefgh'::varchar(3) AS v;
+SELECT 1.2345::numeric(10,2) AS n, 'abcdefgh'::varchar(3) AS v;
+SELECT 1.2345::numeric(10,3) AS n, 'abcdefgh'::varchar(5) AS v;
+SELECT 1.2345::numeric(10,3) AS n, 'abcdefgh'::varchar(5) AS v;
+SELECT 1.2345::numeric(10,2) AS n, 'abcdefgh'::varchar(3) AS v;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- a table dropped and recreated: the cached entry points at the old table and
+-- can never match again, so it is dropped and the shape is cached afresh,
+-- instead of failing the check (and costing a lookup) on every statement
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+CREATE TABLE aprep_stale (id int, v int);
+INSERT INTO aprep_stale SELECT i, i * 10 FROM generate_series(1, 20) i;
+SELECT v FROM aprep_stale WHERE id = 1;
+SELECT v FROM aprep_stale WHERE id = 2;
+SELECT v FROM aprep_stale WHERE id = 3;
+SELECT hits AS hits_before, stale_dropped AS stale_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+DROP TABLE aprep_stale;
+CREATE TABLE aprep_stale (id int, v int);
+INSERT INTO aprep_stale SELECT i, i * 100 FROM generate_series(1, 20) i;
+SELECT v FROM aprep_stale WHERE id = 4;
+SELECT v FROM aprep_stale WHERE id = 5;
+SELECT v FROM aprep_stale WHERE id = 6;
+SELECT v FROM aprep_stale WHERE id = 7;
+SELECT stale_dropped - :stale_before AS stale_dropped,
+       hits - :hits_before AS hits_after_recreate,
+       promoted
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+-- a changed table that still matches (index added, statistics refreshed)
+-- keeps its entry: nothing is dropped
+CREATE INDEX aprep_stale_id ON aprep_stale (id);
+ANALYZE aprep_stale;
+SELECT v FROM aprep_stale WHERE id = 8;
+SELECT v FROM aprep_stale WHERE id = 9;
+SELECT stale_dropped - :stale_before AS stale_dropped_total
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+DROP TABLE aprep_stale;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
 
 -- DISCARD ALL must NOT clear it: poolers and psycopg2 send it on every
 -- connection reuse (it resets the GUCs, so set them again)

@@ -399,18 +399,27 @@ extern void FreeAccessStrategy(BufferAccessStrategy strategy);
 /* Odoo pinner: register the soft-pin background worker from the postmaster */
 extern void DBBlueRegisterPinnerWorker(void);
 
-/* Odoo pinner: soft-pin a relation's resident buffers */
-extern void SoftPinRelationBuffers(Oid relspcOid, Oid reldbOid,
-								   Oid relfileOid, uint8 tier);
-extern void ClearSoftPinForRelation(Oid relspcOid, Oid reldbOid,
-									Oid relfileOid);
-
-/* Odoo pinner: pool-pressure helpers consulted by clock-sweep */
-extern void ComputePoolPressure(bool *under_pressure, bool *critical_pressure);
-extern void RecountSoftPinnedBuffers(void);
 extern void ClearAllSoftPins(void);
-extern bool BufferPoolUnderPressure(void);
-extern bool BufferPoolCriticalPressure(void);
+extern void RecountSoftPinnedBuffers(void);
+
+/*
+ * One relation file for SoftPinWalk().  tier is the tier to stamp
+ * (SOFT_PIN_TIER_NONE clears it); nbuffers is filled in with the number of
+ * valid buffers found for the file (main fork only when just counting).
+ */
+typedef struct SoftPinTarget
+{
+	Oid			spcOid;
+	RelFileNumber relNumber;
+	uint8		tier;
+	int64		nbuffers;
+} SoftPinTarget;
+
+extern void SoftPinWalk(Oid reldbOid, SoftPinTarget *targets, int ntargets,
+						bool apply);
+
+/* Odoo pinner: pool-pressure helper consulted by clock-sweep */
+extern void ComputePoolPressure(bool *under_pressure, bool *critical_pressure);
 
 
 /* inline functions */

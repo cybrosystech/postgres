@@ -29,10 +29,35 @@
  *	- A shape reaching the threshold while the fixed share is full takes the
  *	  slot of the fixed entry with the lowest value: its recent reuse rate
  *	  (from a count that halves every APREP_REUSE_HALF_LIFE statements)
- *	  times what one reuse saves (planning time for a promoted entry, the build attempt
- *	  for a declined one).  Reuse is compared as a rate, so new plans are
- *	  not crowded out by old ones' long histories.  See aprep_entry_score().
+ *	  times what one reuse saves (planning time for a promoted entry, the
+ *	  build attempt for a declined one).  Reuse is compared as a rate, so new
+ *	  plans are not crowded out by old ones' long histories.  See
+ *	  aprep_entry_score().
  *	All eviction happens inside AutoprepareConsult(), when no entry is in use.
+ *
+ * Planner settings
+ * -----------------
+ *	A cached plan keeps the planner settings (enable_*, work_mem, the cost
+ *	settings, jit, parallel query, ...) it was planned under.  Changing one
+ *	later does not re-plan a shape that is already cached.  This is the same
+ *	as an ordinary PREPAREd statement: the plan cache re-plans only for
+ *	changes to the objects a plan depends on, search_path and role, not for
+ *	planner settings.  Its first few executions of a shape are planned afresh
+ *	each time, so they do see the current settings; later ones reuse the
+ *	generic plan.  To test or force a plan after changing such a setting, run
+ *	DISCARD PLANS (or dbblue_autoprepare_reset()) first.  We deliberately do
+ *	not check the settings on every statement, to keep the lookup cheap;
+ *	normal workloads do not change them.
+ *
+ * Shapes that are not cached
+ * --------------------------
+ *	A shape is declined, once, when it is first promoted, if it has no
+ *	constants, more than APREP_MAX_PARAMS of them, does not rewrite to a single
+ *	query, is larger than the memory budget, or matches a pattern (LIKE, ILIKE,
+ *	regular expression, SIMILAR TO) against a constant.  The last one is there
+ *	because the planner cannot estimate a pattern's selectivity once it is a
+ *	parameter, so a reused plan can be much slower for a rare pattern; see
+ *	aprep_is_pattern_operator().
  *
  * Correctness stance
  * ------------------
@@ -87,18 +112,27 @@
 #include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
+#include "utils/ruleutils.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
-/* Decline shapes with more parameters than this (e.g. huge multi-row INSERTs). */
-#define APREP_MAX_PARAMS 100
+/*
+ * Decline shapes with more parameters than this (e.g. huge multi-row INSERTs).
+ * Large generated reports (many UNION ALL branches) can legitimately carry
+ * over a thousand constants and are exactly the statements that are costly
+ * to plan, so the ceiling is generous; the per-statement cost is one Oid per
+ * parameter.
+ */
+#define APREP_MAX_PARAMS 2000
 
 /* ---- GUCs ---- */
 bool		autoprepare_enabled = false;	/* off by default -- opt in */
 int			autoprepare_threshold = 2;		/* cache once seen this many times */
-int			autoprepare_limit = 1024;		/* cap entries per backend */
+int			autoprepare_limit = 256;		/* cap entries per backend */
+int			autoprepare_memory_limit = 65536;	/* kB of cached plans per
+												 * backend; 0 = no limit */
 
 /* ---- the notebook ---- */
 typedef struct AutoprepareEntry
@@ -125,6 +159,9 @@ typedef struct AutoprepareEntry
 	dlist_node	lru_node;
 
 	/* ---- value, for choosing which fixed entry to evict ---- */
+	Size		bytes;			/* memory held by the cached plan source and its
+								 * generic plan, as last measured; 0 if not
+								 * promoted */
 	double		plan_ms;		/* fastest normal planning seen; 0 = unknown */
 	double		build_ms;		/* time of the promotion build attempt */
 
@@ -133,6 +170,12 @@ typedef struct AutoprepareEntry
 	uint32		normal_plans;
 	double		reuse_plan_total_ms;	/* GetCachedPlan() on every reuse */
 	uint32		reuse_plans;
+	double		check_total_ms;	/* autoprepare's own shape check (re-
+								 * parameterize, equal(), extract), summed over
+								 * the first APREP_USELESS_MIN_REUSES reuses
+								 * only: clock reads are not free */
+	uint64		retry_at;		/* declined as useless: aprep_clock at which
+								 * to try the shape again; 0 = never */
 	double		reuse;			/* decaying reuse count, as of last_used */
 	uint64		last_used;		/* aprep_clock at the last reuse */
 	uint64		first_seen;		/* aprep_clock when the entry was created */
@@ -155,6 +198,7 @@ static dlist_head aprep_tracking_lru = DLIST_STATIC_INIT(aprep_tracking_lru);
  * dbblue_log_autoprepare_shapes().
  */
 static uint64 aprep_hits = 0;			/* cached plan reused */
+static uint64 aprep_stale_dropped = 0;	/* entries dropped: their table changed */
 static uint64 aprep_fallbacks = 0;		/* promoted shape, reuse checks failed */
 static uint64 aprep_promotions = 0;		/* plan built and cached */
 static uint64 aprep_declines = 0;		/* shape found uncacheable at promotion */
@@ -168,6 +212,17 @@ static uint64 aprep_fixed_evictions = 0;	/* promoted/declined entries
 
 /* Promoted + declined entries currently in the table. */
 static int	aprep_num_fixed = 0;
+
+/*
+ * Memory held by all cached plans of this backend (the sum of the entries'
+ * 'bytes'), and how many entries were dropped to keep it within
+ * dbblue_autoprepare_memory_limit.
+ */
+static Size aprep_total_bytes = 0;
+static uint64 aprep_memory_evictions = 0;
+
+/* Promoted shapes given up because reusing the plan saved nothing. */
+static uint64 aprep_useless_demotions = 0;
 
 /*
  * Statement clock: +1 per statement consulted.  Reuse counts decay by half
@@ -197,6 +252,24 @@ static uint64 aprep_clock = 0;
  */
 #define APREP_SCORE_MATURE_HITS	5
 
+/*
+ * A promoted shape whose plancache keeps choosing a custom plan saves no
+ * planning (each reuse re-plans) yet still pays autoprepare's own shape check
+ * on every statement.  After this many reuses -- the plancache's 5 forced
+ * custom plans plus a margin -- AutoprepareConsult() compares the measured
+ * cost of a reuse with a normal planning run and gives the shape up if reuse
+ * is no cheaper; see aprep_reuse_saves_nothing().
+ */
+#define APREP_USELESS_MIN_REUSES	20
+
+/*
+ * A shape given up that way is tried again after this many statements, since
+ * data growth or fresh statistics can make the generic plan worth using
+ * later.  The retry costs APREP_USELESS_MIN_REUSES slightly slower statements
+ * for a shape that is still stuck, once per this many statements.
+ */
+#define APREP_USELESS_RETRY_STATEMENTS	100000
+
 /* Sighting-count sketch; see aprep_sketch_add(). */
 #define APREP_SKETCH_ROWS		4
 #define APREP_SKETCH_WIDTH		2048	/* power of 2 */
@@ -209,6 +282,7 @@ static uint32 aprep_sketch_adds = 0;
  * Shape of the statement being planned normally right now, so that
  * AutoprepareNotePlanTime() can credit the planning time to it; 0 if none.
  */
+static bool aprep_warned_no_queryid = false;	/* logged compute_query_id=off */
 static uint64 aprep_note_fp = 0;
 
 /* guards against recursion via CHECK_FOR_INTERRUPTS() inside ereport() */
@@ -330,16 +404,97 @@ aprep_literal_only_argno(Oid funcid)
 	}
 }
 
+/*
+ * Bitmask of the argument positions of this call that must stay literal.
+ *
+ * Besides the functions in aprep_literal_only_argno(), this covers length
+ * coercions such as x::numeric(10,2) or x::varchar(5).  Those are function
+ * calls whose second argument is the typmod, and exprTypmod() /
+ * exprIsLengthCoercion() only recognise them while that argument is a Const.
+ * If we turned it into a $n Param, the result column's typmod would silently
+ * become -1 whenever the statement is served from the cache, while the same
+ * statement planned normally reports the real typmod.  The third argument
+ * (the "is explicit" flag) is kept literal too so explicit and implicit casts
+ * can never share one cached plan.
+ *
+ * The typmod stays part of the shape: the equal() guard in AutoprepareConsult
+ * compares non-parameterized literals, so numeric(10,2) and numeric(8,3) do
+ * not match each other.
+ */
+static uint32
+aprep_literal_only_mask(FuncExpr *f)
+{
+	int			argno = aprep_literal_only_argno(f->funcid);
+	int32		typmod;
+
+	if (argno >= 0)
+		return ((uint32) 1) << argno;
+
+	if (exprIsLengthCoercion((Node *) f, &typmod))
+		return (((uint32) 1) << 1) | (((uint32) 1) << 2);
+
+	return 0;
+}
+
 
 /* ----------------------------------------------------------------
  *		shape transform: BUILD (Const -> Param, collect types)
  * ---------------------------------------------------------------- */
+
+/*
+ * Pattern matching (LIKE, ILIKE, regular expressions, SIMILAR TO) with a
+ * constant pattern is not cached.
+ *
+ * The planner estimates how many rows a pattern matches from the pattern
+ * itself and the column's statistics.  Once the pattern is a $n parameter it
+ * cannot: it falls back to a fixed guess (a few hundred rows).  For a query
+ * with ORDER BY ... LIMIT that guess favours walking an index in sort order
+ * until enough rows are found, which is quick for a common pattern and reads
+ * the whole table for a rare one.  Measured on an Odoo database, such a
+ * statement ran 41% to 45% slower with the cached plan, and a pattern that
+ * matches nothing ran 7 times slower.  These statements are cheap to plan, so
+ * not caching them costs little.
+ *
+ * A pattern operator is recognised by its selectivity estimator, which covers
+ * every type (text, name, bpchar, bytea) and ~~, ~~*, !~~, !~~*, ~, ~*, !~ and
+ * !~*.  SIMILAR TO is a regular expression operator over similar_to_escape().
+ */
+static bool
+aprep_is_pattern_operator(Oid opno)
+{
+	switch (get_oprrest(opno))
+	{
+		case F_LIKESEL:
+		case F_NLIKESEL:
+		case F_ICLIKESEL:
+		case F_ICNLIKESEL:
+		case F_REGEXEQSEL:
+		case F_REGEXNESEL:
+		case F_ICREGEXEQSEL:
+		case F_ICREGEXNESEL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/* Does this expression contain a constant we would turn into a parameter? */
+static bool
+aprep_contains_const(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Const))
+		return const_is_parameterizable((Const *) node);
+	return expression_tree_walker(node, aprep_contains_const, context);
+}
 
 typedef struct AprepBuildCtx
 {
 	int			next_paramid;	/* 0-based running counter */
 	Oid			types[APREP_MAX_PARAMS];
 	bool		too_many;
+	bool		pattern_match;	/* LIKE/regex with a constant pattern: decline */
 }			AprepBuildCtx;
 
 static Node *
@@ -347,13 +502,37 @@ aprep_build_mutator(Node *node, void *context)
 {
 	AprepBuildCtx *ctx = (AprepBuildCtx *) context;
 
-	if (node == NULL || ctx->too_many)
+	if (node == NULL || ctx->too_many || ctx->pattern_match)
 		return node;
 
 	/* Descend into sub-queries explicitly. */
 	if (IsA(node, Query))
 		return (Node *) query_tree_mutator((Query *) node,
 										   aprep_build_mutator, ctx, 0);
+
+	/* LIKE, ILIKE, regex ... with a constant pattern: see above */
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *o = (OpExpr *) node;
+
+		if (list_length(o->args) == 2 && aprep_is_pattern_operator(o->opno) &&
+			aprep_contains_const((Node *) lsecond(o->args), NULL))
+		{
+			ctx->pattern_match = true;
+			return node;
+		}
+	}
+	if (IsA(node, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *so = (ScalarArrayOpExpr *) node;
+
+		if (list_length(so->args) == 2 && aprep_is_pattern_operator(so->opno) &&
+			aprep_contains_const((Node *) lsecond(so->args), NULL))
+		{
+			ctx->pattern_match = true;
+			return node;
+		}
+	}
 
 	if (IsA(node, Const))
 	{
@@ -392,7 +571,7 @@ aprep_build_mutator(Node *node, void *context)
 			}
 			/* Walk the left arg FIRST so its param ids precede the array's. */
 			newleft = aprep_build_mutator((Node *) linitial(s->args), ctx);
-			if (ctx->too_many)
+			if (ctx->too_many || ctx->pattern_match)
 				return node;
 			id = ++ctx->next_paramid;
 			ctx->types[id - 1] = arr->array_typeid;
@@ -406,9 +585,9 @@ aprep_build_mutator(Node *node, void *context)
 	if (IsA(node, FuncExpr))
 	{
 		FuncExpr   *f = (FuncExpr *) node;
-		int			litarg = aprep_literal_only_argno(f->funcid);
+		uint32		litmask = aprep_literal_only_mask(f);
 
-		if (litarg >= 0)
+		if (litmask != 0)
 		{
 			FuncExpr   *nf = copyObject(f);
 			ListCell   *lc;
@@ -421,10 +600,10 @@ aprep_build_mutator(Node *node, void *context)
 			 */
 			foreach(lc, nf->args)
 			{
-				if (i != litarg)
+				if (!(litmask & (((uint32) 1) << i)))
 				{
 					lfirst(lc) = aprep_build_mutator((Node *) lfirst(lc), ctx);
-					if (ctx->too_many)
+					if (ctx->too_many || ctx->pattern_match)
 						return node;
 				}
 				i++;
@@ -449,6 +628,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 
 	ctx.next_paramid = 0;
 	ctx.too_many = false;
+	ctx.pattern_match = false;
 
 	/*
 	 * Parameterize the ENTIRE query, including LIMIT/OFFSET.  We must
@@ -461,7 +641,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 	 */
 	mutated = query_tree_mutator(analyzed, aprep_build_mutator, &ctx, 0);
 
-	if (ctx.too_many || ctx.next_paramid == 0)
+	if (ctx.too_many || ctx.pattern_match || ctx.next_paramid == 0)
 		return NULL;
 
 	/*
@@ -604,17 +784,17 @@ aprep_extract_walker(Node *node, void *context)
 	if (IsA(node, FuncExpr))
 	{
 		FuncExpr   *f = (FuncExpr *) node;
-		int			litarg = aprep_literal_only_argno(f->funcid);
+		uint32		litmask = aprep_literal_only_mask(f);
 
-		if (litarg >= 0)
+		if (litmask != 0)
 		{
 			ListCell   *lc;
 			int			i = 0;
 
-			/* Mirror aprep_build_mutator: skip the literal-only argument. */
+			/* Mirror aprep_build_mutator: skip the literal-only arguments. */
 			foreach(lc, f->args)
 			{
-				if (i != litarg &&
+				if (!(litmask & (((uint32) 1) << i)) &&
 					aprep_extract_walker((Node *) lfirst(lc), ctx))
 					return true;
 				i++;
@@ -731,6 +911,17 @@ build_parameterized_plansource(Query *analyzed, const char *query_string,
 	 * whole-table change errors out there and is never cached or run.
 	 */
 
+	/*
+	 * Keep the statement text of the parameterized tree, not the promoting
+	 * statement's own text.  The cached plan stores one text for its whole
+	 * life and for every statement of this shape; the original would carry
+	 * that one statement's literal values (an e-mail address, a password in an
+	 * UPDATE) into memory, the shapes view and the server log long after the
+	 * statement is gone.  The deparsed tree reads "... WHERE c = $1".  Running
+	 * statements are unaffected: they execute and log with their own text.
+	 */
+	query_string = pg_get_querydef(pquery, false);
+
 	plansource = CreateCachedPlanForQuery(pquery, query_string,
 										  aprep_cmdtag(analyzed->commandType));
 	CompleteCachedPlan(plansource,
@@ -782,6 +973,7 @@ aprep_remove_entry(AutoprepareEntry *entry)
 		aprep_num_fixed--;
 	else
 		dlist_delete(&entry->lru_node);
+	aprep_total_bytes -= Min(entry->bytes, aprep_total_bytes);
 	if (entry->plansource)
 		DropCachedPlan(entry->plansource);
 	if (entry->param_types)
@@ -812,12 +1004,16 @@ AutoprepareReset(void)
  * 10% reserve (at least one slot) kept for counting new shapes.  A limit of 1
  * has no room for a reserve.
  */
+static int	aprep_effective_limit(void);
+
 static int
 aprep_fixed_cap(void)
 {
-	if (autoprepare_limit < 2)
-		return autoprepare_limit;
-	return autoprepare_limit - Max(1, autoprepare_limit / 10);
+	int			limit = aprep_effective_limit();
+
+	if (limit < 2)
+		return limit;
+	return limit - Max(1, limit / 10);
 }
 
 /* Reuse count as of now: halves every APREP_REUSE_HALF_LIFE statements. */
@@ -922,6 +1118,150 @@ aprep_evict_lowest_fixed(void)
 	aprep_remove_entry(victim);
 	aprep_fixed_evictions++;
 	return true;
+}
+
+/* ----------------------------------------------------------------
+ *		memory budget
+ *
+ * dbblue_autoprepare_memory_limit caps the memory all cached plans of a
+ * backend may hold.  A cached entry owns two memory contexts: the plan
+ * source's (with the stored query trees below it) and, once the plancache has
+ * built one, the generic plan's.  Their sizes are read from the allocation
+ * counters the memory contexts keep anyway -- no walking of blocks, no
+ * planning -- so measuring is nearly free.  It happens when an entry is
+ * built, and again after each reuse (when a generic plan may have appeared or
+ * been dropped).
+ *
+ * Over budget, the entry with the least value for its size is dropped.  The
+ * value is the one aprep_entry_score() gives (reuse rate times what a reuse
+ * saves); dividing by size means a huge, rarely reused plan goes before many
+ * small, frequently reused ones.  Sizes below APREP_DENSITY_UNIT_BYTES count
+ * as that size, so tiny entries are not favoured without bound.
+ * ---------------------------------------------------------------- */
+
+#define APREP_DENSITY_UNIT_BYTES	((double) 16384)
+
+static inline Size
+aprep_budget_bytes(void)
+{
+	return (Size) autoprepare_memory_limit * 1024;	/* 0 = no limit */
+}
+
+/* Memory held by a cached plan source and its generic plan, if any. */
+static Size
+aprep_measure_bytes(CachedPlanSource *ps)
+{
+	Size		bytes = MemoryContextMemAllocated(ps->context, true);
+
+	if (ps->gplan != NULL)
+		bytes += MemoryContextMemAllocated(ps->gplan->context, true);
+	return bytes;
+}
+
+/* Re-measure a promoted entry and keep the backend total in step. */
+static void
+aprep_refresh_bytes(AutoprepareEntry *entry)
+{
+	Size		now;
+
+	if (entry->plansource == NULL)
+		return;
+	now = aprep_measure_bytes(entry->plansource);
+	aprep_total_bytes += now;
+	aprep_total_bytes -= Min(entry->bytes, aprep_total_bytes);
+	entry->bytes = now;
+}
+
+/* Value per size; see the comment above. */
+static double
+aprep_entry_density(AutoprepareEntry *entry)
+{
+	double		units = Max(1.0, (double) entry->bytes / APREP_DENSITY_UNIT_BYTES);
+
+	return aprep_entry_score(entry) / units;
+}
+
+/*
+ * Turn a promoted entry into a declined one: free its plan, keep the entry as
+ * a marker so the shape is not built and cached again.  It stays in the fixed
+ * share, so aprep_num_fixed does not change.
+ */
+static void
+aprep_demote_to_declined(AutoprepareEntry *entry)
+{
+	Assert(entry->promoted);
+
+	aprep_total_bytes -= Min(entry->bytes, aprep_total_bytes);
+	entry->bytes = 0;
+	if (entry->plansource)
+		DropCachedPlan(entry->plansource);
+	entry->plansource = NULL;
+	if (entry->param_types)
+		pfree(entry->param_types);
+	entry->param_types = NULL;
+	entry->num_params = 0;
+	entry->promoted = false;
+	entry->declined = true;
+}
+
+/*
+ * Drop promoted entries until the backend is within its memory budget.
+ * 'keep' (may be NULL) is never dropped: it is the entry being built or used.
+ * Declined entries hold no plan and are left alone.  Call only where no entry
+ * is in use.
+ *
+ * An entry that is bigger than the whole budget by itself (its stored query
+ * plus the generic plan the plancache built later) can never fit, so it
+ * becomes a declined marker: simply removing it would let its next sighting
+ * promote it again, grow it again and evict it again.  Those go first, so
+ * smaller entries are not dropped for nothing.  Otherwise the entry with the
+ * least value per size is removed: it fits alone and only lost out to the
+ * others, so it may return later.
+ */
+static void
+aprep_enforce_memory_limit(AutoprepareEntry *keep)
+{
+	while (autoprepare_memory_limit > 0 &&
+		   aprep_total_bytes > aprep_budget_bytes())
+	{
+		HASH_SEQ_STATUS seq;
+		AutoprepareEntry *entry;
+		AutoprepareEntry *victim = NULL;
+		AutoprepareEntry *too_big = NULL;
+		double		victim_density = 0;
+
+		hash_seq_init(&seq, autoprepare_table);
+		while ((entry = (AutoprepareEntry *) hash_seq_search(&seq)) != NULL)
+		{
+			double		density;
+
+			if (entry == keep || !entry->promoted)
+				continue;
+			if (entry->bytes > aprep_budget_bytes())
+			{
+				too_big = entry;
+				hash_seq_term(&seq);
+				break;
+			}
+			density = aprep_entry_density(entry);
+			if (victim == NULL || density < victim_density)
+			{
+				victim = entry;
+				victim_density = density;
+			}
+		}
+		if (too_big != NULL)
+		{
+			aprep_demote_to_declined(too_big);
+			aprep_memory_evictions++;
+			continue;
+		}
+		if (victim == NULL)
+			return;				/* nothing left that we may drop */
+
+		aprep_remove_entry(victim);
+		aprep_memory_evictions++;
+	}
 }
 
 /*
@@ -1034,6 +1374,57 @@ AutoprepareNoteReuseTime(double plan_ms)
 		return;
 	entry->reuse_plan_total_ms += plan_ms;
 	entry->reuse_plans++;
+
+	/* a generic plan may just have been built (or dropped): re-measure */
+	if (autoprepare_memory_limit > 0)
+		aprep_refresh_bytes(entry);
+}
+
+
+/*
+ * aprep_reuse_saves_nothing
+ *		Does reusing this entry's plan save no planning time?
+ *
+ * Reuse costs GetCachedPlan() plus autoprepare's own shape check.  Two
+ * signs say it is not worth that:
+ *
+ *	- The plancache has built a custom plan for nearly every reuse
+ *	  (num_custom_plans against num_generic_plans).  A custom plan is a full
+ *	  planning run, so there is no saving at all, and the check is overhead.
+ *	  This is the exact signal; it is what happens when the generic plan is
+ *	  estimated much costlier than the custom ones.
+ *	- The measured average cost of a reuse (GetCachedPlan() plus the check,
+ *	  which is timed over the first reuses only) reaches the fastest normal
+ *	  planning time seen (plan_ms).  This also catches shapes so cheap to
+ *	  plan that the check alone costs as much as planning.  plan_ms is a minimum over the first sightings, which are often
+ *	  cold, so this test alone is too lenient to find the first case.
+ *
+ * Judged only once a shape has been reused APREP_USELESS_MIN_REUSES times:
+ * the plancache always builds custom plans for the first 5 reuses, whatever
+ * the costs.
+ */
+static bool
+aprep_reuse_saves_nothing(AutoprepareEntry *entry)
+{
+	CachedPlanSource *ps = entry->plansource;
+	int64		custom;
+	int64		total;
+
+	if (entry->reuse_plans < APREP_USELESS_MIN_REUSES || ps == NULL)
+		return false;
+
+	custom = ps->num_custom_plans;
+	total = custom + ps->num_generic_plans;
+	if (total > 0 && custom * 10 >= total * 9)
+		return true;
+
+	/* check_total_ms covers the first APREP_USELESS_MIN_REUSES reuses */
+	if (entry->plan_ms > 0 &&
+		entry->reuse_plan_total_ms / entry->reuse_plans +
+		entry->check_total_ms / APREP_USELESS_MIN_REUSES >= entry->plan_ms)
+		return true;
+
+	return false;
 }
 
 
@@ -1094,8 +1485,18 @@ aprep_promote(AutoprepareEntry *entry, Query *analyzed_query,
 	 * promoted/declined, after anything that can fail, so an error on the
 	 * way leaves it a consistent tracking entry.
 	 */
+	/*
+	 * A plan that alone exceeds the memory budget could only ever be built
+	 * and dropped again; decline it so the build is not repeated.  (Its
+	 * generic plan, built later, is not counted yet.)
+	 */
+	if (ps != NULL && autoprepare_memory_limit > 0 &&
+		aprep_measure_bytes(ps) > aprep_budget_bytes())
+		ps = NULL;
+
 	if (ps != NULL)
 	{
+		ps->keep_on_discard = true; /* survive DISCARD ALL (pool resets) */
 		SaveCachedPlan(ps); /* reparents the plan to CacheMemoryContext +
 							 * registers it for invalidation callbacks */
 		entry->plansource = ps;
@@ -1108,6 +1509,8 @@ aprep_promote(AutoprepareEntry *entry, Query *analyzed_query,
 		dlist_delete(&entry->lru_node);
 		aprep_num_fixed++;
 		aprep_promotions++;
+		aprep_refresh_bytes(entry);
+		aprep_enforce_memory_limit(entry);
 	}
 	else
 	{
@@ -1162,11 +1565,35 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 	/* The fingerprint is the queryId the core jumbler already computed. */
 	fp = (uint64) analyzed_query->queryId;
 	if (fp == UINT64CONST(0))
+	{
+		/*
+		 * Without a query id nothing can be cached.  compute_query_id = auto
+		 * is switched on for us (EnableQueryId), but an explicit "off" is not
+		 * overridden, and then autoprepare would silently do nothing.  Say so
+		 * once per backend, in the server log only: a message to the client
+		 * would reach every Odoo session.
+		 */
+		if (!aprep_warned_no_queryid && compute_query_id == COMPUTE_QUERY_ID_OFF)
+		{
+			aprep_warned_no_queryid = true;
+			ereport(LOG,
+					(errmsg("dbblue_autoprepare_enabled is on but compute_query_id is off, so no query is cached"),
+					 errhint("Set compute_query_id to auto or on.")));
+		}
 		return APREP_UNCACHEABLE;	/* query-id computation disabled */
+	}
 
 	if (autoprepare_table == NULL)
 		autoprepare_init();
 	aprep_clock++;
+
+	/*
+	 * A generic plan built since the last statement may have taken the
+	 * backend over its memory budget (entries are also checked when built).
+	 * Here no entry is in use, so dropping one is safe.
+	 */
+	if (autoprepare_memory_limit > 0 && aprep_total_bytes > aprep_budget_bytes())
+		aprep_enforce_memory_limit(NULL);
 
 	entry = (AutoprepareEntry *) hash_search(autoprepare_table, &fp,
 											 HASH_FIND, &found);
@@ -1182,7 +1609,7 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		 * lowest-value fixed entry instead.  Looping also shrinks the table
 		 * after the limit is lowered.  Safe here: no entry is in use.
 		 */
-		while (hash_get_num_entries(autoprepare_table) >= autoprepare_limit)
+		while (hash_get_num_entries(autoprepare_table) >= aprep_effective_limit())
 		{
 			if (!dlist_is_empty(&aprep_tracking_lru))
 			{
@@ -1207,11 +1634,14 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		entry->plansource = NULL;
 		entry->param_types = NULL;
 		entry->num_params = 0;
+		entry->bytes = 0;
 		entry->plan_ms = 0;
 		entry->normal_plan_total_ms = 0;
 		entry->normal_plans = 0;
 		entry->reuse_plan_total_ms = 0;
 		entry->reuse_plans = 0;
+		entry->check_total_ms = 0;
+		entry->retry_at = 0;
 		entry->build_ms = 0;
 		entry->reuse = 0;
 		entry->last_used = aprep_clock;
@@ -1230,8 +1660,36 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		Query	   *ipquery;
 		Oid		   *itypes = NULL;
 		int			inparams = 0;
+		instr_time	check_start;
+		instr_time	check_time;
+		bool		time_check;
 
 		entry->seen_count++;
+
+		/*
+		 * Reusing this plan has cost no less than planning afresh: give the
+		 * shape up (it stays as a declined marker) and plan this statement
+		 * normally.  Safe here: no entry is in use.
+		 */
+		if (aprep_reuse_saves_nothing(entry))
+		{
+			aprep_useless_demotions++;
+			aprep_demote_to_declined(entry);
+			entry->retry_at = aprep_clock + APREP_USELESS_RETRY_STATEMENTS;
+			aprep_note_fp = fp;		/* planned normally: time it */
+			return APREP_MISS;
+		}
+
+		/*
+		 * Time the shape check only while the entry is being judged (its first
+		 * APREP_USELESS_MIN_REUSES reuses): two clock reads cost more than
+		 * 1us each on some machines, too much to add to every cached
+		 * statement for good.
+		 */
+		time_check = (entry->reuse_plans < APREP_USELESS_MIN_REUSES);
+		INSTR_TIME_SET_ZERO(check_start);
+		if (time_check)
+			INSTR_TIME_SET_CURRENT(check_start);
 
 		/*
 		 * Comprehensive collision guard.  Our hash key is Query->queryId (the
@@ -1256,6 +1714,26 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 		if (ipquery == NULL ||
 			!equal(ipquery, entry->plansource->analyzed_parse_tree))
 		{
+			/*
+			 * Mismatch.  Normally that means two different queries share one
+			 * queryId, and the entry stays for the one it was built from.
+			 * But if the plan cache has marked the entry invalid, a table it
+			 * depends on was dropped, recreated or altered (a temp table
+			 * recreated per transaction, DROP/CREATE TABLE, ...), so the
+			 * cached tree points at objects that no longer exist and will
+			 * never match again.  Left alone it would fail this check, and
+			 * cost a full re-parameterization, on every statement for the
+			 * rest of the session.  Drop it and look the statement up again:
+			 * its earlier sightings are still in the sketch, so it is
+			 * promoted again at once from this query.
+			 */
+			if (!entry->plansource->is_valid)
+			{
+				aprep_stale_dropped++;
+				aprep_remove_entry(entry);
+				return AutoprepareConsult(analyzed_query, query_string,
+										  plansource_out, boundParams_out);
+			}
 			aprep_fallbacks++;
 			aprep_note_fp = fp;		/* planned normally: time it */
 			return APREP_MISS;	/* queryId collision -> plan normally */
@@ -1271,6 +1749,13 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 			return APREP_MISS;	/* divergence -> plan normally */
 		}
 
+		if (time_check)
+		{
+			INSTR_TIME_SET_CURRENT(check_time);
+			INSTR_TIME_SUBTRACT(check_time, check_start);
+			entry->check_total_ms += INSTR_TIME_GET_MILLISEC(check_time);
+		}
+
 		*plansource_out = entry->plansource;
 		*boundParams_out = boundParams;
 		aprep_hits++;
@@ -1282,6 +1767,17 @@ AutoprepareConsult(Query *analyzed_query, const char *query_string,
 	/* ---- known-uncacheable shape: never re-attempt the build ---- */
 	if (entry->declined)
 	{
+		/*
+		 * Given up as useless long enough ago: forget the marker and look the
+		 * statement up again.  Its earlier sightings are still in the sketch,
+		 * so it is promoted again at once if it qualifies, and judged afresh.
+		 */
+		if (entry->retry_at != 0 && aprep_clock >= entry->retry_at)
+		{
+			aprep_remove_entry(entry);
+			return AutoprepareConsult(analyzed_query, query_string,
+									  plansource_out, boundParams_out);
+		}
 		aprep_note_reuse(entry);	/* a build attempt saved */
 		aprep_note_fp = fp;		/* planned normally: time it */
 		return APREP_MISS;
@@ -1353,8 +1849,9 @@ assign_dbblue_autoprepare_enabled(bool newval, void *extra)
  * rather than any live memory accounting (so there is no ongoing runtime
  * cost -- this only runs when the GUC is actually set or reloaded):
  *
- *	- APREP_ASSUMED_BYTES_PER_SHAPE: real cached shapes measured on an Odoo
- *	  workload ranged from about 4kB to 64kB; we assume a conservative 32kB.
+ *	- APREP_ASSUMED_BYTES_PER_SHAPE: measured cached shapes range from about
+ *	  37kB (simple queries) to 200-320kB (6-11 way joins with many columns);
+ *	  we assume 128kB, a middle figure for Odoo-style queries.
  *	- APREP_MEM_SAFETY_FRACTION: of the RAM left after shared_buffers, the
  *	  fraction the worst case above may use, leaving the rest for work_mem,
  *	  OS cache, and everything else running on the box.
@@ -1363,7 +1860,7 @@ assign_dbblue_autoprepare_enabled(bool newval, void *extra)
  * net against an obviously dangerous value, not a precise budget.
  * ---------------------------------------------------------------- */
 
-#define APREP_ASSUMED_BYTES_PER_SHAPE	(32 * 1024)		/* 32kB */
+#define APREP_ASSUMED_BYTES_PER_SHAPE	(128 * 1024)	/* 128kB */
 #define APREP_MEM_SAFETY_FRACTION		0.10			/* 10% */
 
 /*
@@ -1394,44 +1891,86 @@ aprep_total_system_memory_bytes(void)
 }
 
 /*
+ * aprep_safe_limit
+ *		The largest per-backend limit whose worst case (every one of
+ *		max_connections backends filling its table with
+ *		APREP_ASSUMED_BYTES_PER_SHAPE-sized plans) stays within
+ *		APREP_MEM_SAFETY_FRACTION of the RAM left after shared_buffers.
+ *		Returns INT_MAX if system memory cannot be determined (fail open).
+ *		Also reports the figures used, for the error message.
+ */
+static int
+aprep_safe_limit(int64 *total_ram_out, double *sb_bytes_out)
+{
+	int64		total_ram = aprep_total_system_memory_bytes();
+	double		shared_buffers_bytes = (double) NBuffers * BLCKSZ;
+	double		usable_bytes;
+	int			safe_limit;
+
+	if (total_ram_out)
+		*total_ram_out = total_ram;
+	if (sb_bytes_out)
+		*sb_bytes_out = shared_buffers_bytes;
+
+	if (total_ram <= 0)
+		return INT_MAX;
+
+	usable_bytes = ((double) total_ram - shared_buffers_bytes) *
+		APREP_MEM_SAFETY_FRACTION;
+	if (usable_bytes < 0)
+		usable_bytes = 0;
+
+	safe_limit = (int) Min(usable_bytes /
+						   ((double) Max(MaxConnections, 1) *
+							APREP_ASSUMED_BYTES_PER_SHAPE),
+						   (double) INT_MAX);
+	return Max(safe_limit, 1);
+}
+
+/*
+ * aprep_effective_limit
+ *		The limit actually enforced: dbblue_autoprepare_limit, clamped to the
+ *		safe ceiling.  The check hook below cannot reject the compiled-in
+ *		default (that would be FATAL at startup), so the clamp is what makes
+ *		the safety net apply to the default and to values from before the
+ *		ceiling was known.  The ceiling depends only on settings fixed at
+ *		server start, so it is computed once per backend.
+ */
+static int
+aprep_effective_limit(void)
+{
+	static int	ceiling = 0;
+
+	if (ceiling == 0)
+		ceiling = aprep_safe_limit(NULL, NULL);
+	return Min(autoprepare_limit, ceiling);
+}
+
+/*
  * check_dbblue_autoprepare_limit
- *		Reject a limit whose worst case (every one of max_connections
- *		backends filling its table with APREP_ASSUMED_BYTES_PER_SHAPE-sized
- *		plans) would use more than APREP_MEM_SAFETY_FRACTION of the RAM left
- *		after shared_buffers.
+ *		Reject a limit above the safe ceiling.
  *
  * Only applied to values a user or the config file actually asked for
  * (never to the compiled-in boot_val: InitializeOneGUCOption() treats a
  * check-hook failure there as FATAL, since there is no prior good value to
- * fall back to -- see guc.c).  A config-file value that fails here is
- * logged and the GUC keeps its previous value, same as any other invalid
- * setting in postgresql.conf; it does not stop the server from starting.
+ * fall back to -- see guc.c; the default is clamped at use instead, see
+ * aprep_effective_limit()).  A config-file value that fails here is logged
+ * and the GUC keeps its previous value, same as any other invalid setting
+ * in postgresql.conf; it does not stop the server from starting.
  */
 bool
 check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 {
 	int64		total_ram;
 	double		shared_buffers_bytes;
-	double		usable_bytes;
 	int			safe_limit;
 
 	if (source <= PGC_S_DEFAULT)
 		return true;			/* never reject our own compiled-in default */
 
-	total_ram = aprep_total_system_memory_bytes();
+	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
 	if (total_ram <= 0)
 		return true;			/* can't tell on this platform: don't guess */
-
-	shared_buffers_bytes = (double) NBuffers * BLCKSZ;
-	usable_bytes = ((double) total_ram - shared_buffers_bytes) *
-		APREP_MEM_SAFETY_FRACTION;
-	if (usable_bytes < 0)
-		usable_bytes = 0;
-
-	safe_limit = (int) (usable_bytes /
-						((double) Max(MaxConnections, 1) *
-						 APREP_ASSUMED_BYTES_PER_SHAPE));
-	safe_limit = Max(safe_limit, 1);
 
 	if (*newval > safe_limit)
 	{
@@ -1449,6 +1988,40 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 	return true;
 }
 
+/*
+ * AutoprepareReportClamp
+ *		Log once, at postmaster startup, when the safe ceiling is below
+ *		dbblue_autoprepare_limit, so the limit actually in force is visible.
+ *
+ * aprep_effective_limit() clamps the limit to the ceiling without a word,
+ * because the check hook cannot reject the compiled-in default.  On a small
+ * host or one with a high max_connections the default of 256 is therefore
+ * cut down silently.  The ceiling depends only on settings fixed at server
+ * start (RAM, shared_buffers, max_connections), so one message from the
+ * postmaster, after shared memory is sized, is enough.  Nothing is logged
+ * when the limit fits or when system memory cannot be determined.
+ */
+void
+AutoprepareReportClamp(void)
+{
+	int64		total_ram;
+	double		shared_buffers_bytes;
+	int			safe_limit;
+
+	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
+	if (total_ram <= 0 || autoprepare_limit <= safe_limit)
+		return;
+
+	ereport(LOG,
+			(errmsg("\"dbblue_autoprepare_limit\" (%d) is capped to %d cached shapes per backend on this server",
+					autoprepare_limit, safe_limit),
+			 errdetail("The cap is 10%% of the RAM beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
+					   (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+					   MaxConnections,
+					   APREP_ASSUMED_BYTES_PER_SHAPE / 1024),
+			 errhint("Reduce \"max_connections\" to raise the cap, or set \"dbblue_autoprepare_limit\" to %d or less to silence this message.",
+					 safe_limit)));
+}
 
 /* ----------------------------------------------------------------
  *		introspection
@@ -1515,6 +2088,10 @@ typedef struct AprepMsgSummary
 	uint64		rejected_full;
 	uint64		tracking_evictions;
 	uint64		fixed_evictions;
+	uint64		cached_bytes;	/* memory held by all cached plans */
+	uint64		memory_evictions;	/* entries dropped for the memory budget */
+	uint64		stale_dropped;	/* entries dropped: their table changed */
+	uint64		useless_demotions;	/* given up: reuse saved no planning */
 } AprepMsgSummary;
 
 typedef struct AprepMsgShape
@@ -1535,6 +2112,7 @@ typedef struct AprepMsgShape
 								 * other fields above, this one can legitimately
 								 * be negative (a mature entry saving nothing),
 								 * so -1 cannot be used as its sentinel */
+	int64		plan_bytes;		/* memory held by the cached plan; -1: not promoted */
 	int32		query_len;		/* -1: no text; else text follows */
 } AprepMsgShape;
 
@@ -1652,7 +2230,7 @@ aprep_fill_summary(AprepMsgSummary *s)
 	memset(s, 0, sizeof(*s));
 	s->kind = APREP_MSG_SUMMARY;
 	s->enabled = autoprepare_enabled;
-	s->limit = autoprepare_limit;
+	s->limit = aprep_effective_limit();
 	s->fixed_cap = aprep_fixed_cap();
 	s->hits = aprep_hits;
 	s->fallbacks = aprep_fallbacks;
@@ -1661,6 +2239,10 @@ aprep_fill_summary(AprepMsgSummary *s)
 	s->rejected_full = aprep_rejected_full;
 	s->tracking_evictions = aprep_tracking_evictions;
 	s->fixed_evictions = aprep_fixed_evictions;
+	s->cached_bytes = aprep_total_bytes;
+	s->memory_evictions = aprep_memory_evictions;
+	s->stale_dropped = aprep_stale_dropped;
+	s->useless_demotions = aprep_useless_demotions;
 
 	if (autoprepare_table == NULL)
 		return;
@@ -1745,6 +2327,7 @@ aprep_emit_report(bool want_shapes, AprepEmitFn emit, void *arg)
 			}
 			hdr.score = (entry->promoted || entry->declined) ?
 				aprep_entry_score(entry) : NAN;
+			hdr.plan_bytes = entry->promoted ? (int64) entry->bytes : -1;
 			hdr.query_len = (qs != NULL) ? (int32) strlen(qs) : -1;
 
 			resetStringInfo(&buf);
@@ -1792,8 +2375,8 @@ aprep_consume(void *arg, const void *data, Size len)
 		case APREP_MSG_SUMMARY:
 			{
 				AprepMsgSummary s;
-				Datum		values[15];
-				bool		nulls[15] = {0};
+				Datum		values[18];
+				bool		nulls[18] = {0};
 
 				if (len != sizeof(s))
 					return false;
@@ -1816,6 +2399,9 @@ aprep_consume(void *arg, const void *data, Size len)
 				values[12] = Int64GetDatum((int64) s.rejected_full);
 				values[13] = Int64GetDatum((int64) s.tracking_evictions);
 				values[14] = Int64GetDatum((int64) s.fixed_evictions);
+				values[15] = Int64GetDatum((int64) s.cached_bytes);
+				values[16] = Int64GetDatum((int64) s.memory_evictions);
+				values[17] = Int64GetDatum((int64) s.stale_dropped);
 				tuplestore_putvalues(c->rsinfo->setResult, c->rsinfo->setDesc,
 									 values, nulls);
 				return true;
@@ -1824,8 +2410,8 @@ aprep_consume(void *arg, const void *data, Size len)
 		case APREP_MSG_SHAPE:
 			{
 				AprepMsgShape h;
-				Datum		values[14];
-				bool		nulls[14] = {0};
+				Datum		values[15];
+				bool		nulls[15] = {0};
 
 				if (len < sizeof(h))
 					return false;
@@ -1878,6 +2464,10 @@ aprep_consume(void *arg, const void *data, Size len)
 																		  h.query_len));
 				else
 					nulls[13] = true;
+				if (h.plan_bytes >= 0)
+					values[14] = Int64GetDatum(h.plan_bytes);
+				else
+					nulls[14] = true;
 				tuplestore_putvalues(c->rsinfo->setResult, c->rsinfo->setDesc,
 									 values, nulls);
 				return true;
@@ -2393,7 +2983,7 @@ ProcessLogAutoprepareShapesInterrupt(void)
 						s.enabled ? "on" : "off",
 						(long long) s.promoted, (long long) s.tracking,
 						(long long) s.declined),
-				 errdetail("At most %d promoted or declined entries.  Since backend start: %llu hits, %llu reuse fallbacks, %llu promotions, %llu declines, %llu tracking entries evicted, %llu cached entries evicted, %llu statements not tracked because the limit was reached.",
+				 errdetail("At most %d promoted or declined entries.  Since backend start: %llu hits, %llu reuse fallbacks, %llu promotions, %llu declines, %llu tracking entries evicted, %llu cached entries evicted, %llu statements not tracked because the limit was reached, %llu shapes given up because reusing the plan saved no planning.",
 						   s.fixed_cap,
 						   (unsigned long long) s.hits,
 						   (unsigned long long) s.fallbacks,
@@ -2401,7 +2991,8 @@ ProcessLogAutoprepareShapesInterrupt(void)
 						   (unsigned long long) s.declines,
 						   (unsigned long long) s.tracking_evictions,
 						   (unsigned long long) s.fixed_evictions,
-						   (unsigned long long) s.rejected_full)));
+						   (unsigned long long) s.rejected_full,
+						   (unsigned long long) s.useless_demotions)));
 
 		if (autoprepare_table != NULL)
 		{

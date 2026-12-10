@@ -488,6 +488,22 @@ PostgreSQL documentation
       </listitem>
      </varlistentry>
 
+     <varlistentry id="app-initdb-option-huge-pages">
+      <term><option>--huge-pages=<replaceable class="parameter">mode</replaceable></option></term>
+      <listitem>
+       <para>
+        Whether to reserve Linux huge pages for the new cluster's shared
+        memory, with <command>sudo</command> and
+        <xref linkend="app-dbblue-hugepages"/>.
+        <literal>ask</literal>, the default, asks on a terminal and otherwise
+        takes the answer as no; <literal>apply</literal> reserves them without
+        asking; <literal>skip</literal> makes no offer and leaves
+        <filename>postgresql.conf</filename> as it is.
+        See <xref linkend="app-initdb-huge-pages"/>.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="app-initdb-option-no-auto-tune">
       <term><option>--no-auto-tune</option></term>
       <listitem>
@@ -919,12 +935,96 @@ auto-tune: probing "shared_buffers" = 7680MB ... ok
     with different memory or CPUs, adjust the settings by hand.
    </para>
   </refsect2>
+
+  <refsect2 id="app-initdb-huge-pages" xreflabel="Huge Pages">
+   <title>Huge Pages</title>
+
+   <para>
+    On Linux, once the new cluster is complete,
+    <productname>DBblue</productname>'s <command>initdb</command> asks it how
+    many huge pages its shared memory needs
+    (<xref linkend="guc-shared-memory-size-in-huge-pages"/>, with every
+    setting the cluster was given) and offers to reserve them.  Huge pages
+    save the memory that page tables take for every connection, about 2 MB
+    per GB of shared memory.  Reserving them changes kernel settings, which
+    takes root, and <command>initdb</command> never has root, so the offer
+    runs <literal>sudo dbblue_hugepages apply</literal>; see
+    <xref linkend="app-dbblue-hugepages"/>.
+   </para>
+
+   <para>
+    No offer is made, and <filename>postgresql.conf</filename> is left as it
+    is, with <option>--huge-pages=skip</option>; when
+    <varname>huge_pages</varname> or <varname>huge_page_size</varname> is
+    given with <option>-c</option>; when the kernel has no huge pages, or
+    <application>dbblue_hugepages</application> is not installed next to
+    <command>initdb</command>; and when the shared memory is under 4 GB,
+    too little for the saving to be worth locking memory away for.
+    Otherwise <command>initdb</command> says what the cluster could use, and:
+    <itemizedlist>
+     <listitem>
+      <para>
+       with <option>--huge-pages=ask</option>, the default, on a terminal
+       (standard input and output both), asks
+       <literal>Reserve them now with sudo? [y/N]</literal>.  Only an answer
+       starting with <literal>y</literal> or <literal>Y</literal> means yes.
+      </para>
+     </listitem>
+     <listitem>
+      <para>
+       with <option>--huge-pages=ask</option> and no terminal, as in a script,
+       takes the answer as no.
+      </para>
+     </listitem>
+     <listitem>
+      <para>
+       with <option>--huge-pages=apply</option>, runs
+       <command>sudo</command> without asking.  Without a terminal it uses
+       <literal>sudo -n</literal>, which fails at once instead of waiting for
+       a password nobody can type.
+      </para>
+     </listitem>
+    </itemizedlist>
+   </para>
+
+   <para>
+    When the pages are reserved, <xref linkend="guc-huge-pages"/> stays at
+    <literal>try</literal> and the server uses them from its first start.
+    When they are not, because the offer was declined or went unanswered, or
+    because <command>sudo</command> or the helper failed (most often because
+    the total would pass the helper's limit on RAM), <command>initdb</command>
+    sets <varname>huge_pages</varname> to <literal>off</literal> in
+    <filename>postgresql.conf</filename>, and prints the command that reserves
+    them later:
+<screen>
+huge pages: this server can use 2 MB huge pages: 3960 pages (7.7 GB).
+            They save up to 15 MB of RAM per connection. Reserving them needs root.
+Reserve them now with sudo? [y/N]: n
+huge pages: skipped, using normal 4 kB pages ("huge_pages = off" in postgresql.conf).
+            To turn them on later, set "huge_pages = try" there and run:
+            sudo /opt/dbblue/19/bin/dbblue_hugepages apply -D /var/lib/dbblue/data
+</screen>
+    The kernel's pool of huge pages is shared by the whole machine.  Left at
+    <literal>try</literal>, a cluster without a reservation would take pages
+    reserved for another cluster whenever it started first.  Nothing in this
+    step makes <command>initdb</command> fail.
+   </para>
+
+   <para>
+    The <productname>DBblue</productname> package's
+    <command>dbblue-createcluster</command>, which also creates the cluster
+    made at installation, runs <command>initdb</command> with
+    <option>--huge-pages=skip</option>: it runs as root, and reserves the pages
+    itself.
+   </para>
+  </refsect2>
  </refsect1>
 
  <refsect1>
   <title>See Also</title>
 
   <simplelist type="inline">
+   <member><xref linkend="app-dbblue-hugepages"/></member>
    <member><xref linkend="app-pg-ctl"/></member>
    <member><xref linkend="app-postgres"/></member>
    <member><xref linkend="auth-pg-hba-conf"/></member>
