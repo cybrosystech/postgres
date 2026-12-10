@@ -381,6 +381,7 @@ deletes data it cannot prove is its own.
 |---|---|
 | `<data directory>_standby/` | The standby's data directory (default location) |
 | `<data directory>_standby.building` | Marker while a build is in progress |
+| `<data directory>_standby.kept` | Marker for a standby kept because it holds changes the primary lacks (after a restore); see Known limitations |
 | `<data directory>/dbblue_standby.port` | The standby's port, present while it accepts connections |
 | `<data directory>/dbblue_standby.dir` | Which directory holds the current standby |
 | `<data directory>/dbblue_standby.slot` | Which directory the `dbblue_standby` slot was made for |
@@ -412,19 +413,27 @@ deletes data it cannot prove is its own.
   manager's stop timeout (120 s in `dbblue@.service`), and the server is then killed:
   nothing committed is lost, but the next start runs crash recovery and finishes the
   delete. Avoid stopping the server until the log shows the standby being built again.
-- **Restoring the primary from a physical backup deletes the standby.** A base backup
-  (`pg_basebackup`, pgBackRest, Barman) does not contain replication slots. A primary
-  restored from one is still recognised by its standby, but has no `dbblue_standby` slot,
-  so within seconds of its start the worker stops the standby and deletes it to build a
-  new one (`replication slot "dbblue_standby" does not exist, rebuilding the standby` in
-  the log). If the standby outlived the damage to the primary, it holds everything up to
-  that moment, newer than the backup, and that is lost. **Before starting a primary
-  restored from a physical backup:**
-  - if you need the newer data, do not start the restored primary: promote the standby
-    (`pg_ctl promote -D <standby directory>`) and point Odoo's `db_port` at its port;
-  - otherwise, stop the standby and move its directory aside
-    (`pg_ctl stop -D <standby directory>`, then `mv <standby directory>
-    <standby directory>.old`); a new standby is built when the primary starts.
+- **Restoring the primary from a physical backup keeps the standby, stopped.** A base
+  backup (`pg_basebackup`, pgBackRest, Barman) does not contain replication slots, so a
+  primary restored from one has no `dbblue_standby` slot, and its standby can no longer
+  stream. Before rebuilding it, the worker compares how far the standby had replayed
+  (its `pg_control`) with the restored primary's WAL and timeline history. If the
+  standby holds changes the primary does not have, as after a restore to a point older
+  than its data, it is stopped and kept, never deleted: the log says `the standby in
+  "…" holds changes this server does not have, so it is stopped and kept, not
+  rebuilt`, Odoo's replica port file is removed, and a `<standby directory>.kept` file
+  is written next to it so the decision survives restarts. The same applies to a restore
+  from a file-system snapshot, which brings the slot back with it. Then decide:
+  - if you need the newer data, stop the restored primary, start the standby
+    (`pg_ctl start -D <standby directory>`) and promote it
+    (`pg_ctl promote -D <standby directory>`), and point Odoo's `db_port` at its port;
+  - if the restore was meant (for example to undo a bad module upgrade), remove the
+    contents of the standby directory and `<standby directory>.kept`; a new standby is
+    built from the restored primary within seconds.
+
+  A standby that is merely behind (its slot was dropped by hand, by
+  `dbblue_create_standby = off`, or invalidated) holds nothing the primary lacks, and is
+  rebuilt as before.
 
   DBblue's own backups are `pg_dump` files restored with `pg_restore`, which does not
   affect the standby.

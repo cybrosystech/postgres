@@ -40,9 +40,11 @@
  * standby is still usable: if our replication slot has been invalidated or
  * is gone, the standby can never catch up and is rebuilt; if the directory holds a
  * promoted copy of us or a different cluster altogether, it is left alone,
- * and neither started nor reported.  The standby is shut down along with the
- * primary, cleanly, and started again when the primary returns; see
- * stop_standby_at_shutdown().
+ * and neither started nor reported.  Nor is a standby that holds changes we
+ * do not have, as after we were restored from a backup older than its data:
+ * it is stopped and kept for the operator; see standby_lead().  The standby
+ * is shut down along with the primary, cleanly, and started again when the
+ * primary returns; see stop_standby_at_shutdown().
  *
  * Set to paused, the worker stops the standby but keeps its slot, so that it
  * resumes streaming when turned on again -- keeping the WAL, but not the
@@ -87,6 +89,7 @@
 #include <unistd.h>
 
 #include "access/parallel.h"
+#include "access/timeline.h"
 #include "access/twophase.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -256,6 +259,24 @@ typedef enum
 								 * directory; only vet_existing_standby()
 								 * tells, standby_slot_state() never does */
 } StandbySlotState;
+
+/*
+ * Whether a standby of ours holds WAL that we do not; see standby_lead().
+ */
+typedef enum
+{
+	STANDBY_LEAD_NONE,			/* all it holds, we hold too */
+	STANDBY_LEAD_AHEAD,			/* it holds WAL we do not have */
+	STANDBY_LEAD_UNKNOWN,		/* its pg_control cannot be read */
+} StandbyLead;
+
+/* Whether a standby has been kept for the operator; see standby_kept(). */
+typedef enum
+{
+	STANDBY_KEPT_NO,			/* no "<dir>.kept" marker */
+	STANDBY_KEPT_YES,			/* the marker is there */
+	STANDBY_KEPT_UNKNOWN,		/* cannot tell; standby_kept() has said why */
+} StandbyKept;
 
 /* What an existing standby directory holds; see standby_identity(). */
 typedef enum
@@ -639,6 +660,8 @@ standby_dir_is_empty(const char *dir, bool *empty)
 	return true;
 }
 
+static bool write_marker_file(const char *path, const char *dir);
+
 /*
  * standby_build_marker_path
  *		"<dir>.building", palloc'd; see mark_standby_build().
@@ -674,6 +697,22 @@ static bool
 mark_standby_build(const char *dir)
 {
 	char	   *path = standby_build_marker_path(dir);
+	bool		ok;
+
+	ok = write_marker_file(path, dir);
+	pfree(path);
+	return ok;
+}
+
+/*
+ * write_marker_file
+ *		Create the file path, next to the standby directory dir, durably,
+ *		holding our data directory.  Reports a WARNING and returns false if
+ *		that cannot be done.
+ */
+static bool
+write_marker_file(const char *path, const char *dir)
+{
 	char	   *contents = psprintf("%s\n", DataDir);
 	char		parent[MAXPGPATH];
 	int			fd;
@@ -697,17 +736,15 @@ mark_standby_build(const char *dir)
 				(errcode_for_file_access(),
 				 errmsg("dbblue create standby: could not create \"%s\": %m",
 						path)));
-		pfree(path);
 		return false;
 	}
 
-	/* it must outlive a crash that the partial copy outlives */
+	/* it must outlive a crash that what it marks outlives */
 	strlcpy(parent, dir, sizeof(parent));
 	get_parent_directory(parent);
 	ok = (fsync_fname_ext(path, false, false, WARNING) == 0 &&
 		  fsync_fname_ext(parent, true, false, WARNING) == 0);
 
-	pfree(path);
 	return ok;
 }
 
@@ -769,6 +806,78 @@ standby_build_interrupted(const char *dir)
 	result = (owner[0] == '\0' || same_directory(owner, DataDir));
 	pfree(owner);
 	return result;
+}
+
+/*
+ * standby_kept_marker_path
+ *		"<dir>.kept", palloc'd; see keep_standby_ahead().
+ */
+static char *
+standby_kept_marker_path(const char *dir)
+{
+	return psprintf("%s.kept", dir);
+}
+
+/*
+ * standby_kept
+ *		Has the standby in dir been kept for the operator, as it held changes
+ *		that we did not?  See keep_standby_ahead().
+ *
+ * Whoever wrote the marker, it is heeded: a standby kept as the last copy of
+ * some data is not ours to delete on another server's word either.
+ *
+ * Only a marker known to be missing lets the standby be used, or rebuilt.
+ * One that cannot be looked for -- the directory holding it unreadable to
+ * us, an I/O error -- may well be there, and the standby is then neither
+ * started, rebuilt nor deleted, as if it were, until it can be looked for
+ * again; one already running is still watched, see watch_running_standby().
+ * That is reported here, with the error, as STANDBY_KEPT_UNKNOWN, for the
+ * caller not to blame a restore that may never have happened.
+ */
+static StandbyKept
+standby_kept(const char *dir)
+{
+	char	   *path = standby_kept_marker_path(dir);
+	struct stat st;
+	StandbyKept result;
+
+	if (stat(path, &st) == 0)
+		result = STANDBY_KEPT_YES;
+	else if (errno == ENOENT)
+		result = STANDBY_KEPT_NO;
+	else
+	{
+		ereport(WARNING,
+				(errcode_for_file_access(),
+				 errmsg("dbblue create standby: could not check for \"%s\": %m",
+						path),
+				 errdetail("That file, if it is there, marks the standby in \"%s\" as holding changes this server does not have. Until it can be checked, the standby is neither started, rebuilt nor deleted; one already running goes on being watched.",
+						   dir),
+				 errhint("Check that the server can read the directory holding \"%s\".",
+						 path)));
+		result = STANDBY_KEPT_UNKNOWN;
+	}
+	pfree(path);
+	return result;
+}
+
+/*
+ * unmark_standby_kept
+ *		Remove the marker of keep_standby_ahead(), if there is one, once the
+ *		standby it marks is gone.  Reports a WARNING and returns false if that
+ *		cannot be done.
+ */
+static bool
+unmark_standby_kept(const char *dir)
+{
+	char	   *path = standby_kept_marker_path(dir);
+	struct stat st;
+	bool		ok = true;
+
+	if (stat(path, &st) == 0)
+		ok = (durable_unlink(path, WARNING) == 0);
+	pfree(path);
+	return ok;
 }
 
 /*
@@ -4321,6 +4430,120 @@ retire_previous_standby(const char *dir)
 }
 
 /*
+ * standby_lead
+ *		Does the standby in dir hold WAL that we do not have?  Sets *their_lsn
+ *		and *their_tli to how far, and on which timeline, it had replayed, and
+ *		*our_lsn and *our_tli to how far we have flushed, and on which.
+ *
+ * It does after we were restored from a physical backup, with or without
+ * the WAL archived since, to a point older than what it had replayed: its
+ * data is then newer than ours, and may be the only copy of what was written
+ * since that point.  Nothing else tells: such a backup holds no replication
+ * slot, as pg_basebackup and the backup tools copy none, so ours is gone,
+ * just as when it was dropped by hand or by dbblue_create_standby = off, and
+ * the standby can no longer stream either way.  But then the standby holds
+ * nothing we lack, and is rebuilt; this one must not be.
+ *
+ * It holds WAL we lack if the timeline it replayed on is not in our history,
+ * or if it replayed past where that timeline ends for us: where we switched
+ * from it, or for our own timeline how far we have flushed.  A restore to a
+ * point in time switches timeline where its recovery ends, so the standby
+ * replayed past our switch point; one that only replays the WAL the backup
+ * holds stays on its timeline, and we have flushed less than the standby
+ * replayed -- until we write more, so the answer must be kept; see
+ * keep_standby_ahead().
+ *
+ * How far it replayed is read from its pg_control, which it rewrites as it
+ * goes: its minimum recovery point, which a standby moves up to its replay
+ * position whenever it writes out a changed page, as its shutdown does, or
+ * else its latest restartpoint.  For a running standby that is how far it
+ * had replayed at least; WAL received but not yet replayed is not counted.
+ */
+static StandbyLead
+standby_lead(const char *dir, XLogRecPtr *their_lsn, TimeLineID *their_tli,
+			 XLogRecPtr *our_lsn, TimeLineID *our_tli)
+{
+	ControlFileData control;
+	List	   *history;
+	ListCell   *lc;
+	bool		found = false;
+	XLogRecPtr	end = InvalidXLogRecPtr;
+
+	if (!read_control_file(dir, &control))
+		return STANDBY_LEAD_UNKNOWN;
+
+	if (control.minRecoveryPoint > control.checkPoint &&
+		control.minRecoveryPointTLI != 0)
+	{
+		*their_lsn = control.minRecoveryPoint;
+		*their_tli = control.minRecoveryPointTLI;
+	}
+	else
+	{
+		*their_lsn = control.checkPoint;
+		*their_tli = control.checkPointCopy.ThisTimeLineID;
+	}
+
+	*our_lsn = GetFlushRecPtr(our_tli);
+
+	history = readTimeLineHistory(*our_tli);
+	foreach(lc, history)
+	{
+		TimeLineHistoryEntry *tle = (TimeLineHistoryEntry *) lfirst(lc);
+
+		if (tle->tli == *their_tli)
+		{
+			found = true;
+			end = (tle->tli == *our_tli) ? *our_lsn : tle->end;
+			break;
+		}
+	}
+	list_free_deep(history);
+
+	if (!found || *their_lsn > end)
+		return STANDBY_LEAD_AHEAD;
+	return STANDBY_LEAD_NONE;
+}
+
+/*
+ * keep_standby_ahead
+ *		Stop the standby in dir, which holds WAL we do not have, and keep it
+ *		for the operator: neither started, reported, nor deleted, until
+ *		whoever restored us has decided which copy to go on with.
+ *
+ * Kept for good, by "<dir>.kept", next to it: once we have written more WAL
+ * than it replayed, on the same timeline, nothing would tell any more, and
+ * the next check would take it for one that is merely behind.  The marker
+ * goes once the operator has removed it, or the standby's files, which have
+ * a new standby built; see run_standby_tick().
+ *
+ * Returns false if it could not be stopped or marked: then it is not deleted
+ * either, and the next tick tries again.
+ */
+static bool
+keep_standby_ahead(const char *dir, const char *logfile,
+				   XLogRecPtr their_lsn, TimeLineID their_tli,
+				   XLogRecPtr our_lsn, TimeLineID our_tli)
+{
+	char	   *marker = standby_kept_marker_path(dir);
+	bool		ok;
+
+	forget_standby_port();
+	ok = stop_standby(dir, logfile) && write_marker_file(marker, dir);
+
+	ereport(WARNING,
+			(errmsg("dbblue create standby: the standby in \"%s\" holds changes this server does not have, so it is stopped and kept, not rebuilt",
+					dir),
+			 errdetail("It had replayed up to %X/%08X on timeline %u; this server has flushed up to %X/%08X on timeline %u, and its history does not reach that far. This server was most likely restored from a backup older than the standby's data.",
+					   LSN_FORMAT_ARGS(their_lsn), their_tli,
+					   LSN_FORMAT_ARGS(our_lsn), our_tli),
+			 errhint("If this server was restored by mistake, stop it, then start the standby with \"pg_ctl -D %s start\" and promote it with \"pg_ctl -D %s promote\". If the restore was meant, remove the contents of \"%s\" and the file \"%s\" to have a new standby built.",
+					 dir, dir, dir, marker)));
+	pfree(marker);
+	return ok;
+}
+
+/*
  * vet_existing_standby
  *		Check that the cluster in dir is a standby we can keep using.
  *
@@ -4337,7 +4560,10 @@ retire_previous_standby(const char *dir)
  * by hand, or with the rest of a data directory restored from a backup, and
  * the standby, whose primary_slot_name still names it, can never connect;
  * nor is there anything left to keep the WAL it would need to catch up.
- * Everything it holds is also here, so nothing is lost by building it again.
+ * Everything it holds is then also here, so nothing is lost by building it
+ * again -- but not when we were restored from a backup older than its data,
+ * which also leaves us without the slot: that standby is stopped and kept
+ * instead, as is one whose slot is still there; see standby_lead().
  * Unless it cannot be built again, as max_slot_wal_keep_size is -1: it is
  * then only stopped, and kept until a limit is set.
  *
@@ -4463,6 +4689,30 @@ vet_existing_standby(const char *dir, const char *logfile)
 			return false;
 	}
 
+	/* kept earlier as holding changes we lack; see keep_standby_ahead() */
+	switch (standby_kept(dir))
+	{
+		case STANDBY_KEPT_NO:
+			break;
+		case STANDBY_KEPT_YES:
+			{
+				char	   *marker = standby_kept_marker_path(dir);
+
+				forget_standby_port();
+				ereport(WARNING,
+						(errmsg("dbblue create standby: the standby in \"%s\" is kept, as it held changes this server did not have, and is neither started nor rebuilt",
+								dir),
+						 errhint("Remove the contents of \"%s\" and the file \"%s\" to have a new standby built.",
+								 dir, marker)));
+				pfree(marker);
+			}
+			return false;
+		case STANDBY_KEPT_UNKNOWN:
+			/* standby_kept() has said why; left alone as if kept */
+			forget_standby_port();
+			return false;
+	}
+
 	slot_state = standby_slot_state();
 	if (slot_state == STANDBY_SLOT_IDLE || slot_state == STANDBY_SLOT_ACTIVE)
 	{
@@ -4472,6 +4722,28 @@ vet_existing_standby(const char *dir, const char *logfile)
 		{
 			if (slot_owner)
 				pfree(slot_owner);
+
+			/*
+			 * A slot that came back with the rest of a copy of us -- a file
+			 * system snapshot, say -- is there, but it cannot serve a standby
+			 * that replayed past where we are, which would meanwhile serve
+			 * Odoo data we do not have.  One that streams is not ahead.
+			 */
+			if (slot_state == STANDBY_SLOT_IDLE)
+			{
+				XLogRecPtr	their_lsn,
+							our_lsn;
+				TimeLineID	their_tli,
+							our_tli;
+
+				if (standby_lead(dir, &their_lsn, &their_tli,
+								 &our_lsn, &our_tli) == STANDBY_LEAD_AHEAD)
+				{
+					(void) keep_standby_ahead(dir, logfile, their_lsn,
+											  their_tli, our_lsn, our_tli);
+					return false;
+				}
+			}
 			return true;
 		}
 
@@ -4492,6 +4764,42 @@ vet_existing_standby(const char *dir, const char *logfile)
 
 	/* it cannot stream from us any more, so none is to read from it */
 	forget_standby_port();
+
+	/*
+	 * Nor is it deleted, nor kept merely until a limit is set, if it holds
+	 * changes we do not: we were restored from a backup older than its data.
+	 * Stopped first, so that its pg_control tells how far it replayed.
+	 */
+	{
+		XLogRecPtr	their_lsn,
+					our_lsn;
+		TimeLineID	their_tli,
+					our_tli;
+
+		if (!stop_standby(dir, logfile))
+		{
+			if (slot_owner)
+				pfree(slot_owner);
+			return false;
+		}
+
+		switch (standby_lead(dir, &their_lsn, &their_tli, &our_lsn, &our_tli))
+		{
+			case STANDBY_LEAD_NONE:
+				break;
+			case STANDBY_LEAD_AHEAD:
+				(void) keep_standby_ahead(dir, logfile, their_lsn, their_tli,
+										  our_lsn, our_tli);
+				if (slot_owner)
+					pfree(slot_owner);
+				return false;
+			case STANDBY_LEAD_UNKNOWN:
+				/* read_control_file() has said why; not deleted unseen */
+				if (slot_owner)
+					pfree(slot_owner);
+				return false;
+		}
+	}
 
 	/*
 	 * Nor could a new one be built while slots may hold back WAL without
@@ -4565,7 +4873,7 @@ vet_existing_standby(const char *dir, const char *logfile)
 			}
 			break;
 		case STANDBY_SLOT_ABSENT:
-			ereport(LOG,
+			ereport(WARNING,
 					(errmsg("dbblue create standby: replication slot \"%s\" does not exist, rebuilding the standby in \"%s\"",
 							DBBLUE_STANDBY_SLOT, dir),
 					 errdetail("The standby streams through that slot, and cannot connect without it.")));
@@ -5306,6 +5614,14 @@ run_standby_tick(bool *watched)
 		 * can stream through; see vet_existing_standby().
 		 */
 		if (!record_standby_slot_owner(dir))
+		{
+			pfree(logfile);
+			pfree(dir);
+			return false;
+		}
+
+		/* the standby that was kept there is gone; see keep_standby_ahead() */
+		if (!unmark_standby_kept(dir))
 		{
 			pfree(logfile);
 			pfree(dir);
