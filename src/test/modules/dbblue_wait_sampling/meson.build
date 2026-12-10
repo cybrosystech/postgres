@@ -18,6 +18,7 @@ tests += {
       't/007_table_privileges.pl',
       't/008_retention.pl',
       't/009_history_intervals.pl',
+      't/010_database_role_setting.pl',
     ],
   },
 }

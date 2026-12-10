@@ -42,6 +42,7 @@
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
@@ -452,6 +453,20 @@ WaitSamplerMain(Datum main_arg)
 													 NULL, 0);
 
 				/*
+				 * Undo any database-level "role" setting before anything else.
+				 * Connecting applies ALTER DATABASE ... SET role = 'x' (which
+				 * the database owner may issue) to this session: the current
+				 * user becomes x while the session user stays the bootstrap
+				 * superuser.  Everything below would then run as x, creating
+				 * x-owned objects, and any code x attaches to them could SET
+				 * ROLE back to the superuser.  "none" makes the current user
+				 * the session user again, and PGC_S_SESSION outranks the
+				 * database setting.  Nothing that could run attacker-controlled
+				 * code (SPI, DDL, DML) has run yet.
+				 */
+				SetConfigOption("role", "none", PGC_SUSET, PGC_S_SESSION);
+
+				/*
 				 * This worker connects as a superuser and runs DDL/DML in a user
 				 * database, so pin its search_path to the system catalogs before
 				 * it does anything.  Every object it names is schema-qualified
@@ -691,7 +706,12 @@ ws_register_wait_event(void)
 static void
 ws_verify_self_owned_schema(void)
 {
-	Oid			me = GetUserId();
+	/*
+	 * A fixed identity, not GetUserId(): the current user can be changed by a
+	 * database-level "role" setting, which would let the database owner's own
+	 * objects pass as "ours".  The worker is always the bootstrap superuser.
+	 */
+	Oid			me = BOOTSTRAP_SUPERUSERID;
 	Oid			owner;
 	bool		isnull;
 
@@ -724,7 +744,8 @@ ws_verify_self_owned_schema(void)
 static void
 ws_verify_self_owned_table(const char *relname)
 {
-	Oid			me = GetUserId();
+	/* Fixed identity, not GetUserId(); see ws_verify_self_owned_schema(). */
+	Oid			me = BOOTSTRAP_SUPERUSERID;
 	Oid			argtype = TEXTOID;
 	Datum		arg = CStringGetTextDatum(relname);
 	char		relkind;
