@@ -247,6 +247,12 @@ static OverBudgetSet over_now;
  */
 static OverBudgetSet partitioned_warned;
 
+/*
+ * Names found in the list that resolve to a table already listed earlier
+ * ("small" and "public.small").  Likewise warned about once.
+ */
+static OverBudgetSet duplicate_warned;
+
 static bool
 OverBudgetContains(const OverBudgetSet *set, const char *name)
 {
@@ -1000,6 +1006,37 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
                 strlcpy(partitioned_warned.names[partitioned_warned.n++],
                         table_name, PIN_NAME_LEN);
             continue;
+        }
+
+        /*
+         * The same table listed twice (say "small" and "public.small") must
+         * count once.  The cache measurement finds a table by its file number
+         * and gives the buffer count to the first entry only, so a second
+         * entry would always look 0% cached and be prewarmed on every cycle,
+         * and its size would be charged to the budget a second time.  Keep
+         * the first, warn once.
+         */
+        {
+            int         j;
+
+            for (j = 0; j < nentries; j++)
+                if (entries[j].relid == relid)
+                    break;
+            if (j < nentries)
+            {
+                bool        seen = OverBudgetContains(&duplicate_warned,
+                                                      table_name);
+
+                elog(seen ? DEBUG1 : WARNING,
+                     "db_blue pinner: \"%s\" is listed more than once in "
+                     "dbblue_pinned_tables (it is the same table as the "
+                     "earlier entry \"%s\"); only the first entry is used",
+                     table_name, entries[j].table_name);
+                if (!seen && duplicate_warned.n < MAX_PIN_ENTRIES)
+                    strlcpy(duplicate_warned.names[duplicate_warned.n++],
+                            table_name, PIN_NAME_LEN);
+                continue;
+            }
         }
 
         e = &entries[nentries];
