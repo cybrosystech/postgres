@@ -241,6 +241,12 @@ typedef struct OverBudgetSet
 static OverBudgetSet over_last;
 static OverBudgetSet over_now;
 
+/*
+ * Partitioned tables found in the list.  They hold no data themselves, so
+ * the pinner skips them; each is warned about once, not on every cycle.
+ */
+static OverBudgetSet partitioned_warned;
+
 static bool
 OverBudgetContains(const OverBudgetSet *set, const char *name)
 {
@@ -971,6 +977,28 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
                  "db_blue pinner: table \"%s\" not found in database, "
                  "skipping",
                  table_name);
+            continue;
+        }
+
+        /*
+         * A partitioned table has no storage of its own: its rows are in the
+         * partitions, which are separate relations.  Pinning the parent would
+         * prewarm nothing and pin nothing while the log suggested it worked,
+         * so skip it and say so once.  List the partitions instead.
+         */
+        if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+        {
+            bool        seen = OverBudgetContains(&partitioned_warned,
+                                                  table_name);
+
+            elog(seen ? DEBUG1 : WARNING,
+                 "db_blue pinner: \"%s\" is a partitioned table and cannot "
+                 "be pinned itself, skipping; list its partitions in "
+                 "dbblue_pinned_tables instead",
+                 table_name);
+            if (!seen && partitioned_warned.n < MAX_PIN_ENTRIES)
+                strlcpy(partitioned_warned.names[partitioned_warned.n++],
+                        table_name, PIN_NAME_LEN);
             continue;
         }
 
