@@ -100,6 +100,7 @@
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/dbblue_relmod.h"
 #include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -2253,6 +2254,19 @@ ExecuteTruncateGuts(List *explicit_rels,
 			ft_info->rels = lappend(ft_info->rels, rel);
 			continue;
 		}
+
+		/*
+		 * DBblue: TRUNCATE changes which rows are visible but goes through
+		 * neither tableam write wrapper, so without this the relation's
+		 * modification stamp never moves.  A count queued after the truncate
+		 * would then carry the pre-truncate stamp and could be published at
+		 * COMMIT even when the truncate was rolled back (ROLLBACK TO
+		 * SAVEPOINT, PL/pgSQL EXCEPTION block).  Recording it as a write
+		 * bumps the stamp now, refuses counts over this relation for the rest
+		 * of the transaction (the write set outlives subtransaction abort),
+		 * and bumps stamp and commit epoch again at commit.
+		 */
+		dbblue_relmod_note_write(RelationGetRelid(rel));
 
 		/*
 		 * Normally, we need a transaction-safe truncation here.  However, if

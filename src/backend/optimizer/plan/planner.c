@@ -758,7 +758,8 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 							 * (N - K) so the reversed scan fetches exactly
 							 * the right tuples.
 							 */
-							if (K > N / 2 && K < N)
+							if (K > N / 2 && K < N &&
+								dbblue_order_is_total(parse, dbblue_reloid))
 							{
 								/*
 								 * Safe from overflow only here: K < N makes
@@ -5998,20 +5999,29 @@ create_ordered_paths(PlannerInfo *root,
 						}
 
 						/*
-						 * Keep the candidate only if at least half of the
-						 * probed index entries, taken from the starting end
-						 * of the scan, satisfy the quals.  A sparser prefix
-						 * means the scan would walk many non-matching entries
-						 * before collecting enough rows, so the sort-based
-						 * alternative is the better bet.  prefix_sel == 0 (no
-						 * match anywhere in the sample) is simply the
-						 * sparsest case and is rejected here too.
+						 * Keep the candidate unless the starting end of the
+						 * scan is clearly sparser than the table as a whole.
+						 * The cost model already priced this path on the
+						 * global selectivity, so a prefix at least half as
+						 * dense as that is no worse than what it assumed,
+						 * and the sort alternative is left to win on cost.
+						 * What the guard must catch is matches clustered far
+						 * from the starting end, where the scan would walk
+						 * many non-matching entries first: prefix density
+						 * well below the global density, down to 0 (no match
+						 * in the sample).
+						 *
+						 * An absolute floor would be the wrong test: a
+						 * uniform 10% predicate has prefix density 0.10 yet
+						 * the scan needs only about (offset + limit) / 0.10
+						 * entries.  selectivity is rows / tuples with rows
+						 * clamped to >= 1, so it is positive here.
 						 */
-						if (prefix_sel < 0.50)
+						if (prefix_sel < 0.50 * selectivity)
 						{
 							ereport(DEBUG1,
 									(errmsg("dbblue offset-flip: rejecting ordering-only index scan "
-											"(global sel=%.3f <= %.2f, probed prefix density %.3f < 0.50%s)",
+											"(global sel=%.3f <= %.2f, probed prefix density %.3f < 0.5 x global%s)",
 											selectivity, dbblue_index_selectivity,
 											prefix_sel,
 											prefix_sel <= 0.0 ? ", no matches in sample" : "")));
