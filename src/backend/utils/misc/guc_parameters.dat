@@ -764,10 +764,10 @@
 
 { name => 'dbblue_auto_index_suggestion_min_baseline_cost', type => 'real', context => 'PGC_SIGHUP', group => 'STATS_MONITORING',
   short_desc => 'Minimum planner cost a query must have before candidates are evaluated.',
-  long_desc => 'Queries whose baseline planner cost is below this value are skipped by the dbblue index advisor. This suppresses suggestions on trivially small tables where an index would save a large fraction of a negligible cost. 0 disables the filter.',
+  long_desc => 'Queries whose baseline planner cost is below this value are skipped by the dbblue index advisor. This suppresses suggestions for queries that are already cheap, on small tables or already served by an index, where an index would save a large fraction of a negligible cost and still slow every write. The default, 1000, is roughly a query that reads a thousand pages. 0 disables the filter.',
   flags => 'GUC_NOT_IN_SAMPLE',
   variable => 'dbblue_auto_index_suggestion_min_baseline_cost',
-  boot_val => '0.0',
+  boot_val => '1000.0',
   min => '0.0',
   max => 'DBL_MAX',
 },

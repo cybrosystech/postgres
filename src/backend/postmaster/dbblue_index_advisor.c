@@ -36,8 +36,9 @@
  *		EXPLAIN (GENERIC_PLAN), materialise each candidate as a HypoPG
  *		hypothetical index, EXPLAIN again, and compute the relative cost
  *		reduction.
- *	 6. Candidates whose reduction reaches min_cost_improvement are
- *		upserted into public.dbblue_index_suggestions for review.
+ *	 6. Of the candidates whose reduction reaches min_cost_improvement,
+ *		the best for each table the statement reads is upserted into
+ *		public.dbblue_index_suggestions for review.
  *
  * The worker never creates real indexes; it only records suggestions.
  *
@@ -137,7 +138,7 @@ int			dbblue_auto_index_suggestion_min_calls = 100;
 int			dbblue_auto_index_suggestion_max_index_columns = 3;
 int			dbblue_auto_index_suggestion_top_n_queries = 50;
 double		dbblue_auto_index_suggestion_min_cost_improvement = 0.30;
-double		dbblue_auto_index_suggestion_min_baseline_cost = 0.0;
+double		dbblue_auto_index_suggestion_min_baseline_cost = 1000.0;
 char	   *dbblue_auto_index_suggestion_database = NULL;
 
 /* Queries whose text exceeds this many bytes are not analysed. */
@@ -312,10 +313,11 @@ static bool existing_index_covers(Oid relid, int nkeys,
 static void advisor_prune_stale(TimestampTz pass_start);
 static char *advisor_fix_typed_placeholders(const char *query);
 static double advisor_plan_cost(const char *query_text, Oid userid);
-static void advisor_evaluate_candidate(WorkloadEntry *entry,
-									   const char *query_text,
-									   IndexCandidate *cand,
-									   double baseline);
+static double advisor_price_candidate(WorkloadEntry *entry,
+									  const char *query_text,
+									  IndexCandidate *cand);
+static void advisor_store_best(WorkloadEntry *entry, List *candidates,
+							   const double *costs, double baseline);
 static void advisor_store_suggestion(WorkloadEntry *entry,
 									 IndexCandidate *cand,
 									 double baseline, double hypo_cost,
@@ -2063,25 +2065,25 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
 }
 
 /*
- * advisor_evaluate_candidate
- *		Price one candidate with HypoPG and record it when the planner
- *		cost drops enough.  Runs in its own subtransaction so a failing
- *		candidate (unsupported column type, dropped table, ...) does not
- *		spoil its siblings.
+ * advisor_price_candidate
+ *		The planner's cost for the statement with one candidate as a HypoPG
+ *		hypothetical index, or -1 if it cannot be priced.  Runs in its own
+ *		subtransaction so a failing candidate (unsupported column type,
+ *		dropped table, ...) does not spoil its siblings.
  */
-static void
-advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
-						   IndexCandidate *cand, double baseline)
+static double
+advisor_price_candidate(WorkloadEntry *entry, const char *query_text,
+						IndexCandidate *cand)
 {
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
+	volatile double hypo_cost = -1.0;
 
 	BeginInternalSubTransaction(NULL);
 
 	PG_TRY();
 	{
 		char	   *hypo_sql;
-		double		hypo_cost;
 
 		hypo_sql = psprintf("SELECT %s.hypopg_create_index(%s)",
 							advisor_hypopg_schema,
@@ -2091,32 +2093,6 @@ advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
 
 		/* the text the baseline was priced on; see advisor_process_entry() */
 		hypo_cost = advisor_plan_cost(query_text, entry->userid);
-
-		if (hypo_cost >= 0.0 && hypo_cost < baseline)
-		{
-			double		reduction = (baseline - hypo_cost) / baseline;
-
-			if (reduction >= dbblue_auto_index_suggestion_min_cost_improvement)
-			{
-				advisor_store_suggestion(entry, cand, baseline, hypo_cost,
-										 reduction);
-				/*
-				 * DEBUG1, not LOG: every pass finds most suggestions again,
-				 * and logged each time they filled the log with the same
-				 * hundreds of lines every pass.  They are all in the results
-				 * table.
-				 */
-				ereport(DEBUG1,
-						(errmsg("dbblue index advisor: suggestion recorded for database \"%s\": %s (cost %.2f -> %.2f, %.1f%% reduction, queryid %lld)",
-								advisor_dbname, cand->ddl, baseline, hypo_cost,
-								reduction * 100.0,
-								(long long) entry->queryid)));
-			}
-			else
-				ereport(DEBUG1,
-						(errmsg("dbblue index advisor: %s below threshold (cost %.2f -> %.2f)",
-								cand->ddl, baseline, hypo_cost)));
-		}
 
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldcxt);
@@ -2137,6 +2113,7 @@ advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
 				(errmsg("dbblue index advisor: evaluating candidate \"%s\" in database \"%s\" failed: %s",
 						cand->ddl, advisor_dbname, edata->message)));
 		FreeErrorData(edata);
+		hypo_cost = -1.0;
 	}
 	PG_END_TRY();
 
@@ -2152,6 +2129,117 @@ advisor_evaluate_candidate(WorkloadEntry *entry, const char *query_text,
 		(void) advisor_exec_in_subxact(reset_sql,
 									   "resetting hypothetical indexes");
 		pfree(reset_sql);
+	}
+
+	return hypo_cost;
+}
+
+/*
+ * advisor_store_best
+ *		Record, for each table, the candidate that cuts the statement's cost
+ *		the most, if it reaches min_cost_improvement.  costs[i] is what
+ *		advisor_price_candidate() gave the i'th candidate.
+ *
+ * Each candidate is priced alone, and several usually clear the threshold:
+ * for "state = $1 AND user_id = $2 AND date_order > $3", (state, user_id,
+ * date_order) cut the cost by 97%, but (user_id) alone by 42% and
+ * (date_order) by more than 30% too, and all three were suggested.  Once the
+ * first exists the other two do nothing for that statement but slow every
+ * write to the table.  So only the best is kept: per table, as a join can
+ * need an index on each of its tables.  A candidate left out here is still
+ * suggested for a statement it is the best for.  On equal costs the one with
+ * fewer columns wins, as it is the cheaper index to keep up.
+ */
+static void
+advisor_store_best(WorkloadEntry *entry, List *candidates,
+				   const double *costs, double baseline)
+{
+	int			ncand = list_length(candidates);
+
+	for (int i = 0; i < ncand; i++)
+	{
+		IndexCandidate *cand = (IndexCandidate *) list_nth(candidates, i);
+		IndexCandidate *better = NULL;
+		double		reduction;
+
+		if (costs[i] < 0.0 || costs[i] >= baseline)
+			continue;
+		reduction = (baseline - costs[i]) / baseline;
+		if (reduction < dbblue_auto_index_suggestion_min_cost_improvement)
+		{
+			ereport(DEBUG1,
+					(errmsg("dbblue index advisor: %s below threshold (cost %.2f -> %.2f)",
+							cand->ddl, baseline, costs[i])));
+			continue;
+		}
+
+		for (int j = 0; j < ncand && better == NULL; j++)
+		{
+			IndexCandidate *other = (IndexCandidate *) list_nth(candidates, j);
+
+			if (j == i || other->relid != cand->relid || costs[j] < 0.0)
+				continue;
+			if (costs[j] < costs[i] ||
+				(costs[j] == costs[i] &&
+				 (other->nkeys < cand->nkeys ||
+				  (other->nkeys == cand->nkeys && j < i))))
+				better = other;
+		}
+		if (better != NULL)
+		{
+			ereport(DEBUG1,
+					(errmsg("dbblue index advisor: %s not suggested for queryid %lld, %s helps it more",
+							cand->ddl, (long long) entry->queryid, better->ddl)));
+			continue;
+		}
+
+		/*
+		 * In a subtransaction, as pricing was: a failed write skips this
+		 * suggestion rather than the rest of the pass.
+		 */
+		{
+			MemoryContext oldcxt = CurrentMemoryContext;
+			ResourceOwner oldowner = CurrentResourceOwner;
+
+			BeginInternalSubTransaction(NULL);
+			PG_TRY();
+			{
+				advisor_store_suggestion(entry, cand, baseline, costs[i],
+										 reduction);
+				ReleaseCurrentSubTransaction();
+				MemoryContextSwitchTo(oldcxt);
+				CurrentResourceOwner = oldowner;
+			}
+			PG_CATCH();
+			{
+				ErrorData  *edata;
+
+				MemoryContextSwitchTo(oldcxt);
+				edata = CopyErrorData();
+				FlushErrorState();
+				RollbackAndReleaseCurrentSubTransaction();
+				MemoryContextSwitchTo(oldcxt);
+				CurrentResourceOwner = oldowner;
+
+				ereport(LOG,
+						(errmsg("dbblue index advisor: storing suggestion \"%s\" in database \"%s\" failed: %s",
+								cand->ddl, advisor_dbname, edata->message)));
+				FreeErrorData(edata);
+				continue;
+			}
+			PG_END_TRY();
+		}
+
+		/*
+		 * DEBUG1, not LOG: every pass finds most suggestions again, and
+		 * logged each time they filled the log with the same hundreds of
+		 * lines every pass.  They are all in the results table.
+		 */
+		ereport(DEBUG1,
+				(errmsg("dbblue index advisor: suggestion recorded for database \"%s\": %s (cost %.2f -> %.2f, %.1f%% reduction, queryid %lld)",
+						advisor_dbname, cand->ddl, baseline, costs[i],
+						reduction * 100.0,
+						(long long) entry->queryid)));
 	}
 }
 
@@ -2794,6 +2882,9 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 
 		if (baseline > 0.0)
 		{
+			double	   *costs = palloc(list_length(candidates) * sizeof(double));
+			int			i = 0;
+
 			*priced = true;
 
 			ereport(DEBUG1,
@@ -2805,10 +2896,14 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 			{
 				if (ShutdownRequestPending)
 					break;
-				advisor_evaluate_candidate(entry, analysed_text,
-										   (IndexCandidate *) lfirst(lc),
-										   baseline);
+				costs[i++] = advisor_price_candidate(entry, analysed_text,
+													 (IndexCandidate *) lfirst(lc));
 			}
+
+			/* all of them, so the best is chosen from all of them */
+			if (i == list_length(candidates))
+				advisor_store_best(entry, candidates, costs, baseline);
+			pfree(costs);
 		}
 	}
 
