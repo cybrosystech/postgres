@@ -485,6 +485,7 @@ InitProcess(void)
 	MyProc->backendType = MyBackendType;
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
+	MyProc->dbbluePinnerPrewarming = false;
 	/* NB -- autovac launcher intentionally does not set IS_AUTOVACUUM */
 	if (AmAutoVacuumWorkerProcess())
 		MyProc->statusFlags |= PROC_IS_AUTOVACUUM;
@@ -685,6 +686,7 @@ InitAuxiliaryProcess(void)
 	MyProc->backendType = MyBackendType;
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
+	MyProc->dbbluePinnerPrewarming = false;
 	MyProc->lwWaiting = LW_WS_NOT_WAITING;
 	MyProc->lwWaitMode = 0;
 	MyProc->waitLock = NULL;
@@ -1515,6 +1517,7 @@ ProcSleep(LOCALLOCK *locallock)
 		{
 			PGPROC	   *autovac = GetBlockingAutoVacuumPgproc();
 			uint8		statusFlags;
+			bool		pinner_prewarming;
 			uint8		lockmethod_copy;
 			LOCKTAG		locktag_copy;
 
@@ -1529,6 +1532,7 @@ ProcSleep(LOCALLOCK *locallock)
 			 */
 			LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
 			statusFlags = ProcGlobal->statusFlags[autovac->pgxactoff];
+			pinner_prewarming = autovac->dbbluePinnerPrewarming;
 			lockmethod_copy = lock->tag.locktag_lockmethodid;
 			locktag_copy = lock->tag;
 			LWLockRelease(ProcArrayLock);
@@ -1540,10 +1544,13 @@ ProcSleep(LOCALLOCK *locallock)
 			 * backup's pg_dump session, which holds AccessShareLock on every
 			 * table until the dump ends: an ALTER TABLE of odoo -u would wait
 			 * for the whole dump, and every query on the table behind it.
+			 * The dbblue pinner also yields while it prewarms a table: the
+			 * prewarm is optional and the next cycle continues it.
 			 */
 			if (((statusFlags & PROC_IS_AUTOVACUUM) &&
 				 !(statusFlags & PROC_VACUUM_FOR_WRAPAROUND)) ||
-				(statusFlags & (PROC_IS_DBBLUE_REPACK | PROC_IS_DBBLUE_BACKUP)))
+				(statusFlags & (PROC_IS_DBBLUE_REPACK | PROC_IS_DBBLUE_BACKUP)) ||
+				pinner_prewarming)
 			{
 				int			pid = autovac->pid;
 

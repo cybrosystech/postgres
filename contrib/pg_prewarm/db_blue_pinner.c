@@ -15,6 +15,7 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
@@ -30,11 +31,15 @@
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/pg_shmem.h"
+#include "storage/proc.h"
+#include "storage/read_stream.h"
+#include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
 #include "utils/resowner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -90,8 +95,20 @@
  * order they appear in dbblue_pinned_tables, until this budget is used up.
  * The share is a reservation: pinned pages are not released automatically.
  *
+ * Soft pins behave like hard pins within this budget. The clock sweep
+ * (StrategyGetBuffer) only evicts a soft-pinned buffer when the pool is
+ * under pressure (ComputePoolPressure in bufmgr.c: fewer than 5% of
+ * buffers evictable for tier 2, fewer than 2% for tier 1). With the
+ * budget capped at 60%, at least 40% of the pool is always evictable, so
+ * neither threshold can be reached and the sweep never gives a pin back.
+ * Pins are released only by the pinner itself: the table leaves
+ * dbblue_pinned_tables, is dropped or rewritten, or no longer fits the
+ * budget. Whatever is pinned is therefore permanently unavailable to the
+ * rest of the workload.
+ *
  * IMPORTANT: Leave at least 60% free for normal OLTP working set.
- * Recommended: 25-40%. Never set above 60%.
+ * Recommended: 25-40%. Do not raise above 35 without measuring.
+ * Never set above 60%.
  */
 
 /*
@@ -99,7 +116,8 @@
  *
  * The database the pinner worker connects to. For single-database
  * Odoo setups, set this to your Odoo database name. Only one database is
- * served per server.
+ * served per server.  Empty (the default) means the worker is not
+ * registered at all, see DBBlueRegisterPinnerWorker().
  */
 
 /*
@@ -170,6 +188,7 @@ static int32 GetRelPages(Oid relid);
 static int64 GetRelTotalSize(Oid relid);
 static int64 GetRelAccessCount(Oid relid);
 static void  PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap);
+static void  PrewarmRelationBlocks(Relation rel);
 static void  AppendIndexProbes(PinEntry *e, int owner, int nentries,
                                SoftPinTarget **ct, struct IndexProbe **pr,
                                int *nprobes, int *probecap);
@@ -180,6 +199,8 @@ static void  PinAndRemember(Oid spcOid, Oid relfileOid, uint8 tier);
 static void  PinnerApplyPins(void);
 
 static bool pinner_shutdown_requested = false;
+/* the last cycle's prewarm gave way to a session waiting for a lock */
+static bool pinner_yielded = false;
 
 /*
  * Relations whose buffers this worker has soft-pinned.  "pinned_last" is what
@@ -219,6 +240,18 @@ typedef struct OverBudgetSet
 
 static OverBudgetSet over_last;
 static OverBudgetSet over_now;
+
+/*
+ * Partitioned tables found in the list.  They hold no data themselves, so
+ * the pinner skips them; each is warned about once, not on every cycle.
+ */
+static OverBudgetSet partitioned_warned;
+
+/*
+ * Names found in the list that resolve to a table already listed earlier
+ * ("small" and "public.small").  Likewise warned about once.
+ */
+static OverBudgetSet duplicate_warned;
 
 static bool
 OverBudgetContains(const OverBudgetSet *set, const char *name)
@@ -370,7 +403,7 @@ PinnerConnectBackoff(int code, Datum arg)
     elog(LOG, "db_blue pinner: could not connect to database \"%s\"; "
          "set dbblue_pinner_database to your Odoo database. "
          "Retrying in %d s",
-         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         DBBluePinner_database,
          PINNER_CONNECT_BACKOFF_MS / 1000);
 
     /*
@@ -419,7 +452,7 @@ DBBluePinnerMain(Datum main_arg)
     /* Connect to Odoo database (see PinnerConnectBackoff for failures) */
     before_shmem_exit(PinnerConnectBackoff, (Datum) 0);
     BackgroundWorkerInitializeConnection(
-        DBBluePinner_database ? DBBluePinner_database : "postgres",
+        DBBluePinner_database,
         NULL,
         0
     );
@@ -430,7 +463,7 @@ DBBluePinnerMain(Datum main_arg)
 
     elog(LOG, "db_blue pinner started (database: %s, interval: %ds, "
          "max_pin_pct: %d%%)",
-         DBBluePinner_database ? DBBluePinner_database : "postgres",
+         DBBluePinner_database,
          DBBluePinner_check_interval,
          DBBluePinner_max_pin_percent);
 
@@ -495,17 +528,45 @@ DBBluePinnerMain(Datum main_arg)
 
         sleep_ms = DBBluePinner_check_interval * 1000;
 
-        (void) WaitLatch(MyLatch,
-                         WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-                         sleep_ms,
-                         PG_WAIT_EXTENSION);
-        ResetLatch(MyLatch);
+        {
+            TimestampTz wake_at =
+                TimestampTzPlusMilliseconds(GetCurrentTimestamp(), sleep_ms);
 
-        PinnerHandleSignals();
+            for (;;)
+            {
+                long    left_ms = TimestampDifferenceMilliseconds(
+                                        GetCurrentTimestamp(), wake_at);
+                int     rc;
+
+                rc = WaitLatch(MyLatch,
+                               WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                               left_ms,
+                               PG_WAIT_EXTENSION);
+                ResetLatch(MyLatch);
+
+                PinnerHandleSignals();
+
+                if (pinner_shutdown_requested)
+                    break;
+
+                /*
+                 * The cancel a waiting session sends to make us yield also
+                 * sets our latch.  Starting the next cycle at once would
+                 * re-take the lock the waiter just got, so a series of DDL
+                 * statements would each wait deadlock_timeout again.  After
+                 * a yield, sleep out the rest of the interval.
+                 */
+                if (!(rc & WL_TIMEOUT) && pinner_yielded &&
+                    GetCurrentTimestamp() < wake_at)
+                    continue;
+                break;
+            }
+        }
 
         if (pinner_shutdown_requested)
             break;
 
+        pinner_yielded = false;
         PinnerRunCycleSafe();
     }
 
@@ -948,6 +1009,59 @@ ResolvePinEntries(PinEntry *entries, int max_entries)
             continue;
         }
 
+        /*
+         * A partitioned table has no storage of its own: its rows are in the
+         * partitions, which are separate relations.  Pinning the parent would
+         * prewarm nothing and pin nothing while the log suggested it worked,
+         * so skip it and say so once.  List the partitions instead.
+         */
+        if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+        {
+            bool        seen = OverBudgetContains(&partitioned_warned,
+                                                  table_name);
+
+            elog(seen ? DEBUG1 : WARNING,
+                 "db_blue pinner: \"%s\" is a partitioned table and cannot "
+                 "be pinned itself, skipping; list its partitions in "
+                 "dbblue_pinned_tables instead",
+                 table_name);
+            if (!seen && partitioned_warned.n < MAX_PIN_ENTRIES)
+                strlcpy(partitioned_warned.names[partitioned_warned.n++],
+                        table_name, PIN_NAME_LEN);
+            continue;
+        }
+
+        /*
+         * The same table listed twice (say "small" and "public.small") must
+         * count once.  The cache measurement finds a table by its file number
+         * and gives the buffer count to the first entry only, so a second
+         * entry would always look 0% cached and be prewarmed on every cycle,
+         * and its size would be charged to the budget a second time.  Keep
+         * the first, warn once.
+         */
+        {
+            int         j;
+
+            for (j = 0; j < nentries; j++)
+                if (entries[j].relid == relid)
+                    break;
+            if (j < nentries)
+            {
+                bool        seen = OverBudgetContains(&duplicate_warned,
+                                                      table_name);
+
+                elog(seen ? DEBUG1 : WARNING,
+                     "db_blue pinner: \"%s\" is listed more than once in "
+                     "dbblue_pinned_tables (it is the same table as the "
+                     "earlier entry \"%s\"); only the first entry is used",
+                     table_name, entries[j].table_name);
+                if (!seen && duplicate_warned.n < MAX_PIN_ENTRIES)
+                    strlcpy(duplicate_warned.names[duplicate_warned.n++],
+                            table_name, PIN_NAME_LEN);
+                continue;
+            }
+        }
+
         e = &entries[nentries];
         MemSet(e, 0, sizeof(PinEntry));
 
@@ -1109,12 +1223,60 @@ SortEntriesByAccessCount(PinEntry *entries, int nentries)
  */
 
 /*
+ * PrewarmRelationBlocks — read every block of the relation's main fork into
+ * shared_buffers.  Mirrors the 'buffer' mode of pg_prewarm(): a read stream
+ * (read-ahead, batched IO) pulls each block in and the buffer is released at
+ * once, so it stays in the cache.  The caller holds a lock on the relation.
+ * CHECK_FOR_INTERRUPTS() in the loop is what lets a waiting session cancel us.
+ */
+static void
+PrewarmRelationBlocks(Relation rel)
+{
+    BlockRangeReadStreamPrivate p;
+    ReadStream *stream;
+    BlockNumber nblocks;
+    BlockNumber blk;
+
+    if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind) ||
+        !smgrexists(RelationGetSmgr(rel), MAIN_FORKNUM))
+        return;
+
+    nblocks = RelationGetNumberOfBlocksInFork(rel, MAIN_FORKNUM);
+    if (nblocks == 0)
+        return;
+
+    p.current_blocknum = 0;
+    p.last_exclusive = nblocks;
+
+    /* batching is safe: block_range_read_stream_cb takes no locks */
+    stream = read_stream_begin_relation(READ_STREAM_MAINTENANCE |
+                                        READ_STREAM_FULL |
+                                        READ_STREAM_USE_BATCHING,
+                                        NULL,
+                                        rel,
+                                        MAIN_FORKNUM,
+                                        block_range_read_stream_cb,
+                                        &p,
+                                        0);
+
+    for (blk = 0; blk < nblocks; blk++)
+    {
+        Buffer      buf;
+
+        CHECK_FOR_INTERRUPTS();
+        buf = read_stream_next_buffer(stream, NULL);
+        if (!BufferIsValid(buf))
+            break;
+        ReleaseBuffer(buf);
+    }
+    read_stream_end(stream);
+}
+
+/*
  * PrewarmRelationIntoBuffers — load all pages of a relation (+ indexes)
- * into shared_buffers using the pg_prewarm(relname, 'buffer') approach.
- *
- * We call pg_prewarm() via SPI rather than re-implementing the page
- * loading loop, since pg_prewarm already handles forks (main + FSM + VM),
- * error recovery, and lock management correctly.
+ * into shared_buffers with a read stream (see PrewarmRelationBlocks()), the
+ * same loop pg_prewarm(relname, 'buffer') runs.  Only the main fork is
+ * loaded.
  *
  * For Tier 1 tables we also prewarm all indexes. For Tier 2 we prewarm
  * the table only (indexes will warm naturally through query access).
@@ -1126,6 +1288,14 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
     ResourceOwner   oldowner = CurrentResourceOwner;
 
     /*
+     * Hold no snapshot while the pages are read: the cycle's snapshot would
+     * keep VACUUM's cleanup horizon back for the whole prewarm, in every
+     * table of the database.  The SPI queries before and after this call
+     * need one, so a fresh snapshot is taken again below.
+     */
+    PopActiveSnapshot();
+
+    /*
      * Run each table in its own subtransaction, so an error while warming one
      * table is logged and skipped instead of aborting the whole cycle (which
      * would leave the tables already warmed unstamped).
@@ -1133,49 +1303,62 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
     BeginInternalSubTransaction(NULL);
     PG_TRY();
     {
-        int     ret;
+        Relation    heap;
 
         /*
-         * Prewarm the main relation. The OID is passed (not the name) so
-         * pg_prewarm opens exactly the relation the pinner resolved: names
-         * are lowercased when parsed as text, which broke quoted/mixed-case
-         * names and could pick a different schema's table.
+         * Advertise the prewarm: a session that has waited deadlock_timeout
+         * for a lock we hold (pg_prewarm keeps AccessShareLock on the table
+         * for the whole prewarm, which queues an ALTER TABLE and every query
+         * behind it) then sends us SIGINT, see ProcSleep().  Set only around
+         * the prewarm so a cancel cannot reach the pinner's other queries.
          */
-        if (do_heap)
+        MyProc->dbbluePinnerPrewarming = true;
+
+        /*
+         * Read the pages straight into shared_buffers, with no SQL: this is
+         * the same loop pg_prewarm(..., 'buffer') runs, minus the SPI
+         * statement around it.  A statement would hold a snapshot, and so
+         * VACUUM's cleanup horizon, back for the whole prewarm; reading the
+         * blocks takes none.
+         */
+        heap = try_relation_open(entry->relid, AccessShareLock);
+
+        if (heap == NULL)
+            elog(DEBUG1, "db_blue pinner: \"%s\" was dropped, skipping prewarm",
+                 entry->table_name);
+        else
         {
-            static const char *query =
-                "SELECT pg_prewarm($1::oid::regclass, 'buffer', 'main')";
-            Datum   args[1];
-            Oid     argtypes[1] = { OIDOID };
+            /* the catalog snapshot opening it may have taken must not linger */
+            InvalidateCatalogSnapshotConditionally();
 
-            args[0] = ObjectIdGetDatum(entry->relid);
-            ret = SPI_execute_with_args(query, 1, argtypes, args,
-                                        NULL, false, 1);
+            if (do_heap)
+                PrewarmRelationBlocks(heap);
 
-            if (ret != SPI_OK_SELECT)
-                elog(WARNING, "db_blue pinner: pg_prewarm failed for \"%s\"",
-                     entry->table_name);
+            /* For Tier 1: also prewarm all indexes (heap lock still held) */
+            if (entry->tier == SOFT_PIN_TIER_1)
+            {
+                List       *idxlist = RelationGetIndexList(heap);
+                ListCell   *lc;
+
+                foreach(lc, idxlist)
+                {
+                    Relation    idx = try_relation_open(lfirst_oid(lc),
+                                                        AccessShareLock);
+
+                    if (idx == NULL)
+                        continue;
+                    PrewarmRelationBlocks(idx);
+                    relation_close(idx, AccessShareLock);
+                }
+                list_free(idxlist);
+            }
+            relation_close(heap, AccessShareLock);
         }
 
-        /* For Tier 1: also prewarm all indexes */
-        if (entry->tier == SOFT_PIN_TIER_1)
-        {
-            static const char *idx_query =
-                "SELECT pg_prewarm(indexrelid::oid::regclass, 'buffer', 'main') "
-                "FROM pg_index "
-                "WHERE indrelid = $1";
-            Datum   args[1];
-            Oid     argtypes[1] = { OIDOID };
+        MyProc->dbbluePinnerPrewarming = false;
 
-            args[0] = ObjectIdGetDatum(entry->relid);
-            ret = SPI_execute_with_args(idx_query, 1, argtypes, args,
-                                        NULL, false, 0);
-
-            if (ret != SPI_OK_SELECT)
-                elog(WARNING,
-                     "db_blue pinner: index prewarm failed for \"%s\"",
-                     entry->table_name);
-        }
+        /* a cancel that arrived just after the last page: act on it here */
+        CHECK_FOR_INTERRUPTS();
 
         ReleaseCurrentSubTransaction();
         MemoryContextSwitchTo(oldcontext);
@@ -1183,18 +1366,45 @@ PrewarmRelationIntoBuffers(PinEntry *entry, bool do_heap)
     }
     PG_CATCH();
     {
+        ErrorData  *edata;
+
+        MyProc->dbbluePinnerPrewarming = false;
         MemoryContextSwitchTo(oldcontext);
-        EmitErrorReport();
+        edata = CopyErrorData();
+        if (edata->sqlerrcode != ERRCODE_QUERY_CANCELED)
+            EmitErrorReport();
         FlushErrorState();
         RollbackAndReleaseCurrentSubTransaction();
         MemoryContextSwitchTo(oldcontext);
         CurrentResourceOwner = oldowner;
-        elog(LOG,
-             "db_blue pinner: prewarm of \"%s\" failed; skipping this table "
-             "and continuing",
-             entry->table_name);
+
+        if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED)
+        {
+            pinner_yielded = true;
+
+            /*
+             * Another session was waiting for a lock on this table.  The
+             * rollback released it; buffers already loaded stay, so the next
+             * cycle sees a higher cache ratio and continues from there.
+             */
+            elog(LOG,
+                 "db_blue pinner: prewarm of \"%s\" cancelled because "
+                 "another session was waiting for a lock on it; the next "
+                 "cycle will continue it",
+                 entry->table_name);
+        }
+        else
+        {
+            elog(LOG,
+                 "db_blue pinner: prewarm of \"%s\" failed; skipping this "
+                 "table and continuing",
+                 entry->table_name);
+        }
+        FreeErrorData(edata);
     }
     PG_END_TRY();
+
+    PushActiveSnapshot(GetTransactionSnapshot());
 }
 
 /*

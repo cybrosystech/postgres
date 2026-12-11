@@ -617,9 +617,10 @@ FindLockCycleRecurseMember(PGPROC *checkProc,
 					 * ProcArrayLock.
 					 */
 					if (checkProc == MyProc &&
-						proc->statusFlags & (PROC_IS_AUTOVACUUM |
-											 PROC_IS_DBBLUE_REPACK |
-											 PROC_IS_DBBLUE_BACKUP))
+						((proc->statusFlags & (PROC_IS_AUTOVACUUM |
+											   PROC_IS_DBBLUE_REPACK |
+											   PROC_IS_DBBLUE_BACKUP)) ||
+						 proc->dbbluePinnerPrewarming))
 						blocking_autovacuum_proc = proc;
 
 					/* We're done looking at this proclock */

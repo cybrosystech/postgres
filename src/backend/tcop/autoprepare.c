@@ -57,7 +57,9 @@
  *	regular expression, SIMILAR TO) against a constant.  The last one is there
  *	because the planner cannot estimate a pattern's selectivity once it is a
  *	parameter, so a reused plan can be much slower for a rare pattern; see
- *	aprep_is_pattern_operator().
+ *	aprep_is_pattern_operator().  An INSERT ... ON CONFLICT whose arbiter
+ *	has an index predicate or an expression is declined too: the generic plan
+ *	cannot match it to the index and fails.
  *
  * Correctness stance
  * ------------------
@@ -79,6 +81,7 @@
 
 #include <math.h>
 #include <unistd.h>
+#include <errno.h>
 
 #include "tcop/autoprepare.h"
 
@@ -131,6 +134,7 @@
 bool		autoprepare_enabled = false;	/* off by default -- opt in */
 int			autoprepare_threshold = 2;		/* cache once seen this many times */
 int			autoprepare_limit = 256;		/* cap entries per backend */
+static int	autoprepare_limit_ceiling = -1; /* set at startup by AutoprepareCapLimit */
 int			autoprepare_memory_limit = 65536;	/* kB of cached plans per
 												 * backend; 0 = no limit */
 
@@ -494,7 +498,8 @@ typedef struct AprepBuildCtx
 	int			next_paramid;	/* 0-based running counter */
 	Oid			types[APREP_MAX_PARAMS];
 	bool		too_many;
-	bool		pattern_match;	/* LIKE/regex with a constant pattern: decline */
+	bool		decline_shape;	/* not cacheable (pattern match, ON CONFLICT
+								 * with an index predicate/expression) */
 }			AprepBuildCtx;
 
 static Node *
@@ -502,13 +507,59 @@ aprep_build_mutator(Node *node, void *context)
 {
 	AprepBuildCtx *ctx = (AprepBuildCtx *) context;
 
-	if (node == NULL || ctx->too_many || ctx->pattern_match)
+	if (node == NULL || ctx->too_many || ctx->decline_shape)
 		return node;
 
 	/* Descend into sub-queries explicitly. */
 	if (IsA(node, Query))
 		return (Node *) query_tree_mutator((Query *) node,
 										   aprep_build_mutator, ctx, 0);
+
+	/*
+	 * ON CONFLICT whose arbiter has an index predicate (ON CONFLICT (a) WHERE
+	 * ...) or an expression (ON CONFLICT ((coalesce(b, 0)))) is not cached.
+	 * The planner matches the arbiter against the unique indexes, and that
+	 * only works while the constants in it are still constants.  The generic
+	 * plan, which the plancache builds after a few reuses, has them as
+	 * parameters and fails with "there is no unique or exclusion constraint
+	 * matching the ON CONFLICT specification".
+	 */
+	if (IsA(node, OnConflictExpr))
+	{
+		OnConflictExpr *oc = (OnConflictExpr *) node;
+		ListCell   *lc;
+
+		if (oc->arbiterWhere != NULL)
+		{
+			ctx->decline_shape = true;
+			return node;
+		}
+		foreach(lc, oc->arbiterElems)
+		{
+			InferenceElem *ie = (InferenceElem *) lfirst(lc);
+
+			if (!IsA(ie->expr, Var))
+			{
+				ctx->decline_shape = true;
+				return node;
+			}
+		}
+	}
+
+	/*
+	 * WITH RECURSIVE ... CYCLE is not cached.  The CYCLE clause stores its mark
+	 * values as Consts (cycle_mark_value, cycle_mark_default), and ruleutils.c
+	 * casts them back to Const when it deparses the query.  Turning them into
+	 * Params makes that cast read a Param as a Const: an assertion failure in
+	 * assert builds, undefined behaviour otherwise.  Such queries are rare, so
+	 * they simply run uncached.
+	 */
+	if (IsA(node, CommonTableExpr) &&
+		((CommonTableExpr *) node)->cycle_clause != NULL)
+	{
+		ctx->decline_shape = true;
+		return node;
+	}
 
 	/* LIKE, ILIKE, regex ... with a constant pattern: see above */
 	if (IsA(node, OpExpr))
@@ -518,7 +569,7 @@ aprep_build_mutator(Node *node, void *context)
 		if (list_length(o->args) == 2 && aprep_is_pattern_operator(o->opno) &&
 			aprep_contains_const((Node *) lsecond(o->args), NULL))
 		{
-			ctx->pattern_match = true;
+			ctx->decline_shape = true;
 			return node;
 		}
 	}
@@ -529,7 +580,7 @@ aprep_build_mutator(Node *node, void *context)
 		if (list_length(so->args) == 2 && aprep_is_pattern_operator(so->opno) &&
 			aprep_contains_const((Node *) lsecond(so->args), NULL))
 		{
-			ctx->pattern_match = true;
+			ctx->decline_shape = true;
 			return node;
 		}
 	}
@@ -571,7 +622,7 @@ aprep_build_mutator(Node *node, void *context)
 			}
 			/* Walk the left arg FIRST so its param ids precede the array's. */
 			newleft = aprep_build_mutator((Node *) linitial(s->args), ctx);
-			if (ctx->too_many || ctx->pattern_match)
+			if (ctx->too_many || ctx->decline_shape)
 				return node;
 			id = ++ctx->next_paramid;
 			ctx->types[id - 1] = arr->array_typeid;
@@ -603,7 +654,7 @@ aprep_build_mutator(Node *node, void *context)
 				if (!(litmask & (((uint32) 1) << i)))
 				{
 					lfirst(lc) = aprep_build_mutator((Node *) lfirst(lc), ctx);
-					if (ctx->too_many || ctx->pattern_match)
+					if (ctx->too_many || ctx->decline_shape)
 						return node;
 				}
 				i++;
@@ -628,7 +679,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 
 	ctx.next_paramid = 0;
 	ctx.too_many = false;
-	ctx.pattern_match = false;
+	ctx.decline_shape = false;
 
 	/*
 	 * Parameterize the ENTIRE query, including LIMIT/OFFSET.  We must
@@ -641,7 +692,7 @@ aprep_parameterize_build(Query *analyzed, Oid **types_out, int *nparams_out)
 	 */
 	mutated = query_tree_mutator(analyzed, aprep_build_mutator, &ctx, 0);
 
-	if (ctx.too_many || ctx.pattern_match || ctx.next_paramid == 0)
+	if (ctx.too_many || ctx.decline_shape || ctx.next_paramid == 0)
 		return NULL;
 
 	/*
@@ -1869,7 +1920,7 @@ assign_dbblue_autoprepare_enabled(bool newval, void *extra)
  * rather than guess).
  */
 static int64
-aprep_total_system_memory_bytes(void)
+aprep_host_memory_bytes(void)
 {
 #ifdef WIN32
 	MEMORYSTATUSEX status;
@@ -1888,6 +1939,160 @@ aprep_total_system_memory_bytes(void)
 #else
 	return -1;
 #endif
+}
+
+#ifdef __linux__
+/*
+ * Memory limit of the control group (cgroup) this process runs in, if any.
+ *
+ * sysconf() reports the host's RAM, but a container or a systemd service with
+ * MemoryMax= is killed by the kernel when it goes over its cgroup limit, which
+ * can be far below the host's RAM.  Without a limit the files say "max" (or do
+ * not exist), and none is reported, so an ordinary host is unaffected.
+ */
+
+/* Read one limit file: bytes, or -1 if missing, "max", or not a number. */
+static int64
+aprep_read_limit_file(const char *path)
+{
+	FILE	   *f = fopen(path, "r");
+	char		buf[64];
+	int64		val = -1;
+
+	if (f == NULL)
+		return -1;
+	if (fgets(buf, sizeof(buf), f) != NULL)
+	{
+		char	   *end;
+
+		errno = 0;
+		val = strtoll(buf, &end, 10);
+		if (errno != 0 || end == buf || val <= 0)
+			val = -1;
+	}
+	fclose(f);
+	return val;
+}
+
+/*
+ * Smallest limit on the path from the process's own cgroup up to the root:
+ * a limit set on a parent (a systemd slice, say) applies to its children.
+ * The root's file is always tried last, which is also where a container's
+ * own cgroup appears when it cannot see the host's hierarchy.
+ */
+static int64
+aprep_cgroup_walk(const char *root, const char *subpath, const char *leaf)
+{
+	char		dir[MAXPGPATH];
+	int64		best = -1;
+	int			depth;
+
+	strlcpy(dir, subpath, sizeof(dir));
+	for (depth = 0; depth < 64; depth++)
+	{
+		char		file[MAXPGPATH + 128];
+		char	   *slash;
+		int64		v;
+
+		snprintf(file, sizeof(file), "%s%s/%s", root, dir, leaf);
+		v = aprep_read_limit_file(file);
+		if (v > 0 && (best < 0 || v < best))
+			best = v;
+
+		slash = strrchr(dir, '/');
+		if (slash == NULL)
+			break;
+		*slash = '\0';			/* "/a/b" -> "/a" -> "" (the root) */
+	}
+	return best;
+}
+
+/* The limit for this process: cgroup v2 and/or v1, whichever is present. */
+static int64
+aprep_cgroup_memory_limit(void)
+{
+	FILE	   *f = fopen("/proc/self/cgroup", "r");
+	char		line[MAXPGPATH + 128];
+	int64		best = -1;
+
+	if (f == NULL)
+		return -1;
+
+	/* lines look like "0::/path" (v2) or "4:memory:/path" (v1) */
+	while (fgets(line, sizeof(line), f) != NULL)
+	{
+		char	   *c1 = strchr(line, ':');
+		char	   *c2;
+		char	   *path;
+		int64		v = -1;
+
+		if (c1 == NULL)
+			continue;
+		c2 = strchr(c1 + 1, ':');
+		if (c2 == NULL)
+			continue;
+		*c2 = '\0';
+		path = c2 + 1;
+		path[strcspn(path, "\n")] = '\0';
+		if (path[0] != '\0' && path[strlen(path) - 1] == '/')
+			path[strlen(path) - 1] = '\0';	/* "/" is the root: "" */
+
+		if (c1[1] == '\0')
+			v = aprep_cgroup_walk("/sys/fs/cgroup", path, "memory.max");
+		else
+		{
+			char	   *save;
+			char	   *tok;
+
+			for (tok = strtok_r(c1 + 1, ",", &save); tok != NULL;
+				 tok = strtok_r(NULL, ",", &save))
+			{
+				if (strcmp(tok, "memory") == 0)
+				{
+					v = aprep_cgroup_walk("/sys/fs/cgroup/memory", path,
+										  "memory.limit_in_bytes");
+					break;
+				}
+			}
+		}
+		if (v > 0 && (best < 0 || v < best))
+			best = v;
+	}
+	fclose(f);
+	return best;
+}
+#endif							/* __linux__ */
+
+/*
+ * Memory this server can use, in bytes: the host's RAM, or the cgroup memory
+ * limit when that is lower.  -1 if neither is known.  Computed once and kept:
+ * the postmaster does it at startup (see AutoprepareCapLimit), so backends
+ * inherit the answer and read no files.
+ */
+static bool aprep_sysmem_known = false;
+static int64 aprep_sysmem_bytes = -1;
+static bool aprep_sysmem_from_cgroup = false;
+
+static int64
+aprep_total_system_memory_bytes(void)
+{
+	if (!aprep_sysmem_known)
+	{
+		int64		host = aprep_host_memory_bytes();
+
+#ifdef __linux__
+		int64		cg = aprep_cgroup_memory_limit();
+
+		if (cg > 0 && (host <= 0 || cg < host))
+		{
+			host = cg;
+			aprep_sysmem_from_cgroup = true;
+		}
+#endif
+		aprep_sysmem_bytes = host;
+		aprep_sysmem_known = true;
+	}
+	return aprep_sysmem_bytes;
 }
 
 /*
@@ -1950,13 +2155,26 @@ aprep_effective_limit(void)
  * check_dbblue_autoprepare_limit
  *		Reject a limit above the safe ceiling.
  *
- * Only applied to values a user or the config file actually asked for
- * (never to the compiled-in boot_val: InitializeOneGUCOption() treats a
- * check-hook failure there as FATAL, since there is no prior good value to
- * fall back to -- see guc.c; the default is clamped at use instead, see
- * aprep_effective_limit()).  A config-file value that fails here is logged
- * and the GUC keeps its previous value, same as any other invalid setting
- * in postgresql.conf; it does not stop the server from starting.
+ * Only applied to values a user asked for in a session (SET, ALTER SYSTEM),
+ * where max_connections and shared_buffers are final and the person gets an
+ * immediate error with a hint.  It is not applied:
+ *
+ * - to the compiled-in boot_val: InitializeOneGUCOption() treats a check-hook
+ *   failure there as FATAL, since there is no prior good value to fall back
+ *   to -- see guc.c; the default is clamped at use instead, see
+ *   aprep_effective_limit().
+ *
+ * - in the postmaster (!IsUnderPostmaster), that is while it reads
+ *   postgresql.conf and the command line at startup, or reloads them.  An
+ *   invalid value there is FATAL at startup ("configuration file contains
+ *   errors"): a limit that was fine yesterday would stop the server from
+ *   starting after max_connections or shared_buffers was raised, or the
+ *   machine or its cgroup memory limit was made smaller.  The settings are
+ *   also applied in file order, so max_connections and shared_buffers may
+ *   still have their defaults when this runs and the ceiling would be wrong.
+ *   The value is accepted instead, aprep_effective_limit() clamps it when
+ *   plans are cached, and AutoprepareCapLimit() logs the limit in force
+ *   once shared memory is sized and the figures are final.
  */
 bool
 check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
@@ -1967,6 +2185,19 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 
 	if (source <= PGC_S_DEFAULT)
 		return true;			/* never reject our own compiled-in default */
+	if (!IsUnderPostmaster)
+	{
+		/*
+		 * The postmaster reading its config.  Before startup has computed the
+		 * ceiling the settings it depends on may not be applied yet, so accept
+		 * the value as is; AutoprepareCapLimit() caps it afterwards.
+		 * Once the ceiling is known (a reload), apply it here so the setting
+		 * keeps showing the value in use.
+		 */
+		if (autoprepare_limit_ceiling > 0)
+			*newval = Min(*newval, autoprepare_limit_ceiling);
+		return true;
+	}
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
 	if (total_ram <= 0)
@@ -1976,10 +2207,10 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 	{
 		GUC_check_errmsg("\"dbblue_autoprepare_limit\" (%d) exceeds the estimated safe ceiling (%d) for this server",
 						  *newval, safe_limit);
-		GUC_check_errdetail("Worst case, each of the %d possible connections (\"max_connections\") could cache this many query shapes at roughly %dkB each, which would leave too little of the %.1fGB of RAM beyond shared_buffers (%dMB) for everything else running on this machine.",
+		GUC_check_errdetail("Worst case, each of the %d possible connections (\"max_connections\") could cache this many query shapes at roughly %dkB each, which would leave too little of the %.1fGB of memory beyond shared_buffers (%dMB) for everything else running on this machine.",
 							 MaxConnections,
 							 APREP_ASSUMED_BYTES_PER_SHAPE / 1024,
-							 (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+							 Max(total_ram - shared_buffers_bytes, 0) / (1024.0 * 1024 * 1024),
 							 (int) (shared_buffers_bytes / (1024 * 1024)));
 		GUC_check_errhint("Lower \"dbblue_autoprepare_limit\" to %d or less, or reduce \"max_connections\".",
 						   safe_limit);
@@ -1989,38 +2220,73 @@ check_dbblue_autoprepare_limit(int *newval, void **extra, GucSource source)
 }
 
 /*
- * AutoprepareReportClamp
- *		Log once, at postmaster startup, when the safe ceiling is below
- *		dbblue_autoprepare_limit, so the limit actually in force is visible.
+ * AutoprepareCapLimit
+ *		Lower dbblue_autoprepare_limit to the safe ceiling when it is above it,
+ *		so that SHOW displays the limit in use, and log it once, at postmaster
+ *		startup (when autoprepare is enabled).
  *
  * aprep_effective_limit() clamps the limit to the ceiling without a word,
- * because the check hook cannot reject the compiled-in default.  On a small
- * host or one with a high max_connections the default of 256 is therefore
- * cut down silently.  The ceiling depends only on settings fixed at server
- * start (RAM, shared_buffers, max_connections), so one message from the
- * postmaster, after shared memory is sized, is enough.  Nothing is logged
- * when the limit fits or when system memory cannot be determined.
+ * because the check hook cannot reject the compiled-in default and does not
+ * run while the postmaster reads its config.  Left alone, SHOW
+ * dbblue_autoprepare_limit would read higher than what is used.  The ceiling
+ * depends only on settings fixed at server start (RAM, shared_buffers,
+ * max_connections), so it is computed once here, after shared memory is
+ * sized, and remembered for the check hook, which applies it on a reload.
+ * Backends inherit the lowered setting.  A session may still SET it lower
+ * than the ceiling.  The cap is logged at LOG level only when autoprepare is
+ * enabled, otherwise at DEBUG1.  When system memory cannot be determined
+ * nothing is changed or logged.
  */
 void
-AutoprepareReportClamp(void)
+AutoprepareCapLimit(void)
 {
 	int64		total_ram;
 	double		shared_buffers_bytes;
 	int			safe_limit;
+	char		buf[32];
 
 	safe_limit = aprep_safe_limit(&total_ram, &shared_buffers_bytes);
-	if (total_ram <= 0 || autoprepare_limit <= safe_limit)
+
+	if (total_ram <= 0)
+		return;
+	autoprepare_limit_ceiling = safe_limit;
+
+	if (autoprepare_limit <= safe_limit)
 		return;
 
-	ereport(LOG,
+	/*
+	 * Only worth a LOG line when autoprepare is on.  With it off the cap is
+	 * still applied, so SHOW is right if it is turned on later, but a line at
+	 * every startup of a server that does not use the feature is noise.
+	 */
+	ereport(autoprepare_enabled ? LOG : DEBUG1,
 			(errmsg("\"dbblue_autoprepare_limit\" (%d) is capped to %d cached shapes per backend on this server",
 					autoprepare_limit, safe_limit),
-			 errdetail("The cap is 10%% of the RAM beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
-					   (total_ram - shared_buffers_bytes) / (1024.0 * 1024 * 1024),
+			 errdetail("The cap is 10%% of the %s beyond shared_buffers (%.1fGB), divided by \"max_connections\" (%d) times an assumed %dkB per cached shape.",
+					   aprep_sysmem_from_cgroup ? "memory (the cgroup memory limit of this server)" : "RAM",
+					   Max(total_ram - shared_buffers_bytes, 0) / (1024.0 * 1024 * 1024),
 					   MaxConnections,
 					   APREP_ASSUMED_BYTES_PER_SHAPE / 1024),
 			 errhint("Reduce \"max_connections\" to raise the cap, or set \"dbblue_autoprepare_limit\" to %d or less to silence this message.",
 					 safe_limit)));
+
+	/*
+	 * Make the setting itself show the limit in use, as shared_memory_size and
+	 * num_os_semaphores show what they computed.  Written with the lowest
+	 * source that takes effect, so a later reload can still change it: first
+	 * as if from postgresql.conf, and if the value came from the command line
+	 * (a higher source, which would ignore that) as if from there.  The
+	 * original value stays in postgresql.conf and is in the log line above.
+	 */
+	{
+		static const GucSource sources[] = {PGC_S_FILE, PGC_S_ARGV};
+
+		snprintf(buf, sizeof(buf), "%d", safe_limit);
+
+		for (int i = 0; i < lengthof(sources) && autoprepare_limit > safe_limit; i++)
+			SetConfigOption("dbblue_autoprepare_limit", buf,
+							PGC_POSTMASTER, sources[i]);
+	}
 }
 
 /* ----------------------------------------------------------------

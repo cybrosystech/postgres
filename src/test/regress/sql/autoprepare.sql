@@ -117,15 +117,25 @@ SELECT c, d FROM aprep_t WHERE c = 2;					-- F qualifies
 SET dbblue_autoprepare_enabled = off;
 
 -- Which shapes survive the eviction depends on measured planning times, so
--- only the states and counts are shown, not the shape texts.
-SELECT state, count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
-GROUP BY state ORDER BY state;
-SELECT promoted, tracking, declined, not_tracked, tracking_evicted, cached_evicted
+-- only the counts are shown, not the shape texts.  They are also not split
+-- into promoted and declined: a plan reused 20 times is judged by whether
+-- reusing it costs less than planning the query again, a wall-clock
+-- comparison that these trivial queries decide either way on a busy machine,
+-- and the entry becomes declined.  The number of cached entries (promoted or
+-- declined) does not depend on that.
+SELECT CASE WHEN state IN ('promoted', 'declined') THEN 'cached' ELSE state END AS state,
+       count(*)
+FROM dbblue_autoprepare_shapes(pg_backend_pid())
+GROUP BY 1 ORDER BY 1;
+SELECT promoted + declined AS cached, tracking, not_tracked, tracking_evicted,
+       cached_evicted
 FROM dbblue_autoprepare_stats(pg_backend_pid());
 
-SELECT pid = pg_backend_pid() AS own, state, count(*) AS shapes
+SELECT pid = pg_backend_pid() AS own,
+       CASE WHEN state IN ('promoted', 'declined') THEN 'cached' ELSE state END AS state,
+       count(*) AS shapes
 FROM dbblue_autoprepare_shapes(pg_backend_pid())
-GROUP BY pid, state ORDER BY state;
+GROUP BY 1, 2 ORDER BY 2;
 
 -- queryid is the core query jumble, so it is never 0 here
 SELECT count(*) FROM dbblue_autoprepare_shapes(pg_backend_pid())
@@ -321,6 +331,48 @@ SELECT declines - :declines_before AS pattern_shapes_declined,
        promotions - :promotions_before AS other_shapes_cached
 FROM dbblue_autoprepare_stats(pg_backend_pid());
 DROP TABLE aprep_p;
+SET dbblue_autoprepare_enabled = off;
+DISCARD PLANS;
+
+-- WITH RECURSIVE ... CYCLE is not cached.  The CYCLE clause keeps its mark
+-- values as constants and the query is deparsed with them as constants, so
+-- turning them into parameters crashed an assert-enabled server (and read a
+-- Param as a Const otherwise).  The query must run, give the same rows each
+-- time, and count as a declined shape.
+SET dbblue_autoprepare_enabled = on;
+SET dbblue_autoprepare_threshold = 2;
+CREATE TEMP TABLE aprep_g (f int, t int);
+INSERT INTO aprep_g VALUES (1, 2), (2, 3), (3, 1), (3, 4);
+SELECT declines AS declines_before, promotions AS promotions_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 1
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 2
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 3
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle TO 'Y' DEFAULT 'N' USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+WITH RECURSIVE s(f, t) AS (
+    SELECT f, t FROM aprep_g WHERE f = 3
+  UNION ALL
+    SELECT g.f, g.t FROM aprep_g g, s WHERE g.f = s.t
+) CYCLE f, t SET is_cycle TO 'Y' DEFAULT 'N' USING path
+SELECT f, t, is_cycle FROM s ORDER BY path;
+SELECT declines - :declines_before AS cycle_shapes_declined,
+       promotions - :promotions_before AS cycle_shapes_cached
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+DROP TABLE aprep_g;
 SET dbblue_autoprepare_enabled = off;
 DISCARD PLANS;
 

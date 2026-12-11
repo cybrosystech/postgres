@@ -81,7 +81,7 @@ extern void AutoprepareRegisterGUCs(void);
  * Called once from the postmaster after shared memory is sized: logs when
  * dbblue_autoprepare_limit is being capped by the safe ceiling.
  */
-extern void AutoprepareReportClamp(void);
+extern void AutoprepareCapLimit(void);
 
 /*
  * dbblue_log_autoprepare_shapes(pid) support: the signal handler only sets

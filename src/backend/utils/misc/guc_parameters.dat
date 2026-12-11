@@ -813,7 +813,7 @@
 
 { name => 'dbblue_autoprepare_limit', type => 'int', context => 'PGC_SUSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Maximum number of cached query shapes per backend.',
-  long_desc => 'The limit in force is capped at the same ceiling. Rejected if the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) would use more than 10% of the RAM left after shared_buffers.',
+  long_desc => 'The value shown is the limit in use. The limit has a ceiling: the worst case across all backends (max_connections times this value times an assumed 128kB per cached shape) must stay within 10% of the memory left after shared_buffers (the host RAM, or the cgroup memory limit if that is lower). A value above it in postgresql.conf or on the command line is lowered to it at server start and the cap is logged. A SET or ALTER SYSTEM above it is rejected, with the ceiling in the hint.',
   flags => 'GUC_NOT_IN_SAMPLE | GUC_EXPLAIN',
   variable => 'autoprepare_limit',
   check_hook => 'check_dbblue_autoprepare_limit',
@@ -1065,7 +1065,7 @@
 
 { name => 'dbblue_max_pin_size_percent', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'Max percentage of shared_buffers used for pinned tables.',
-  long_desc => 'The pinned share is a reservation: pinned pages are not released automatically, even if the pinned tables go unused. If the rest of the workload needs more cache, lower this setting or raise shared_buffers.',
+  long_desc => 'The pinned share is a reservation. Pinned pages are never evicted to make room for other data, because at most 60 percent of the pool can be pinned and the pool-pressure thresholds that would release them (under 5 percent evictable) can never be reached. They are released only when the table leaves dbblue_pinned_tables, is dropped or rewritten, or no longer fits this budget, even if the pinned tables go unused. Values above 35 are not recommended: the rest of the workload must fit in what is left. If it needs more cache, lower this setting or raise shared_buffers.',
   variable => 'DBBluePinner_max_pin_percent',
   boot_val => '35',
   min => '5',
@@ -1108,9 +1108,9 @@
 
 { name => 'dbblue_pinner_database', type => 'string', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',
   short_desc => 'Database the pinner background worker connects to.',
-  long_desc => 'Set this to your Odoo database; the default, postgres, usually holds none of the pinned tables. Only a single database name is accepted, not a list. If the database does not exist the worker logs a message and retries about once a minute. Changing it requires a restart.',
+  long_desc => 'Set this to your Odoo database. While it is empty, the default, the pinner does not run and pins nothing. Only a single database name is accepted, not a list. If the database does not exist the worker logs a message and retries about once a minute. Changing it requires a restart.',
   variable => 'DBBluePinner_database',
-  boot_val => '"postgres"',
+  boot_val => '""',
   check_hook => 'check_dbblue_pinner_database',
 },
 
