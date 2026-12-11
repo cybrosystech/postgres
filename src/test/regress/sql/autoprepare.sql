@@ -286,11 +286,16 @@ DISCARD PLANS;
 SET dbblue_autoprepare_enabled = on;
 SET dbblue_autoprepare_threshold = 2;
 SET compute_query_id = off;
+-- client_min_messages = log shows every LOG-level message, including the
+-- "statement:" line of each query when log_statement is on (the TAP tests turn
+-- it on for every cluster), so turn that off for the three queries.
+SET log_statement = none;
 SET client_min_messages = log;
 SELECT a FROM aprep_t WHERE a = 61;
 SELECT a FROM aprep_t WHERE a = 62;
 SELECT a FROM aprep_t WHERE a = 63;
 RESET client_min_messages;
+RESET log_statement;
 SELECT count(*) AS cached FROM dbblue_autoprepare_shapes(pg_backend_pid())
 WHERE state <> 'tracking';
 RESET compute_query_id;
