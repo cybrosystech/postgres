@@ -473,6 +473,28 @@ SELECT hits - :hits_before AS hits, reuse_fallbacks - :fallbacks_before AS fallb
 FROM dbblue_autoprepare_stats(pg_backend_pid());
 DISCARD PLANS;
 
+-- A constant ARRAY[...] outside "x = ANY (...)" (Odoo reads records in a
+-- given order with unnest(ARRAY[...]) WITH ORDINALITY) is one parameter, so
+-- arrays of any length (two or more) reuse the plan, and each statement still
+-- gets its own elements, in its own order.
+SELECT hits AS hits_before, reuse_fallbacks AS fallbacks_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+SET dbblue_autoprepare_enabled = on;
+SELECT u.v, u.ord FROM unnest(ARRAY[30, 10]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord;
+SELECT u.v, u.ord FROM unnest(ARRAY[5, 4, 3]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord;
+SELECT u.v, u.ord FROM unnest(ARRAY[7, 9, 8, 6]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord;
+SELECT u.v, u.ord FROM unnest(ARRAY[2, 1, 3, 5, 4]) WITH ORDINALITY AS u(v, ord) ORDER BY u.ord;
+-- in the target list and as an operator's operand, with text elements
+SELECT ARRAY['b', 'a'] AS arr, ARRAY['b', 'a'] && ARRAY['a', 'z'] AS overlaps;
+SELECT ARRAY['x', 'y', 'z'] AS arr, ARRAY['x', 'y', 'z'] && ARRAY['q', 'r'] AS overlaps;
+SELECT ARRAY['m', 'n', 'o', 'p'] AS arr, ARRAY['m', 'n', 'o', 'p'] && ARRAY['p', 'q', 'r'] AS overlaps;
+SET dbblue_autoprepare_enabled = off;
+SELECT hits - :hits_before AS hits, reuse_fallbacks - :fallbacks_before AS fallbacks
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+SELECT num_params, query FROM dbblue_autoprepare_shapes(pg_backend_pid())
+WHERE state = 'promoted' ORDER BY query;
+DISCARD PLANS;
+
 -- DISCARD ALL must NOT clear it: poolers and psycopg2 send it on every
 -- connection reuse (it resets the GUCs, so set them again)
 SET dbblue_autoprepare_enabled = on;

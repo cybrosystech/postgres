@@ -327,21 +327,18 @@ const_is_parameterizable(Const *c)
 }
 
 /*
- * Is this "x op ANY (ARRAY[const, const, ...])" with >= 2 constant elements?
- * That is exactly what the core jumbler squashes into one fingerprint, so we
- * collapse it into a single array-typed parameter to match.
+ * Is this ARRAY[const, const, ...] with >= 2 constant elements?  The core
+ * jumbler squashes such an array into one fingerprint whatever its length,
+ * wherever it appears, so we collapse it into a single array-typed parameter
+ * to match.  Otherwise each element would get its own parameter, and arrays
+ * of different lengths -- which share a queryId -- would never match the
+ * cached shape (Odoo's "unnest(ARRAY[...]) WITH ORDINALITY" id lists).
  */
 static bool
-saop_is_squashable(ScalarArrayOpExpr *s, ArrayExpr **arr_out)
+arrayexpr_is_squashable(ArrayExpr *a)
 {
-	ArrayExpr  *a;
 	ListCell   *lc;
 
-	if (list_length(s->args) != 2)
-		return false;
-	if (!IsA(lsecond(s->args), ArrayExpr))
-		return false;
-	a = (ArrayExpr *) lsecond(s->args);
 	if (a->multidims)
 		return false;
 	if (list_length(a->elements) < 2)	/* matches IsSquashableConstantList */
@@ -351,6 +348,22 @@ saop_is_squashable(ScalarArrayOpExpr *s, ArrayExpr **arr_out)
 		if (!IsA(lfirst(lc), Const))
 			return false;
 	}
+	return true;
+}
+
+/* Is this "x op ANY (ARRAY[const, const, ...])" with a squashable array? */
+static bool
+saop_is_squashable(ScalarArrayOpExpr *s, ArrayExpr **arr_out)
+{
+	ArrayExpr  *a;
+
+	if (list_length(s->args) != 2)
+		return false;
+	if (!IsA(lsecond(s->args), ArrayExpr))
+		return false;
+	a = (ArrayExpr *) lsecond(s->args);
+	if (!arrayexpr_is_squashable(a))
+		return false;
 	*arr_out = a;
 	return true;
 }
@@ -632,6 +645,29 @@ aprep_build_mutator(Node *node, void *context)
 		}
 	}
 
+	/*
+	 * Any other constant array (a function argument such as unnest(ARRAY[...]),
+	 * an INSERT value, an array operator's operand): one array parameter, as
+	 * above.  It keeps the array's typmod and collation, so the result column
+	 * type and the sort order of the elements are as before.
+	 */
+	if (IsA(node, ArrayExpr) && arrayexpr_is_squashable((ArrayExpr *) node))
+	{
+		ArrayExpr  *arr = (ArrayExpr *) node;
+		int			id;
+
+		if (ctx->next_paramid >= APREP_MAX_PARAMS)
+		{
+			ctx->too_many = true;
+			return node;
+		}
+		id = ++ctx->next_paramid;
+		ctx->types[id - 1] = arr->array_typeid;
+		return (Node *) make_extern_param(id, arr->array_typeid,
+										  exprTypmod((Node *) arr),
+										  arr->array_collid);
+	}
+
 	if (IsA(node, FuncExpr))
 	{
 		FuncExpr   *f = (FuncExpr *) node;
@@ -829,6 +865,23 @@ aprep_extract_walker(Node *node, void *context)
 					  build_array_datum(arr), false);
 			return false;		/* do NOT walk into array elements */
 		}
+	}
+
+	/* Mirror aprep_build_mutator: any other constant array is one parameter. */
+	if (IsA(node, ArrayExpr) && arrayexpr_is_squashable((ArrayExpr *) node))
+	{
+		ArrayExpr  *arr = (ArrayExpr *) node;
+		int			id;
+
+		id = ++ctx->next_paramid;
+		if (id > ctx->nexpected || ctx->expected[id - 1] != arr->array_typeid)
+		{
+			ctx->mismatch = true;
+			return true;
+		}
+		set_param(ctx->params, id - 1, arr->array_typeid,
+				  build_array_datum(arr), false);
+		return false;
 	}
 
 	if (IsA(node, FuncExpr))
