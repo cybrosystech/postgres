@@ -320,8 +320,8 @@ WaitSamplerMain(Datum main_arg)
 {
 	TimestampTz now,
 				next_sample,
-				next_flush,
-				next_profile,
+				last_flush,
+				last_profile,
 				retry_after = 0;	/* after an error, don't retry SPI before this */
 	volatile TimestampTz next_retention;	/* assigned in the loop, read after
 											 * the sigsetjmp recovery below */
@@ -355,8 +355,8 @@ WaitSamplerMain(Datum main_arg)
 
 	now = GetCurrentTimestamp();
 	next_sample = now;
-	next_flush = now;
-	next_profile = now;
+	last_flush = now;
+	last_profile = now;
 	next_retention = now;
 
 	/*
@@ -493,8 +493,8 @@ WaitSamplerMain(Datum main_arg)
 					schema_ready = true;
 					now = GetCurrentTimestamp();
 					next_sample = now;
-					next_flush = now + dbblue_wait_sampling_flush_interval * INT64CONST(1000);
-					next_profile = now + dbblue_wait_sampling_profile_period * INT64CONST(1000);
+					last_flush = now;
+					last_profile = now;
 
 					/*
 					 * next_retention is deliberately not touched here.  This
@@ -540,20 +540,27 @@ WaitSamplerMain(Datum main_arg)
 				}
 
 				/*
-				 * Flush on the regular deadline, or early once the closed
-				 * interval queue has grown to DBBLUE_WS_QUEUE_EARLY_FLUSH.
+				 * Flush once flush_interval has passed since the last flush,
+				 * or early once the closed interval queue has grown to
+				 * DBBLUE_WS_QUEUE_EARLY_FLUSH.
+				 *
+				 * The time of the last flush is remembered, not the time of
+				 * the next one: the interval is read afresh on every pass, so
+				 * a reload that lowers or raises flush_interval or
+				 * profile_period applies at once, instead of only after a
+				 * deadline computed from the old value has passed.
 				 */
-				if (now >= next_flush ||
+				if (now >= last_flush + dbblue_wait_sampling_flush_interval * INT64CONST(1000) ||
 					closed_count - closed_head >= DBBLUE_WS_QUEUE_EARLY_FLUSH)
 				{
 					flush_history();
-					next_flush = now + dbblue_wait_sampling_flush_interval * INT64CONST(1000);
+					last_flush = now;
 				}
 
-				if (now >= next_profile)
+				if (now >= last_profile + dbblue_wait_sampling_profile_period * INT64CONST(1000))
 				{
 					flush_profile();
-					next_profile = now + dbblue_wait_sampling_profile_period * INT64CONST(1000);
+					last_profile = now;
 				}
 
 				sleep_ms = dbblue_wait_sampling_period;
