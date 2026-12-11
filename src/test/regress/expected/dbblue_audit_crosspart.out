@@ -39,16 +39,17 @@ SELECT dml_op, count(*) FROM dbblue.dbblue_audit_log GROUP BY dml_op ORDER BY dm
 (1 row)
 
 -- Same move, but with only the leaf partitions listed (not the root).  The move
--- is still audited -- as one UPDATE, recorded against the root table -- because
--- the source partition is tracked.
+-- is still audited -- as one UPDATE -- because the source partition is tracked,
+-- and is recorded under the listed name it matched, the partition the row left,
+-- as every other change to that row was; the root is not listed.
 SET dbblue_audit_tables = 'public.dac_part_a, public.dac_part_b';
 TRUNCATE dbblue.dbblue_audit_log;
 UPDATE dac_part SET grp = 1, name = 'back' WHERE id = 1;   -- dac_part_b -> dac_part_a
 SELECT dml_op, rel_name, old_data->>'grp' AS old_grp, new_data->>'grp' AS new_grp
   FROM dbblue.dbblue_audit_log ORDER BY id;
- dml_op | rel_name | old_grp | new_grp 
---------+----------+---------+---------
- UPDATE | dac_part | 2       | 1
+ dml_op |  rel_name  | old_grp | new_grp 
+--------+------------+---------+---------
+ UPDATE | dac_part_b | 2       | 1
 (1 row)
 
 -- cleanup

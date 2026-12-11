@@ -3538,7 +3538,8 @@ dbblue_audit_crosspart_update_wanted(Relation rootrel, Relation srcrel)
     * listing the partitioned table; checking the source partition -- whose
     * is_tracked() also matches any listed ancestor -- covers a configuration
     * that lists the leaf partitions instead.  Either way the move is recorded
-    * against the root table below.  Runs once per moved row, so the lookups
+    * under the name matched, as any other change; see
+    * audit_capture_crosspart_update_row.  Runs once per moved row, so the lookups
     * use the per-row context.
     */
    oldcxt = audit_row_begin();
@@ -3591,13 +3592,24 @@ audit_capture_crosspart_update_row(ResultRelInfo *rootRelInfo,
    /*
     * The caller already decided this move should be audited (see
     * dbblue_audit_crosspart_update_wanted), which may have matched the source
-    * partition rather than the root.  The move is always recorded against the
-    * root (queried) table, whose descriptor both images were converted to, so
-    * resolve its name directly rather than re-checking is_tracked here.
+    * partition rather than the root.  The images were converted to the root
+    * (queried) table's descriptor, so rel stays the root, but the row is
+    * logged under the name is_tracked() matched, as every other change is.
+    * The root's own name is wrong when the UPDATE named an intermediate
+    * partitioned table: "UPDATE pt_us" moving a row between two partitions
+    * of pt_us, with pt listed, was logged as pt_us while every other change
+    * to those rows is logged as pt.  The answers are cached, so asking again
+    * costs nothing.  Should tracking have changed in between, fall back to
+    * the root's own name.
     */
    rel = rootRelInfo->ri_RelationDesc;
-   nspname = get_namespace_name(RelationGetNamespace(rel));
-   relname = RelationGetRelationName(rel);
+   if (!dbblue_audit_table_is_tracked(rel, &nspname, &relname) &&
+       !(srcrel != NULL &&
+         dbblue_audit_table_is_tracked(srcrel, &nspname, &relname)))
+   {
+       nspname = get_namespace_name(RelationGetNamespace(rel));
+       relname = RelationGetRelationName(rel);
+   }
 
    audit_in_progress = true;
    PG_TRY();
