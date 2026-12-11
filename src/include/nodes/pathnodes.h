@@ -21,6 +21,7 @@
 #include "nodes/params.h"
 #include "nodes/parsenodes.h"
 #include "storage/block.h"
+#include "utils/dbblue_relmod.h"
 
 /*
  * Path generation strategies.
@@ -165,6 +166,22 @@ typedef enum UpperRelationKind
  * the field type; in others, doing so would lead to infinite recursion.)
  *----------
  */
+/*
+ * DBblue: per-planner-invocation offset-flip state.  One instance lives in
+ * PlannerGlobal, so nested planners (SPI, inlined SQL functions) each get
+ * their own state with no save/restore.  PlannerGlobal is shared with all
+ * subroots of the invocation, so readers must additionally check
+ * PlannerInfo->parent_root == NULL to restrict the flip to the top-level
+ * query.
+ */
+typedef struct DBBlueFlipState
+{
+	bool		did_flip;
+	Oid			reloid;
+	int64		fp;
+	DBBlueRelModStamp stamp;
+} DBBlueFlipState;
+
 typedef struct PlannerGlobal
 {
 	pg_node_attr(no_copy_equal, no_read, no_query_jumble)
@@ -267,6 +284,9 @@ typedef struct PlannerGlobal
 
 	/* hash table for NOT NULL attnums of relations */
 	struct HTAB *rel_notnullatts_hash pg_node_attr(read_write_ignore);
+
+	/* DBblue offset-flip state for this planner invocation */
+	DBBlueFlipState dbblue_flip pg_node_attr(read_write_ignore);
 
 	/* extension state */
 	void	  **extension_state pg_node_attr(read_write_ignore);

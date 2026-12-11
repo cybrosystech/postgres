@@ -5,6 +5,7 @@ backend_sources += files(
   'catcache.c',
   'dbblue_countcache.c',
   'dbblue_predfingerprint.c',
+  'dbblue_prefixstats.c',
   'dbblue_relmod.c',
   'evtcache.c',
   'funccache.c',

@@ -21,14 +21,22 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/stratnum.h"
+#include "access/table.h"
 #include "catalog/catalog.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_inherits.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/queryjumble.h"
 #include "optimizer/optimizer.h"
+#include "parser/parse_clause.h"
 #include "utils/dbblue_predfingerprint.h"
 #include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
 
 typedef struct CacheabilityCtx
 {
@@ -110,6 +118,33 @@ dbblue_predicate_fingerprint(Oid reloid, Node *quals)
 	if (get_rel_relkind(reloid) == RELKIND_FOREIGN_TABLE)
 		return INT64CONST(0);
 
+	/*
+	 * Row-level security makes the set of visible rows depend on the
+	 * current role, while the cache key carries no role or policy
+	 * component: a count captured under one role would be served to
+	 * another sharing this backend (SET ROLE, connection pooling).
+	 * Policies can also read GUCs, so keying by role alone would not be
+	 * sound either.  The relcache callback already drops entries when
+	 * RLS is enabled by DDL, but role switches are not invalidations,
+	 * so refuse to fingerprint RLS relations outright.
+	 */
+	{
+		HeapTuple	tuple;
+		Form_pg_class classform;
+		bool		rls_enabled;
+
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(reloid));
+		if (!HeapTupleIsValid(tuple))
+			return INT64CONST(0);
+		classform = (Form_pg_class) GETSTRUCT(tuple);
+		rls_enabled = (classform->relrowsecurity ||
+					   classform->relforcerowsecurity);
+		ReleaseSysCache(tuple);
+
+		if (rls_enabled)
+			return INT64CONST(0);
+	}
+
 	(void) predicate_cacheability_walker(quals, &ctx);
 	if (ctx.rejected)
 		return INT64CONST(0);
@@ -146,4 +181,143 @@ dbblue_predicate_fingerprint(Oid reloid, Node *quals)
 		hash = INT64CONST(1);
 
 	return hash;
+}
+
+/* ------------------------------------------------------------------ */
+/*	Total-order check for the OFFSET flip                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The flip equates DESC position p with ASC position N+1-p, which holds only
+ * if no two qualifying rows tie.  Tied rows have no defined order, and the
+ * plans on either side of the flip pick different ones (a top-N sort for the
+ * unflipped pages, an index scan for the flipped ones), so walking the pages
+ * repeats some rows and skips others.  The flip must therefore be refused
+ * unless the ORDER BY provably determines the order completely.
+ */
+
+/*
+ * Does this index make the ordering total?  It must be a usable unique index
+ * (valid, live, immediate, non-partial, no expression columns) whose every key
+ * column appears in the ORDER BY as a plain column, with a sort operator from
+ * that index column's own operator family and the same collation, so that
+ * "tie under the sort" and "equal under the index" are the same relation.
+ * Each such column must be NOT NULL, since a unique index admits any number of
+ * NULLs, unless the index is NULLS NOT DISTINCT.
+ */
+static bool
+unique_index_covered(Relation heap, Relation idx, int nsort,
+					 const AttrNumber *sattno, const Oid *sop,
+					 const Oid *scoll)
+{
+	Form_pg_index ind = idx->rd_index;
+
+	if (!ind->indisunique || !ind->indisvalid || !ind->indislive ||
+		!ind->indimmediate)
+		return false;
+	if (RelationGetIndexPredicate(idx) != NIL)
+		return false;
+
+	for (int i = 0; i < ind->indnkeyatts; i++)
+	{
+		AttrNumber	attno = ind->indkey.values[i];
+		bool		covered = false;
+
+		if (attno <= 0)
+			return false;		/* expression column */
+
+		for (int j = 0; j < nsort && !covered; j++)
+		{
+			int			strat;
+
+			if (sattno[j] != attno || scoll[j] != idx->rd_indcollation[i])
+				continue;
+			strat = get_op_opfamily_strategy(sop[j], idx->rd_opfamily[i]);
+			if (strat != BTLessStrategyNumber &&
+				strat != BTGreaterStrategyNumber)
+				continue;
+			if (!ind->indnullsnotdistinct &&
+				TupleDescCompactAttr(RelationGetDescr(heap),
+									 attno - 1)->attnullability !=
+				ATTNULLABLE_VALID)
+				continue;
+			covered = true;
+		}
+		if (!covered)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * dbblue_order_is_total
+ *
+ * Called by the planner only when the flip is otherwise about to fire, so the
+ * (relcache-resident) index list is consulted on that path alone.  The check
+ * is conservative: an ORDER BY item that is not a plain column of the relation
+ * contributes nothing (it does not block the flip -- "lower(name), id" is
+ * total through id), and anything unrecognised counts as not covered, which
+ * can only cost a flip, never produce a wrong page.
+ */
+bool
+dbblue_order_is_total(Query *parse, Oid reloid)
+{
+	int			nsort = list_length(parse->sortClause);
+	AttrNumber *sattno;
+	Oid		   *sop;
+	Oid		   *scoll;
+	int			n = 0;
+	ListCell   *lc;
+	List	   *indexes;
+	Relation	heap;
+	bool		total = false;
+
+	if (list_length(parse->rtable) != 1 || nsort == 0)
+		return false;
+
+	sattno = palloc(nsort * sizeof(AttrNumber));
+	sop = palloc(nsort * sizeof(Oid));
+	scoll = palloc(nsort * sizeof(Oid));
+
+	foreach(lc, parse->sortClause)
+	{
+		SortGroupClause *sgc = (SortGroupClause *) lfirst(lc);
+		Node	   *expr = (Node *) get_sortgroupclause_tle(sgc, parse->targetList)->expr;
+		Oid			collid = exprCollation(expr);	/* COLLATE is a RelabelType */
+
+		while (IsA(expr, RelabelType))
+			expr = (Node *) ((RelabelType *) expr)->arg;
+		if (IsA(expr, Var))
+		{
+			Var		   *var = (Var *) expr;
+
+			if (var->varno == 1 && var->varlevelsup == 0 && var->varattno > 0)
+			{
+				sattno[n] = var->varattno;
+				sop[n] = sgc->sortop;
+				scoll[n] = collid;
+				n++;
+			}
+		}
+	}
+
+	/* the parser already holds this lock; re-taking it is free */
+	heap = table_open(reloid, AccessShareLock);
+	indexes = RelationGetIndexList(heap);
+	foreach(lc, indexes)
+	{
+		Relation	idx = index_open(lfirst_oid(lc), AccessShareLock);
+
+		total = unique_index_covered(heap, idx, n, sattno, sop, scoll);
+		index_close(idx, NoLock);
+		if (total)
+			break;
+	}
+	list_free(indexes);
+	table_close(heap, NoLock);
+
+	if (!total)
+		ereport(DEBUG1,
+				(errmsg("dbblue offset-flip: refusing flip (ORDER BY is not a total order: no unique key is covered by the sort columns)")));
+	return total;
 }

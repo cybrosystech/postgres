@@ -36,4 +36,12 @@
  */
 extern int64 dbblue_predicate_fingerprint(Oid reloid, Node *quals);
 
+/*
+ * True if the query's ORDER BY is provably a total order over the rows of its
+ * single base relation, i.e. some unique key is wholly covered by the sort
+ * columns.  The OFFSET flip is only sound for a total order.  Conservative:
+ * anything not recognised counts as "not total".
+ */
+extern bool dbblue_order_is_total(Query *parse, Oid reloid);
+
 #endif							/* DBBLUE_PREDFINGERPRINT_H */

@@ -12,14 +12,20 @@
  * shared memory mapping a relation OID to a monotonically increasing
  * "write stamp".  The stamp is bumped
  *
- *	 (a) on the first write to the relation by a transaction, and
- *	 (b) again just before that transaction's commit becomes visible.
+ *	 (a) on the first write to the relation by a transaction,
+ *	 (b) again just before that transaction's commit becomes visible, and
+ *	 (c) again immediately after the commit is visible to new snapshots.
  *
- * Both bumps are needed.  (a) alone would miss a transaction that wrote
- * before a count was captured and committed after it -- the new rows would
- * become visible with no intervening stamp change.  (b) alone would miss
- * nothing for correctness but would delay invalidation until commit, which
- * is harmless; keeping both simply makes the window as tight as possible.
+ * (a) alone would miss a transaction that wrote before a count was captured
+ * and committed after it.  (b) alone is still not enough: a reader can read
+ * the stamp after (b) but take a snapshot before the commit is visible, and
+ * would pair a pre-write count with a post-write stamp.  (c) closes that by
+ * guaranteeing that any stamp reading which includes a not-yet-visible
+ * write is invalidated once the write becomes visible.  The shared
+ * commit_epoch advances at the same post-visibility point so the COUNT
+ * cache can refuse to cache a count whose snapshot predates a commit that
+ * became visible while the scan ran.
+ *
  * Bumping in the abort path too is conservative and therefore safe.
  *
  * The table is direct-mapped: a relation lands in one slot chosen by
@@ -66,6 +72,7 @@ typedef struct DBBlueRelModShared
 	slock_t		mutex;
 	uint64		next_stamp;		/* monotonic; values are never reused */
 	uint64		global_epoch;	/* bumped only for cluster-wide sweeps */
+	uint64		commit_epoch;	/* bumped when tracked writes become visible */
 	DBBlueRelModSlot slots[DBBLUE_RELMOD_NSLOTS];
 } DBBlueRelModShared;
 
@@ -130,6 +137,7 @@ DBBlueRelModShmemInit(void *arg)
 	 */
 	relmod->next_stamp = 1;
 	relmod->global_epoch = 0;
+	relmod->commit_epoch = 0;
 
 	for (i = 0; i < DBBLUE_RELMOD_NSLOTS; i++)
 	{
@@ -146,19 +154,12 @@ relmod_slot_index(Oid reloid)
 }
 
 /*
- * Bump the shared stamp for one relation.
+ * Bump one relation's slot.  Caller must hold relmod->mutex.
  */
 static void
-relmod_bump(Oid reloid)
+relmod_bump_slot_locked(Oid reloid)
 {
-	uint32		idx;
-
-	if (relmod == NULL || !OidIsValid(reloid))
-		return;
-
-	idx = relmod_slot_index(reloid);
-
-	SpinLockAcquire(&relmod->mutex);
+	uint32		idx = relmod_slot_index(reloid);
 
 	/*
 	 * Taking the slot from another relation erases that relation's stamp back
@@ -177,7 +178,19 @@ relmod_bump(Oid reloid)
 
 	relmod->slots[idx].reloid = reloid;
 	relmod->slots[idx].stamp = ++relmod->next_stamp;
+}
 
+/*
+ * Bump the shared stamp for one relation.
+ */
+static void
+relmod_bump(Oid reloid)
+{
+	if (relmod == NULL || !OidIsValid(reloid))
+		return;
+
+	SpinLockAcquire(&relmod->mutex);
+	relmod_bump_slot_locked(reloid);
 	SpinLockRelease(&relmod->mutex);
 }
 
@@ -207,7 +220,7 @@ dbblue_relmod_invalidate_all(void)
 }
 
 DBBlueRelModStamp
-dbblue_relmod_read(Oid reloid)
+dbblue_relmod_read_with_commit_epoch(Oid reloid, uint64 *commit_epoch)
 {
 	DBBlueRelModStamp result;
 	uint32		idx;
@@ -215,6 +228,8 @@ dbblue_relmod_read(Oid reloid)
 	result.stamp = 0;
 	result.slot_gen = 0;
 	result.global_epoch = 0;
+	if (commit_epoch != NULL)
+		*commit_epoch = 0;
 
 	if (relmod == NULL || !OidIsValid(reloid))
 	{
@@ -236,15 +251,28 @@ dbblue_relmod_read(Oid reloid)
 	 * A slot holding a different relation leaves stamp at 0: this relation has
 	 * no recorded history here.  The slot generation still comes back, and it
 	 * is what distinguishes "never written" from "written, then displaced".
+	 *
+	 * The commit epoch is read under the same lock hold as the stamp.
+	 * dbblue_relmod_commit_visible() bumps the epoch and the written
+	 * relations' stamps inside one critical section, so a reader here sees
+	 * either the pre-commit or the post-commit pair, never a mix.
 	 */
 	if (relmod->slots[idx].reloid == reloid)
 		result.stamp = relmod->slots[idx].stamp;
 	result.slot_gen = relmod->slots[idx].generation;
 	result.global_epoch = relmod->global_epoch;
+	if (commit_epoch != NULL)
+		*commit_epoch = relmod->commit_epoch;
 
 	SpinLockRelease(&relmod->mutex);
 
 	return result;
+}
+
+DBBlueRelModStamp
+dbblue_relmod_read(Oid reloid)
+{
+	return dbblue_relmod_read_with_commit_epoch(reloid, NULL);
 }
 
 void
@@ -292,6 +320,55 @@ dbblue_relmod_bump_xact_rels(void)
 
 	foreach(lc, xact_written_rels)
 		relmod_bump(lfirst_oid(lc));
+}
+
+uint64
+dbblue_relmod_current_commit_epoch(void)
+{
+	uint64		epoch = 0;
+
+	if (relmod == NULL)
+		return epoch;
+
+	SpinLockAcquire(&relmod->mutex);
+	epoch = relmod->commit_epoch;
+	SpinLockRelease(&relmod->mutex);
+
+	return epoch;
+}
+
+void
+dbblue_relmod_commit_visible(void)
+{
+	ListCell   *lc;
+
+	if (!dbblue_track_relation_writes ||
+		relmod == NULL ||
+		xact_written_rels == NIL)
+		return;
+
+	/*
+	 * Advance the commit epoch and re-bump every written relation in one
+	 * critical section, so a reader cannot observe the new stamps without
+	 * also observing the new epoch (or vice versa).
+	 */
+	SpinLockAcquire(&relmod->mutex);
+	relmod->commit_epoch++;
+	foreach(lc, xact_written_rels)
+		relmod_bump_slot_locked(lfirst_oid(lc));
+	SpinLockRelease(&relmod->mutex);
+}
+
+void
+dbblue_relmod_commit_visible_global(void)
+{
+	if (!dbblue_track_relation_writes || relmod == NULL)
+		return;
+
+	SpinLockAcquire(&relmod->mutex);
+	relmod->global_epoch++;
+	relmod->commit_epoch++;
+	SpinLockRelease(&relmod->mutex);
 }
 
 void

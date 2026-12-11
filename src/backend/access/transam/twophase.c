@@ -1606,6 +1606,15 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	ProcArrayRemove(proc, latestXid);
 
 	/*
+	 * DBblue: the prepared commit is now visible to new snapshots.  The
+	 * invalidate_all() above ran before visibility and cannot order a stamp
+	 * read against a snapshot taken in between, so advance the epochs once
+	 * more now that ProcArrayRemove() has made the commit visible.
+	 */
+	if (isCommit)
+		dbblue_relmod_commit_visible_global();
+
+	/*
 	 * In case we fail while running the callbacks, mark the gxact invalid so
 	 * no one else will try to commit/rollback, and so it will be recycled if
 	 * we fail after this point.  It is still locked by our backend so it

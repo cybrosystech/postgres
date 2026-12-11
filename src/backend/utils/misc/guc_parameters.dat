@@ -1054,6 +1054,15 @@
   max => '1024',
 },
 
+{ name => 'dbblue_index_selectivity', type => 'real', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Selectivity threshold for the DBblue ordered index only guard.',
+  flags => 'GUC_EXPLAIN',
+  variable => 'dbblue_index_selectivity',
+  boot_val => '0.2',
+  min => '0.0',
+  max => '1.0',
+},
+
 { name => 'dbblue_max_pin_size_percent', type => 'int', context => 'PGC_SIGHUP', group => 'RESOURCES_MEM',
   short_desc => 'Max percentage of shared_buffers used for pinned tables.',
   long_desc => 'The pinned share is a reservation: pinned pages are not released automatically, even if the pinned tables go unused. If the rest of the workload needs more cache, lower this setting or raise shared_buffers.',
@@ -1111,6 +1120,15 @@
   check_hook => 'check_dbblue_pinner_enabled',
   variable => 'DBBluePinner_enabled',
   boot_val => 'false',
+},
+
+{ name => 'dbblue_prefix_probe_time', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_METHOD',
+  short_desc => 'Wall-clock time budget in milliseconds for the direction-aware prefix probe (0 disables probing).',
+  flags => 'GUC_EXPLAIN | GUC_UNIT_MS',
+  variable => 'dbblue_prefix_probe_time',
+  boot_val => '5',
+  min => '0',
+  max => '100',
 },
 
 { name => 'dbblue_repack_database', type => 'string', context => 'PGC_SIGHUP', group => 'VACUUM_AUTOVACUUM',

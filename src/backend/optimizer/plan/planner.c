@@ -66,6 +66,7 @@
 #include "utils/fmgroids.h"
 #include "utils/dbblue_countcache.h"
 #include "utils/dbblue_predfingerprint.h"
+#include "utils/dbblue_prefixstats.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
@@ -76,6 +77,7 @@ int			debug_parallel_query = DEBUG_PARALLEL_OFF;
 bool		parallel_leader_participation = true;
 bool		enable_distinct_reordering = true;
 bool		dbblue_offset_flip = false; /* enable offset-flip planner rewrite */
+double 		dbblue_index_selectivity = 0.2;
 
 /* Hook for plugins to get control in planner() */
 planner_hook_type planner_hook = NULL;
@@ -421,6 +423,96 @@ dbblue_flip_sortclauses(List *sortcls)
 	return result;
 }
 
+/*
+ * dbblue_flip_shape_refusal -- return NULL if the query's output is one row
+ * per qualifying table row, in table-row order, so the flip's positional
+ * arithmetic (OFFSET N-K-L, with N the cached count of qualifying rows) is
+ * valid; otherwise return a short reason the flip must be refused.
+ *
+ * The flip's duality (DESC position p == ASC position N+1-p) holds only when
+ * the number of output rows equals N.  DISTINCT / DISTINCT ON, aggregates,
+ * GROUP BY / HAVING and set-returning functions change that count; window
+ * functions and volatile target-list expressions depend on the order in which
+ * rows are produced, which the flip reverses; row-locking clauses would take
+ * locks in the opposite order (deadlock risk) and with SKIP LOCKED would
+ * change which rows form the window.
+ *
+ * This runs before subquery_planner(), so the parser-set flags are used.
+ */
+static const char *
+dbblue_flip_shape_refusal(Query *parse)
+{
+	if (parse->distinctClause != NIL)
+		return "DISTINCT / DISTINCT ON";
+	if (parse->hasAggs || parse->groupClause != NIL ||
+		parse->groupingSets != NIL || parse->havingQual != NULL)
+		return "aggregate / GROUP BY / HAVING";
+	if (parse->hasTargetSRFs)
+		return "set-returning function in target list";
+	if (parse->hasWindowFuncs)
+		return "window function";
+	if (parse->rowMarks != NIL)
+		return "row-locking clause";
+	if (contain_volatile_functions((Node *) parse->targetList))
+		return "volatile expression in target list";
+	return NULL;
+}
+
+/*
+ * DBblue: offset-flip state lives in PlannerGlobal.dbblue_flip (one instance
+ * per standard_planner() call).  Read in create_ordered_paths() to guard
+ * against ordering-only index scans via direction-aware prefix statistics
+ * when global selectivity is low.  Because PlannerGlobal is shared with all
+ * subroots of the invocation, the guard additionally requires
+ * root->parent_root == NULL so subqueries never see the top-level flip.
+ */
+
+/*
+ * Return the underlying ordering-only IndexPath (no index qual clauses,
+ * provides root->sort_pathkeys) through unary and parallel wrapper paths,
+ * or NULL if path is not an ordering-only index scan.
+ */
+static IndexPath *
+dbblue_find_ordering_only_index(PlannerInfo *root, Path *path)
+{
+	if (path == NULL)
+		return NULL;
+
+	/*
+	 * IndexPath is the leaf we are looking for: no index qual clauses,
+	 * but it provides pathkeys (ordering).
+	 */
+	if (IsA(path, IndexPath))
+	{
+		IndexPath  *ip = (IndexPath *) path;
+
+		if (ip->indexclauses == NIL &&
+			pathkeys_contained_in(root->sort_pathkeys,
+								  ip->path.pathkeys))
+			return ip;
+		return NULL;
+	}
+
+	/* Unary wrapper path nodes — recurse into the child. */
+	if (IsA(path, ProjectionPath))
+		return dbblue_find_ordering_only_index(root, ((ProjectionPath *) path)->subpath);
+
+	if (IsA(path, LimitPath))
+		return dbblue_find_ordering_only_index(root, ((LimitPath *) path)->subpath);
+
+	if (IsA(path, MaterialPath))
+		return dbblue_find_ordering_only_index(root, ((MaterialPath *) path)->subpath);
+
+	/* Parallel paths (Gather and Gather Merge) */
+	if (IsA(path, GatherPath))
+		return dbblue_find_ordering_only_index(root, ((GatherPath *) path)->subpath);
+
+	if (IsA(path, GatherMergePath))
+		return dbblue_find_ordering_only_index(root, ((GatherMergePath *) path)->subpath);
+
+	return NULL;
+}
+
 PlannedStmt *
 standard_planner(Query *parse, const char *query_string, int cursorOptions,
 				 ParamListInfo boundParams, ExplainState *es)
@@ -439,7 +531,6 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	int64		dbblue_fp = INT64CONST(0);
 	Oid			dbblue_reloid = InvalidOid;
 	List	   *dbblue_orig_sortclause = NIL;
-	bool		dbblue_did_flip = false;
 
 	/*
 	 * Set up global state for this planner invocation.  This data is needed
@@ -448,6 +539,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * PlannerInfo.
 	 */
 	glob = makeNode(PlannerGlobal);
+	glob->dbblue_flip.did_flip = false;
+	glob->dbblue_flip.reloid = InvalidOid;
+	glob->dbblue_flip.fp = INT64CONST(0);
+	memset(&glob->dbblue_flip.stamp, 0, sizeof(DBBlueRelModStamp));
 
 	glob->boundParams = boundParams;
 	glob->subplans = NIL;
@@ -633,7 +728,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	{
 		RangeTblEntry *rte = linitial_node(RangeTblEntry, parse->rtable);
 
-		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+		/*
+		 * TABLESAMPLE lives on the RTE, not in jointree->quals, so the
+		 * predicate fingerprint cannot see it.  Sampled queries must not share
+		 * a cache key with unsampled ones.
+		 */
+		if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid) &&
+			rte->tablesample == NULL)
 		{
 			int64		fp = dbblue_predicate_fingerprint(rte->relid,
 														  parse->jointree->quals);
@@ -647,7 +748,8 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 				if (dbblue_offset_flip &&
 					parse->sortClause != NIL &&
 					parse->limitOffset != NULL &&
-					parse->limitCount != NULL)
+					parse->limitCount != NULL &&
+					parse->limitOption == LIMIT_OPTION_COUNT)
 				{
 					/*
 					 * OFFSET/LIMIT are typically an int4 literal wrapped in
@@ -662,7 +764,13 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 					int64		K = dbblue_extract_offset_int64(folded_off);
 					int64		L = dbblue_extract_offset_int64(folded_lim);
 
-					if (K > 0 && L > 0)
+					const char *refusal = dbblue_flip_shape_refusal(parse);
+
+					if (refusal != NULL)
+						ereport(DEBUG1,
+								(errmsg("dbblue offset-flip: refusing flip (%s)",
+										refusal)));
+					else if (K > 0 && L > 0)
 					{
 						const CountCacheEntry *ce =
 							dbblue_countcache_lookup(dbblue_reloid, dbblue_fp);
@@ -670,7 +778,6 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 						if (ce != NULL)
 						{
 							int64		N = ce->count;
-							int64		new_off = N - K - L;
 
 							/*
 							 * Flip when K is past the midpoint and there are
@@ -680,8 +787,14 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 							 * (N - K) so the reversed scan fetches exactly
 							 * the right tuples.
 							 */
-							if (K > N / 2 && K < N)
+							if (K > N / 2 && K < N &&
+								dbblue_order_is_total(parse, dbblue_reloid))
 							{
+								/*
+								 * Safe from overflow only here: K < N makes
+								 * N - K positive, and L > 0.
+								 */
+								int64		new_off = N - K - L;
 								List	   *flipped =
 									dbblue_flip_sortclauses(parse->sortClause);
 
@@ -705,7 +818,10 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 															   sizeof(int64),
 															   Int64GetDatum(actual_lim),
 															   false, true);
-									dbblue_did_flip = true;
+									glob->dbblue_flip.did_flip = true;
+									glob->dbblue_flip.reloid = dbblue_reloid;
+									glob->dbblue_flip.fp = dbblue_fp;
+									glob->dbblue_flip.stamp = dbblue_relmod_read(dbblue_reloid);
 									ereport(DEBUG1,
 											(errmsg("dbblue offset-flip: rel=%s N=%lld K=%lld L=%lld new_off=%lld",
 													get_rel_name(dbblue_reloid),
@@ -738,9 +854,29 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 	 * order.  At this point top_plan delivers at most LIMIT rows, so the
 	 * Sort is essentially free.
 	 */
-	if (dbblue_did_flip)
-		top_plan = (Plan *) make_sort_from_sortclauses(dbblue_orig_sortclause,
+	if (glob->dbblue_flip.did_flip)
+	{
+		Sort	   *sort_plan = make_sort_from_sortclauses(dbblue_orig_sortclause,
 													   top_plan);
+
+		/*
+		 * initPlans must sit on the topmost plan node of the query level or
+		 * SS_finalize_plan() fails with "plan should not reference subplan's
+		 * variable" -- the same reason materialize_finished_plan() moves
+		 * them up.  The child's cost already includes its initPlans' cost,
+		 * and sorting at most LIMIT rows is ~free, so the child's figures
+		 * are the right ones for the Sort as well.
+		 */
+		sort_plan->plan.initPlan = top_plan->initPlan;
+		top_plan->initPlan = NIL;
+		sort_plan->plan.startup_cost = top_plan->startup_cost;
+		sort_plan->plan.total_cost = top_plan->total_cost;
+		sort_plan->plan.plan_rows = top_plan->plan_rows;
+		sort_plan->plan.plan_width = top_plan->plan_width;
+		sort_plan->plan.parallel_safe = top_plan->parallel_safe;
+
+		top_plan = (Plan *) sort_plan;
+	}
 
 	/*
 	 * If creating a plan for a scrollable cursor, make sure it can run
@@ -934,6 +1070,19 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
 
 	if (glob->partition_directory != NULL)
 		DestroyPartitionDirectory(glob->partition_directory);
+
+	/*
+	 * Record flip provenance on the PlannedStmt so the plan cache can
+	 * revalidate the baked OFFSET/LIMIT constants against the relation's
+	 * write stamp before reusing this plan.
+	 */
+	if (glob->dbblue_flip.did_flip)
+	{
+		result->dbblue_flip_reloid = glob->dbblue_flip.reloid;
+		result->dbblue_flip_stamp = glob->dbblue_flip.stamp.stamp;
+		result->dbblue_flip_slot_gen = glob->dbblue_flip.stamp.slot_gen;
+		result->dbblue_flip_epoch = glob->dbblue_flip.stamp.global_epoch;
+	}
 
 	return result;
 }
@@ -5860,7 +6009,99 @@ create_ordered_paths(PlannerInfo *root,
 												input_path->pathkeys, &presorted_keys);
 
 		if (is_sorted)
+		{
+			/*
+			 * DBblue: If offset-flip occurred, guard against ordering-only
+			 * index paths with low global selectivity by inspecting
+			 * direction-aware prefix statistics.
+			 *
+			 * PlannerGlobal is shared with all subroots, so the flip state
+			 * is only honoured at the top query level (parent_root == NULL);
+			 * subqueries must not probe with the outer relation's OID.  The
+			 * flip gate admits only single-relation queries, so at the top
+			 * level a RELOPT_BASEREL input_rel is the flipped relation.
+			 *
+			 * Rejecting an ordering-only path is only safe when a sort
+			 * fallback exists.  Only the cheapest total path gets a Sort
+			 * stacked on it below, so skip the guard if input_path is that
+			 * cheapest path.
+			 */
+			if (root->parent_root == NULL &&
+				root->glob->dbblue_flip.did_flip &&
+				input_rel->reloptkind == RELOPT_BASEREL &&
+				input_path != cheapest_input_path &&
+				input_rel->tuples > 1000.0)
+			{
+				IndexPath  *ip = dbblue_find_ordering_only_index(root, input_path);
+
+				if (ip != NULL)
+				{
+					double		total_tuples = (double) input_rel->tuples;
+					double		match_rows   = (double) input_rel->rows;
+					double		selectivity  = match_rows / total_tuples;
+
+					if (selectivity <= dbblue_index_selectivity)
+					{
+						bool		probe_ok = false;
+						double		prefix_sel;
+
+						prefix_sel = dbblue_prefix_get_selectivity(root->glob->dbblue_flip.reloid,
+																   ip->indexinfo->indexoid,
+																   ip->indexscandir,
+																   root->glob->dbblue_flip.fp,
+																   input_rel->baserestrictinfo,
+																   &probe_ok);
+						/*
+						 * The probe could not run (probing disabled by
+						 * dbblue_prefix_probe_time = 0, recovery, no active
+						 * snapshot, write tracking off, or this transaction
+						 * wrote the relation).  With no measurement there is
+						 * no evidence the index scan reaches qualifying rows
+						 * cheaply, so reject the candidate conservatively.
+						 */
+						if (!probe_ok)
+						{
+							ereport(DEBUG1,
+									(errmsg("dbblue offset-flip: rejecting ordering-only index scan "
+											"(global sel=%.3f <= %.2f, prefix probe unavailable)",
+											selectivity, dbblue_index_selectivity)));
+							continue;
+						}
+
+						/*
+						 * Keep the candidate unless the starting end of the
+						 * scan is clearly sparser than the table as a whole.
+						 * The cost model already priced this path on the
+						 * global selectivity, so a prefix at least half as
+						 * dense as that is no worse than what it assumed,
+						 * and the sort alternative is left to win on cost.
+						 * What the guard must catch is matches clustered far
+						 * from the starting end, where the scan would walk
+						 * many non-matching entries first: prefix density
+						 * well below the global density, down to 0 (no match
+						 * in the sample).
+						 *
+						 * An absolute floor would be the wrong test: a
+						 * uniform 10% predicate has prefix density 0.10 yet
+						 * the scan needs only about (offset + limit) / 0.10
+						 * entries.  selectivity is rows / tuples with rows
+						 * clamped to >= 1, so it is positive here.
+						 */
+						if (prefix_sel < 0.50 * selectivity)
+						{
+							ereport(DEBUG1,
+									(errmsg("dbblue offset-flip: rejecting ordering-only index scan "
+											"(global sel=%.3f <= %.2f, probed prefix density %.3f < 0.5 x global%s)",
+											selectivity, dbblue_index_selectivity,
+											prefix_sel,
+											prefix_sel <= 0.0 ? ", no matches in sample" : "")));
+							continue;
+						}
+					}
+				}
+			}
 			sorted_path = input_path;
+		}
 		else
 		{
 			/*

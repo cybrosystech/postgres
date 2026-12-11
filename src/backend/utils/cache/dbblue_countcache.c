@@ -36,11 +36,14 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/pg_type_d.h"
+#include "catalog/pg_aggregate.h"
 #include "executor/execdesc.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/primnodes.h"
 #include "tcop/dest.h"
 #include "utils/dbblue_countcache.h"
 #include "utils/dbblue_relmod.h"
@@ -72,6 +75,7 @@ typedef struct PendingCount
 	int64		fingerprint;
 	int64		count;
 	DBBlueRelModStamp relmod;	/* stamp as of capture */
+	uint64		snapshot_epoch;	/* commit epoch of the count's snapshot */
 } PendingCount;
 
 static List *pending_counts = NIL;
@@ -190,10 +194,13 @@ dbblue_countcache_lookup(Oid reloid, int64 fingerprint)
 }
 
 void
-dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
+dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count,
+						 uint64 snapshot_epoch)
 {
 	PendingCount *pc;
 	MemoryContext oldcxt;
+	DBBlueRelModStamp stamp;
+	uint64		current_epoch = 0;
 
 	if (!dbblue_count_cache)
 		return;
@@ -215,6 +222,23 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
 	 */
 	if (dbblue_relmod_xact_wrote(reloid))
 		return;
+
+	/*
+	 * The count describes the rows visible to the snapshot it ran under.
+	 * If any tracked write became visible between that snapshot's birth and
+	 * now, the count may not match what a fresh reader of the same snapshot
+	 * horizon would see relative to the stamp we are about to record, so
+	 * refuse to cache it.  This is what keeps a REPEATABLE READ transaction
+	 * whose snapshot predates a concurrent commit from poisoning the cache.
+	 *
+	 * The stamp and the current commit epoch are read in one locked
+	 * critical section: dbblue_relmod_commit_visible() bumps both together,
+	 * so we can never pair a pre-commit epoch with a post-commit stamp (or
+	 * vice versa).
+	 */
+	stamp = dbblue_relmod_read_with_commit_epoch(reloid, &current_epoch);
+	if (snapshot_epoch != current_epoch)
+		return;
 	if (!IsTransactionState())
 		return;
 
@@ -231,7 +255,8 @@ dbblue_countcache_insert(Oid reloid, int64 fingerprint, int64 count)
 	pc->reloid = reloid;
 	pc->fingerprint = fingerprint;
 	pc->count = count;
-	pc->relmod = dbblue_relmod_read(reloid);
+	pc->relmod = stamp;
+	pc->snapshot_epoch = snapshot_epoch;
 	pending_counts = lappend(pending_counts, pc);
 	MemoryContextSwitchTo(oldcxt);
 }
@@ -285,8 +310,14 @@ countcache_publish_pending(void)
 
 		entry->count = pc->count;
 		entry->relmod = pc->relmod;
+		entry->snapshot_epoch = pc->snapshot_epoch;
 		entry->captured_at = GetCurrentTimestamp();
 		entry->hits = 0;
+
+		ereport(DEBUG1,
+				(errmsg("dbblue count cache: cached count for relation %u (count %lld)",
+						pc->reloid,
+						(long long) pc->count)));
 	}
 
 	pending_counts = NIL;
@@ -386,6 +417,7 @@ typedef struct CountCaptureDest
 	bool		shape_ok;		/* TupleDesc is single int8 attr */
 	int64		captured_count;	/* first row's first attribute */
 	bool		served_from_cache;	/* tuple came from the cache, not a scan */
+	uint64		snapshot_epoch;	/* commit epoch of queryDesc->snapshot */
 } CountCaptureDest;
 
 static bool
@@ -454,7 +486,7 @@ ccd_rShutdown(DestReceiver *self)
 	 */
 	if (ccd->shape_ok && ccd->tuples_seen == 1 && ccd->captured_count >= 0)
 		dbblue_countcache_insert(ccd->reloid, ccd->fingerprint,
-								 ccd->captured_count);
+								 ccd->captured_count, ccd->snapshot_epoch);
 }
 
 static void
@@ -468,6 +500,61 @@ ccd_rDestroy(DestReceiver *self)
 	 * executor memory context and harmless.
 	 */
 	(void) self;
+}
+
+
+/*
+ * Check whether the plan represents exactly an unfiltered,
+ * non-distinct COUNT(*) aggregate.
+ *
+ * This prevents other INT8 aggregates from entering or using
+ * the COUNT(*) cache.
+ */
+static bool
+dbblue_is_plain_count_star(Plan *plan)
+{
+    Agg         *agg;
+    TargetEntry *tle;
+    Aggref      *aggref;
+
+    /* Require a top-level Agg node. */
+    if (plan == NULL || !IsA(plan, Agg))
+        return false;
+
+    agg = (Agg *) plan;
+
+    /* Accept only a plain, non-grouped aggregate. */
+    if (agg->aggstrategy != AGG_PLAIN || agg->numCols != 0)
+        return false;
+
+    /* Reject HAVING conditions. */
+    if (plan->qual != NIL)
+        return false;
+
+    /* Require exactly one output expression. */
+    if (list_length(plan->targetlist) != 1)
+        return false;
+
+    tle = linitial_node(TargetEntry, plan->targetlist);
+
+    /* The output must directly be an aggregate expression. */
+    if (tle->resjunk || !IsA(tle->expr, Aggref))
+        return false;
+
+    aggref = (Aggref *) tle->expr;
+
+    /* Require COUNT(*) returning BIGINT. */
+    if (!aggref->aggstar ||
+        aggref->aggtype != INT8OID ||
+        aggref->aggargtypes != NIL ||
+        aggref->aggfilter != NULL ||
+        aggref->aggdistinct != NIL ||
+        aggref->aggorder != NIL ||
+        aggref->aggvariadic ||
+        aggref->aggkind != AGGKIND_NORMAL)
+        return false;
+
+    return true;
 }
 
 bool
@@ -486,12 +573,10 @@ dbblue_count_capture_install(QueryDesc *queryDesc)
 		return false;
 
 	/*
-	 * Cheap shape gate: only Agg-rooted plans are candidates.  This
-	 * keeps the wrapper off normal SELECT id, ... FROM ... paths.  The
-	 * TupleDesc check in ccd_rStartup is the final guard that rejects
-	 * non-COUNT aggregates (SUM, MAX, etc.).
-	 */
-	if (pstmt->planTree == NULL || !IsA(pstmt->planTree, Agg))
+	* Only capture results from a genuine COUNT(*) aggregate.
+	* Reject MAX, MIN, filtered COUNT, DISTINCT COUNT, etc.
+	*/
+	if (!dbblue_is_plain_count_star(pstmt->planTree))
 		return false;
 
 	ccd = (CountCaptureDest *) palloc0(sizeof(CountCaptureDest));
@@ -507,6 +592,8 @@ dbblue_count_capture_install(QueryDesc *queryDesc)
 	ccd->shape_ok = false;		/* set true in rStartup if natts/type ok */
 	ccd->captured_count = 0;
 	ccd->served_from_cache = false;
+	ccd->snapshot_epoch = (queryDesc->snapshot != NULL) ?
+		queryDesc->snapshot->dbblue_commit_epoch : 0;
 
 	queryDesc->dest = (DestReceiver *) ccd;
 	return true;
@@ -592,6 +679,7 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	TupleTableSlot *slot;
 	Datum		values[1];
 	bool		isnull[1];
+	EState	   *estate;
 
 	if (queryDesc == NULL)
 		return false;
@@ -602,8 +690,10 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	if (!OidIsValid(pstmt->dbblue_pred_reloid))
 		return false;
 
-	/* Must be an Agg-rooted plan (COUNT shape) */
-	if (pstmt->planTree == NULL || !IsA(pstmt->planTree, Agg))
+	/*
+	* Only serve cached results to a genuine COUNT(*) aggregate.
+	*/
+	if (!dbblue_is_plain_count_star(pstmt->planTree))
 		return false;
 
 	/* TupleDesc must be single INT8 column — same guard as ccd_rStartup */
@@ -615,6 +705,16 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	ce = dbblue_countcache_lookup(pstmt->dbblue_pred_reloid,
 								  pstmt->dbblue_pred_fingerprint);
 	if (ce == NULL)
+		return false;
+
+	/*
+	 * Never serve a count captured under a newer commit epoch to an older
+	 * snapshot: the older snapshot may not see rows the count includes.
+	 * A newer serving snapshot is fine -- if the relation stamp still
+	 * matches, unrelated commits cannot have changed this count.
+	 */
+	if (queryDesc->snapshot == NULL ||
+		queryDesc->snapshot->dbblue_commit_epoch < ce->snapshot_epoch)
 		return false;
 
 	ereport(DEBUG1,
@@ -643,7 +743,23 @@ dbblue_count_serve_if_cached(QueryDesc *queryDesc)
 	if (queryDesc->dest->receiveSlot == ccd_receiveSlot)
 		((CountCaptureDest *) queryDesc->dest)->served_from_cache = true;
 
+	estate = queryDesc->estate;
+	if (queryDesc->planstate && queryDesc->planstate->instrument)
+		InstrStartNode(queryDesc->planstate->instrument);
+
 	queryDesc->dest->receiveSlot(slot, queryDesc->dest);
+
+	/*
+	 * ExecutePlan is skipped, so do its bookkeeping here: count the row so
+	 * SPI, the command tag (CTAS, SELECT INTO, matviews) and statistics see
+	 * one processed tuple, and record it on the top node for EXPLAIN ANALYZE.
+	 * Mark the result served so a later ExecutorRun on this executor state
+	 * (cursor FETCH) returns end-of-data rather than another row.
+	 */
+	estate->es_processed++;
+	estate->es_dbblue_count_served = true;
+	if (queryDesc->planstate && queryDesc->planstate->instrument)
+		InstrStopNode(queryDesc->planstate->instrument, 1.0);
 
 	ExecDropSingleTupleTableSlot(slot);
 

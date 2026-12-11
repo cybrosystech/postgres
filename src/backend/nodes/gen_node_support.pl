@@ -170,6 +170,10 @@ my %manual_nodetag_number;
 # currently not required.
 push @scalar_types, qw(QualCost);
 
+# DBBlueFlipState is a plain-old-data struct (bool/Oid/int64/DBBlueRelModStamp,
+# itself POD), so straight assignment/memcmp is correct for it.
+push @scalar_types, qw(DBBlueFlipState);
+
 
 ## check that we have the expected number of files on the command line
 die "wrong number of input files, expected:\n@all_input_files\ngot:\n@ARGV\n"

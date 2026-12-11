@@ -180,6 +180,20 @@ typedef struct PlannedStmt
 	 */
 	int64		dbblue_pred_fingerprint;
 	Oid			dbblue_pred_reloid;
+
+	/*
+	 * DBblue offset-flip provenance.  When the flip rewrite fired, the
+	 * plan's OFFSET/LIMIT constants were derived from a COUNT(*) captured
+	 * under this relmod reading; a cached plan must be revalidated against
+	 * it before reuse or the window goes stale after writes.  The stamp is
+	 * stored as scalars so the node-support generator can copy/read/write
+	 * it; InvalidOid means "not flipped".  Fields mirror
+	 * DBBlueRelModStamp {stamp, slot_gen, global_epoch}.
+	 */
+	Oid			dbblue_flip_reloid;
+	uint64		dbblue_flip_stamp;
+	uint64		dbblue_flip_slot_gen;
+	uint64		dbblue_flip_epoch;
 } PlannedStmt;
 
 /* macro for fetching the Plan associated with a SubPlan node */

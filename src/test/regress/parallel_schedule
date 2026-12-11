@@ -209,6 +209,7 @@ test: global_partition_index
 # slot steal elsewhere may invalidate an entry, which only costs a recompute).
 # Run alone anyway so a failure here is unambiguous.
 test: dbblue_countcache
+test: dbblue_offsetflip
 
 # run tablespace test at the end because it drops the tablespace created during
 # setup that other tests may use.
