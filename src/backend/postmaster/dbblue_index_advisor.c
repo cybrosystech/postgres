@@ -117,7 +117,6 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
-#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -784,9 +783,7 @@ advisor_adopt_results_table(void)
  * defaults or index expressions on it run with the owner's rights.  That is
  * harmless on the owner's own table, but not on one another role made --
  * where CREATE on schema public was granted to it -- before the advisor did:
- * CREATE TABLE IF NOT EXISTS keeps whatever already has that name.  The
- * table also holds the text of other roles' statements, hidden as
- * pg_stat_statements hides it; see advisor_store_suggestion().
+ * CREATE TABLE IF NOT EXISTS keeps whatever already has that name.
  */
 static bool
 advisor_results_table_trusted(void)
@@ -1996,14 +1993,8 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
 														TEXTOID));
 	values[3] = CStringGetTextDatum(cand->suggestion);
 	values[4] = Int64GetDatum(entry->queryid);
-	/*
-	 * The table is the database owner's, so hide the text of statements of
-	 * roles the owner has no rights of, as pg_stat_statements does.
-	 */
-	values[5] = CStringGetTextDatum(has_privs_of_role(advisor_owner,
-													  entry->userid) ?
-									entry->query_text :
-									"<insufficient privilege>");
+	/* only statements of roles the owner has the rights of: advisor_load_workload() */
+	values[5] = CStringGetTextDatum(entry->query_text);
 	values[6] = Int64GetDatum(entry->calls);
 	values[7] = Float8GetDatum(entry->total_exec_ms);
 	values[8] = Float8GetDatum(baseline);
@@ -2942,21 +2933,25 @@ advisor_load_workload(void)
 						   "dbblue index advisor: reading pg_stat_statements");
 
 	/*
-	 * Leave out statements run by a superuser, unless that superuser owns the
-	 * database.  Planning runs code (the planner folds immutable functions),
-	 * and each statement is planned as the role that ran it, but under the
-	 * database's search_path and with the function bodies of today, not those
-	 * it ran with: for another superuser's statement, that runs the database
-	 * owner's code as superuser.  A superuser that owns the database, such as
-	 * Odoo connecting as a superuser "odoo", already controls that
-	 * search_path and that code, so planning its statements runs nothing it
-	 * does not run itself.
+	 * Only statements of roles whose rights the database owner has: its own,
+	 * and those of roles it is a member of -- all of a superuser owner's.
+	 * Planning runs code (the planner folds immutable functions), and each
+	 * statement is planned as the role that ran it, but under the database's
+	 * search_path, which the owner sets, and with the function bodies of
+	 * today: the owner put a schema of its own first and planted an immutable
+	 * now() there, and planning another role's "now() - interval $1" ran it
+	 * as that role -- one with pg_execute_server_program ran an OS command.
+	 * Another role's own search_path would not stop it, as "$user", public
+	 * reaches the owner's schema public.  A role whose rights the owner has
+	 * gives it nothing it could not do itself.  This also keeps other roles'
+	 * query text out of the results table, which the owner reads.  Odoo runs
+	 * its statements as the owner, so all of them are kept.
 	 */
 	sql = psprintf("SELECT queryid, calls, total_exec_time, query, userid "
 				   "FROM %s.pg_stat_statements "
 				   "WHERE dbid = %u AND toplevel "
-				   "AND (userid NOT IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolsuper) "
-				   "     OR userid = (SELECT datdba FROM pg_catalog.pg_database WHERE oid = dbid)) "
+				   "AND pg_catalog.pg_has_role((SELECT datdba FROM pg_catalog.pg_database WHERE oid = dbid), "
+				   "                           userid, 'USAGE') "
 				   "AND queryid IS NOT NULL AND calls >= %d "
 				   "ORDER BY total_exec_time DESC "
 				   "LIMIT %d",
