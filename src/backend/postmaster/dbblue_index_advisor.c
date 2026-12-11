@@ -90,6 +90,7 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_authid.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
@@ -115,6 +116,7 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "tcop/tcopprot.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -230,11 +232,11 @@ static bool advisor_env_ready = false;
 
 /*
  * Schemas (already quoted) that pg_stat_statements and hypopg live in,
- * resolved once in advisor_ensure_environment.  The worker runs as the
- * bootstrap superuser, so every call it makes to those extensions is
- * schema-qualified with these: an unqualified name could otherwise be
- * resolved to an object an unprivileged user planted earlier on the
- * search_path and then run with superuser rights.
+ * resolved once in advisor_ensure_environment.  Every call the worker makes
+ * to those extensions is schema-qualified with these: an unqualified name
+ * could otherwise be resolved to an object another user planted earlier on
+ * the search_path.  That does not stop the database owner, who owns schema
+ * public, from replacing them mid-pass; advisor_become_owner() does.
  */
 static char *advisor_pgss_schema = NULL;
 static char *advisor_hypopg_schema = NULL;
@@ -245,6 +247,13 @@ static char *advisor_hypopg_schema = NULL;
  * workload queries, as their user.
  */
 static char *advisor_query_search_path = NULL;
+
+/*
+ * The database's owner, whom the results table belongs to and the rest of a
+ * pass runs as once the workload has been read: each transaction that
+ * analyses a statement or writes suggestions; see advisor_become_owner().
+ */
+static Oid	advisor_owner = InvalidOid;
 
 /*
  * One database the launcher will start a worker in this sweep.  The name is
@@ -282,6 +291,8 @@ static void advisor_wait_for_worker(BackgroundWorkerHandle *handle,
 									const AdvisorDatabase *db);
 static void advisor_ensure_environment(void);
 static bool advisor_exec_in_subxact(const char *sql, const char *what);
+static void advisor_become_owner(Oid *save_userid, int *save_sec_context);
+static void advisor_adopt_results_table(void);
 static void advisor_run_pass(void);
 static List *advisor_load_workload(void);
 static char *advisor_process_entry(WorkloadEntry *entry, bool *priced);
@@ -692,18 +703,88 @@ advisor_extension_schema(const char *extname)
 }
 
 /*
- * advisor_results_table_trusted
- *		Is public.dbblue_index_suggestions safe for the advisor to write to as
- *		superuser?  Warns and returns false if not.
+ * advisor_become_owner
+ *		Run as the database owner, in a security-restricted context, as
+ *		ANALYZE runs as a table's owner, until switched back.
  *
- * CREATE TABLE IF NOT EXISTS keeps whatever already has that name, and the
- * advisor then inserts, updates and deletes there as superuser -- so triggers,
- * rules, column defaults or index expressions on it run with superuser rights.
- * The database owner can put such a table there before the advisor does, or
- * own the advisor's after a pg_restore --no-owner, and then add them; the
- * table would also show them the query text of every role.  So accept only an
- * ordinary table owned by a superuser, as the advisor creates it, with no
- * triggers or rules.  Checked before anything else touches it.
+ * The worker connects as the bootstrap superuser, but everything it touches
+ * after reading the workload is within the database owner's reach: the
+ * results table and the hypopg functions live in schema public, which the
+ * owner owns (pg_database_owner, by default), and the owner of a schema may
+ * drop anything in it.  Checking them once was not enough: the owner swapped
+ * in a results table with a trigger, or dropped schema public and planted
+ * public.hypopg_reset(), while a pass ran, and the next write or call ran
+ * that code as superuser -- enough for ALTER ROLE ... SUPERUSER.  As the
+ * owner, such code runs with the owner's own rights and gains nothing.
+ *
+ * Statements are still parsed and planned as the role that ran them; see
+ * advisor_plan_cost().  Call this inside a transaction, which must start and
+ * end with no security context, and switch back to *save_userid and
+ * *save_sec_context before committing; an abort switches back by itself.
+ */
+static void
+advisor_become_owner(Oid *save_userid, int *save_sec_context)
+{
+	GetUserIdAndSecContext(save_userid, save_sec_context);
+	SetUserIdAndSecContext(advisor_owner,
+						   *save_sec_context | SECURITY_RESTRICTED_OPERATION);
+}
+
+/*
+ * advisor_adopt_results_table
+ *		Hand a results table created by an earlier advisor, which made it as
+ *		superuser, to the database owner.  Run as superuser.
+ *
+ * Only an ordinary table owned by a superuser is taken over: one another
+ * role made is left alone, and advisor_results_table_trusted() refuses it.
+ */
+static void
+advisor_adopt_results_table(void)
+{
+	Oid			nspid = get_namespace_oid("public", true);
+	Oid			relid;
+	HeapTuple	tup;
+	bool		adopt = false;
+
+	relid = OidIsValid(nspid) ? get_relname_relid(ADVISOR_RESULT_TABLE, nspid)
+		: InvalidOid;
+	if (!OidIsValid(relid))
+		return;
+
+	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tup))
+	{
+		Form_pg_class rel = (Form_pg_class) GETSTRUCT(tup);
+
+		adopt = rel->relkind == RELKIND_RELATION &&
+			rel->relowner != advisor_owner &&
+			superuser_arg(rel->relowner);
+		ReleaseSysCache(tup);
+	}
+
+	if (adopt)
+	{
+		char	   *sql = psprintf("ALTER TABLE public." ADVISOR_RESULT_TABLE " OWNER TO %s",
+								   quote_identifier(GetUserNameFromId(advisor_owner, false)));
+
+		(void) advisor_exec_in_subxact(sql,
+									   "handing the results table to the database owner");
+		pfree(sql);
+	}
+}
+
+/*
+ * advisor_results_table_trusted
+ *		Is public.dbblue_index_suggestions the database owner's ordinary
+ *		table?  Warns and returns false if not.
+ *
+ * The advisor writes to it as the database owner, so triggers, rules, column
+ * defaults or index expressions on it run with the owner's rights.  That is
+ * harmless on the owner's own table, but not on one another role made --
+ * where CREATE on schema public was granted to it -- before the advisor did:
+ * CREATE TABLE IF NOT EXISTS keeps whatever already has that name.  The
+ * table also holds the text of other roles' statements, hidden as
+ * pg_stat_statements hides it; see advisor_store_suggestion().
  */
 static bool
 advisor_results_table_trusted(void)
@@ -728,39 +809,12 @@ advisor_results_table_trusted(void)
 
 	if (rel->relkind != RELKIND_RELATION)
 		problem = "is not an ordinary table";
-	else if (!superuser_arg(rel->relowner))
+	else if (rel->relowner != advisor_owner)
 	{
 		owner = GetUserNameFromId(rel->relowner, true);
-		problem = "is not owned by a superuser";
+		problem = "is not owned by the database owner";
 	}
 	ReleaseSysCache(tup);
-
-	/*
-	 * Look for triggers and rules themselves: pg_class.relhastriggers and
-	 * relhasrules mean "has or once had", and stay set until a VACUUM after
-	 * the last one is dropped.  read_only = false, for a fresh snapshot.
-	 */
-	if (problem == NULL)
-	{
-		char	   *sql = psprintf("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = %u),"
-								   "       EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class = %u)",
-								   relid, relid);
-
-		if (SPI_execute(sql, false, 1) != SPI_OK_SELECT || SPI_processed != 1)
-			problem = "could not be checked";
-		else
-		{
-			bool		isnull;
-
-			if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
-										   SPI_tuptable->tupdesc, 1, &isnull)))
-				problem = "has triggers";
-			else if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
-												SPI_tuptable->tupdesc, 2, &isnull)))
-				problem = "has rules";
-		}
-		pfree(sql);
-	}
 
 	if (problem == NULL)
 		return true;
@@ -769,7 +823,7 @@ advisor_results_table_trusted(void)
 			(errmsg("dbblue index advisor: public.%s in database \"%s\" %s; not writing suggestions",
 					ADVISOR_RESULT_TABLE, advisor_dbname, problem),
 			 owner ? errdetail("It is owned by \"%s\".", owner) : 0,
-			 errhint("The advisor writes to it as superuser.  Drop it so the advisor recreates it, or make it an ordinary table owned by a superuser, with no triggers or rules.")));
+			 errhint("The advisor writes to it as the database owner.  Drop it so the advisor recreates it, or make it an ordinary table owned by the database owner.")));
 	return false;
 }
 
@@ -789,11 +843,21 @@ advisor_ensure_environment(void)
 	bool		hypopg_ok;
 	bool		table_ok;
 
+	Oid			save_userid;
+	int			save_sec_context;
+	HeapTuple	dbtup;
+
 	StartTransactionCommand();
 	PushActiveSnapshot(GetTransactionSnapshot());
 	SPI_connect();
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: preparing environment");
+
+	dbtup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (!HeapTupleIsValid(dbtup))
+		elog(ERROR, "cache lookup failed for database %u", MyDatabaseId);
+	advisor_owner = ((Form_pg_database) GETSTRUCT(dbtup))->datdba;
+	ReleaseSysCache(dbtup);
 
 	pgss_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public",
 									  "installing pg_stat_statements");
@@ -811,6 +875,14 @@ advisor_ensure_environment(void)
 									   "upgrading pg_stat_statements");
 	hypopg_ok = advisor_exec_in_subxact("CREATE EXTENSION IF NOT EXISTS hypopg SCHEMA public",
 										"installing hypopg");
+
+	/*
+	 * The results table is the owner's, made and changed as the owner; see
+	 * advisor_become_owner().  The extensions above need a superuser.
+	 */
+	advisor_adopt_results_table();
+	advisor_become_owner(&save_userid, &save_sec_context);
+
 	table_ok = advisor_exec_in_subxact(
 									   "CREATE TABLE IF NOT EXISTS public." ADVISOR_RESULT_TABLE " ("
 									   "  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,"
@@ -834,7 +906,7 @@ advisor_ensure_environment(void)
 									   ")",
 									   "creating results table");
 
-	/* Before the migrations below, which write to it as superuser too. */
+	/* Before the migrations below, which write to it. */
 	if (table_ok)
 		table_ok = advisor_results_table_trusted();
 
@@ -958,10 +1030,11 @@ advisor_ensure_environment(void)
 		}
 	}
 
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+
 	/*
 	 * Resolve the schemas the two extensions ended up in, so every later call
-	 * into them is schema-qualified rather than resolved through search_path
-	 * under the worker's superuser identity.
+	 * into them is schema-qualified rather than resolved through search_path.
 	 */
 	if (pgss_ok)
 	{
@@ -1921,7 +1994,14 @@ advisor_store_suggestion(WorkloadEntry *entry, IndexCandidate *cand,
 														TEXTOID));
 	values[3] = CStringGetTextDatum(cand->suggestion);
 	values[4] = Int64GetDatum(entry->queryid);
-	values[5] = CStringGetTextDatum(entry->query_text);
+	/*
+	 * The table is the database owner's, so hide the text of statements of
+	 * roles the owner has no rights of, as pg_stat_statements does.
+	 */
+	values[5] = CStringGetTextDatum(has_privs_of_role(advisor_owner,
+													  entry->userid) ?
+									entry->query_text :
+									"<insufficient privilege>");
 	values[6] = Int64GetDatum(entry->calls);
 	values[7] = Float8GetDatum(entry->total_exec_ms);
 	values[8] = Float8GetDatum(baseline);
@@ -2481,6 +2561,8 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
 	ListCell   *lc;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	*priced = false;
 
@@ -2500,6 +2582,7 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 	SPI_connect();
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: analysing workload");
+	advisor_become_owner(&save_userid, &save_sec_context);
 
 	/*
 	 * Parse analysis can fail for all sorts of legitimate reasons (the
@@ -2729,6 +2812,7 @@ advisor_process_entry(WorkloadEntry *entry, bool *priced)
 		}
 	}
 
+	SetUserIdAndSecContext(save_userid, save_sec_context);
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
@@ -2752,6 +2836,8 @@ advisor_load_workload(void)
 	char	   *sql;
 	int			ret;
 	uint64		i;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -2774,7 +2860,7 @@ advisor_load_workload(void)
 	sql = psprintf("SELECT queryid, calls, total_exec_time, query, userid "
 				   "FROM %s.pg_stat_statements "
 				   "WHERE dbid = %u AND toplevel "
-				   "AND (userid NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolsuper) "
+				   "AND (userid NOT IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolsuper) "
 				   "     OR userid = (SELECT datdba FROM pg_catalog.pg_database WHERE oid = dbid)) "
 				   "AND queryid IS NOT NULL AND calls >= %d "
 				   "ORDER BY total_exec_time DESC "
@@ -2785,7 +2871,19 @@ advisor_load_workload(void)
 				   dbblue_auto_index_suggestion_top_n_queries *
 				   ADVISOR_FETCH_FACTOR);
 
+	/*
+	 * Read as pg_read_all_stats, which sees every role's statements and can
+	 * do nothing else, not as superuser.  The view is found by name in a
+	 * schema the database owner may drop and refill mid-pass, like the
+	 * results table (see advisor_become_owner()); a view planted there runs
+	 * its functions as whoever reads it.  An error restores the identity
+	 * when it aborts the transaction.
+	 */
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(ROLE_PG_READ_ALL_STATS,
+						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
 	ret = SPI_execute(sql, true, 0);
+	SetUserIdAndSecContext(save_userid, save_sec_context);
 	if (ret != SPI_OK_SELECT)
 		ereport(ERROR,
 				(errmsg("dbblue index advisor: querying pg_stat_statements failed (SPI result %d)",
@@ -2852,6 +2950,8 @@ advisor_prune_stale(TimestampTz pass_start)
 	Oid			argtypes[1] = {TIMESTAMPTZOID};
 	Datum		values[1];
 	int			ret;
+	Oid			save_userid;
+	int			save_sec_context;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -2859,6 +2959,7 @@ advisor_prune_stale(TimestampTz pass_start)
 	SPI_connect();
 	pgstat_report_activity(STATE_RUNNING,
 						   "dbblue index advisor: pruning stale suggestions");
+	advisor_become_owner(&save_userid, &save_sec_context);
 
 	values[0] = TimestampTzGetDatum(pass_start);
 	ret = SPI_execute_with_args("DELETE FROM public." ADVISOR_RESULT_TABLE
@@ -2892,6 +2993,7 @@ advisor_prune_stale(TimestampTz pass_start)
 				(errmsg("dbblue index advisor: removed " UINT64_FORMAT " suggestion(s) covered by a longer one on the same table from database \"%s\"",
 						(uint64) SPI_processed, advisor_dbname)));
 
+	SetUserIdAndSecContext(save_userid, save_sec_context);
 	SPI_finish();
 	PopActiveSnapshot();
 	CommitTransactionCommand();
@@ -3104,8 +3206,9 @@ DbblueIndexAdvisorMain(Datum main_arg)
 	SetConfigOption("lock_timeout", "5s", PGC_SUSET, PGC_S_SESSION);
 
 	/*
-	 * Pin search_path for the advisor's own statements, which run as the
-	 * bootstrap superuser.  Otherwise the database owner decides how their
+	 * Pin search_path for the advisor's own statements, which set up the
+	 * extensions as the bootstrap superuser.  Otherwise the database owner
+	 * decides how their
 	 * unqualified names resolve -- with ALTER DATABASE ... SET search_path, or
 	 * by planting public.quote_ident(name), an exact match that wins over
 	 * pg_catalog.quote_ident(text) -- and the next pass runs that code as
