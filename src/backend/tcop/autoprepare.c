@@ -963,8 +963,14 @@ build_parameterized_plansource(Query *analyzed, const char *query_string,
 	 * UPDATE) into memory, the shapes view and the server log long after the
 	 * statement is gone.  The deparsed tree reads "... WHERE c = $1".  Running
 	 * statements are unaffected: they execute and log with their own text.
+	 *
+	 * Deparse a copy: get_query_def() scribbles on the tree it is given (it
+	 * flattens GROUP BY Vars in the target list and HAVING, and fixes up JOIN
+	 * RTEs).  Deparsing pquery itself would store that altered tree as the
+	 * plan's analyzed tree, and the equal() check in AutoprepareConsult()
+	 * would then fail on every reuse of any GROUP BY query.
 	 */
-	query_string = pg_get_querydef(pquery, false);
+	query_string = pg_get_querydef(copyObject(pquery), false);
 
 	plansource = CreateCachedPlanForQuery(pquery, query_string,
 										  aprep_cmdtag(analyzed->commandType));

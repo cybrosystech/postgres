@@ -1203,6 +1203,56 @@ FROM dbblue_autoprepare_stats(pg_backend_pid());
 DROP TABLE aprep_stale;
 SET dbblue_autoprepare_enabled = off;
 DISCARD PLANS;
+-- GROUP BY and HAVING queries are reused, not sent back to normal planning
+-- on every run.  (Deparsing the cached tree for its text used to alter it,
+-- so the reuse check never matched a GROUP BY query again.)
+SELECT hits AS hits_before, reuse_fallbacks AS fallbacks_before
+FROM dbblue_autoprepare_stats(pg_backend_pid()) \gset
+SET dbblue_autoprepare_enabled = on;
+SELECT b, count(*) FROM aprep_t WHERE a = 1 GROUP BY b;
+ b | count 
+---+-------
+(0 rows)
+
+SELECT b, count(*) FROM aprep_t WHERE a = 2 GROUP BY b;
+ b | count 
+---+-------
+(0 rows)
+
+SELECT b, count(*) FROM aprep_t WHERE a = 3 GROUP BY b;
+ b | count 
+---+-------
+(0 rows)
+
+SELECT b, count(*) FROM aprep_t WHERE a = 4 GROUP BY b;
+ b | count 
+---+-------
+(0 rows)
+
+SELECT b, max(c) FROM aprep_t WHERE a > 0 GROUP BY b HAVING count(*) > 0 ORDER BY b;
+ b | max 
+---+-----
+(0 rows)
+
+SELECT b, max(c) FROM aprep_t WHERE a > 1 GROUP BY b HAVING count(*) > 0 ORDER BY b;
+ b | max 
+---+-----
+(0 rows)
+
+SELECT b, max(c) FROM aprep_t WHERE a > 2 GROUP BY b HAVING count(*) > 0 ORDER BY b;
+ b | max 
+---+-----
+(0 rows)
+
+SET dbblue_autoprepare_enabled = off;
+SELECT hits - :hits_before AS hits, reuse_fallbacks - :fallbacks_before AS fallbacks
+FROM dbblue_autoprepare_stats(pg_backend_pid());
+ hits | fallbacks 
+------+-----------
+    3 |         0
+(1 row)
+
+DISCARD PLANS;
 -- DISCARD ALL must NOT clear it: poolers and psycopg2 send it on every
 -- connection reuse (it resets the GUCs, so set them again)
 SET dbblue_autoprepare_enabled = on;
