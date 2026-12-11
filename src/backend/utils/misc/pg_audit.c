@@ -31,6 +31,7 @@
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
 #include "utils/inval.h"
 #include "utils/wait_event.h"
 #include "utils/guc.h"
@@ -47,7 +48,7 @@
 #include "utils/syscache.h"
 #include "utils/datetime.h"
 #include "utils/timestamp.h"
-#include "utils/typcache.h"
+#include "utils/datum.h"
 
 /* ----------------------------------------------------------------
 * GUC variable definitions
@@ -214,11 +215,14 @@ static bool audit_table_available = true;
 static void audit_forget_plan(void);
 static void audit_exclude_refresh(void);
 static void audit_exclude_check_table(TupleDesc tupdesc, const char *schema_name, const char *table_name);
+static void audit_nearest_column(const char *want, const char *cand,
+                                 int *bestd, const char **best);
 static void dbblue_audit_maybe_prune(void);
 /* The most a jsonb value can hold; see audit_write_row(). */
 #define AUDIT_JSON_MAX  ((int) JENTRY_OFFLENMASK)
 
-static void audit_write_row(const char *table_name, const char *operation,
+static void audit_write_row(const char *schema_name, const char *table_name,
+                            const char *operation,
                             const char *old_json, const char *new_json,
                             HeapTuple actor_tuple, TupleDesc tupdesc);
 static bool audit_retention_is_set(void);
@@ -257,7 +261,8 @@ audit_error_context(void *arg)
  * that aborts the user's statement or is contained in a subtransaction.
  */
 static void
-audit_do_insert(const char *table_name, const char *operation,
+audit_do_insert(const char *schema_name, const char *table_name,
+                const char *operation,
                 const char *old_json, const char *new_json,
                 const char *username, const char *sess_user,
                 const char *client_addr,
@@ -265,8 +270,8 @@ audit_do_insert(const char *table_name, const char *operation,
                 bool have_write_uid, int32 write_uid,
                 const char *created_by, const char *changed_by)
 {
-   Datum       values[11];
-   char        nulls[11];
+   Datum       values[12];
+   char        nulls[12];
    int         spi_ret;
    ErrorContextCallback ctx;
 
@@ -317,6 +322,10 @@ audit_do_insert(const char *table_name, const char *operation,
        values[10] = CStringGetTextDatum(changed_by);
    else
        nulls[10] = 'n';
+   if (schema_name)
+       values[11] = CStringGetTextDatum(schema_name);
+   else
+       nulls[11] = 'n';
 
    spi_ret = SPI_execute_plan(audit_insert_plan(), values, nulls, false, 0);
    if (spi_ret != SPI_OK_INSERT)
@@ -330,10 +339,11 @@ audit_do_insert(const char *table_name, const char *operation,
 static SPIPlanPtr
 audit_insert_plan(void)
 {
-   static const Oid argtypes[11] = {
+   static const Oid argtypes[12] = {
        TEXTOID, TEXTOID, JSONBOID, JSONBOID,
        TEXTOID, TEXTOID, TEXTOID,
-       INT4OID, INT4OID, TEXTOID, TEXTOID
+       INT4OID, INT4OID, TEXTOID, TEXTOID,
+       TEXTOID
    };
    SPIPlanPtr  plan;
 
@@ -344,9 +354,10 @@ audit_insert_plan(void)
        "INSERT INTO dbblue.dbblue_audit_log "
        "(rel_name, dml_op, old_data, new_data,"
        " changed_by, session_usr, client_addr, logged_at,"
-       " odoo_create_uid, odoo_write_uid, odoo_created_by, odoo_changed_by) "
-       "VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, $10, $11)",
-       11, (Oid *) argtypes);
+       " odoo_create_uid, odoo_write_uid, odoo_created_by, odoo_changed_by,"
+       " rel_schema) "
+       "VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8, $9, $10, $11, $12)",
+       12, (Oid *) argtypes);
 
    if (plan == NULL)
        elog(ERROR, "dbblue_audit: could not prepare the audit insert: %s",
@@ -770,16 +781,17 @@ typedef enum AuditLogState
    AUDIT_LOG_FOREIGN,          /* not the bootstrap superuser's: refuse it */
 } AuditLogState;
 
-static const char *const audit_log_odoo_columns[] = {
-   "odoo_create_uid", "odoo_write_uid", "odoo_created_by", "odoo_changed_by"
+static const char *const audit_log_added_columns[] = {
+   "odoo_create_uid", "odoo_write_uid", "odoo_created_by", "odoo_changed_by",
+   "rel_schema"
 };
 
-/* Does the log lack an Odoo column? (Added after the first release.) */
+/* Does the log lack a column added after the first release? */
 static bool
 audit_log_lacks_columns(Oid relid)
 {
-   for (int i = 0; i < lengthof(audit_log_odoo_columns); i++)
-       if (get_attnum(relid, audit_log_odoo_columns[i]) == InvalidAttrNumber)
+   for (int i = 0; i < lengthof(audit_log_added_columns); i++)
+       if (get_attnum(relid, audit_log_added_columns[i]) == InvalidAttrNumber)
            return true;
    return false;
 }
@@ -1293,6 +1305,12 @@ audit_log_create_objects(void)
    spi_ret = SPI_execute(
        "CREATE TABLE IF NOT EXISTS dbblue.dbblue_audit_log ("
        "    id          BIGSERIAL    PRIMARY KEY,"
+       /*
+        * The schema of the table rel_name names: without it a res_partner
+        * in two schemas could not be told apart.  Null in rows written
+        * before the column was added.
+        */
+       "    rel_schema  TEXT,"
        "    rel_name    TEXT         NOT NULL,"
        "    dml_op      TEXT         NOT NULL,"
        "    old_data    JSONB,"
@@ -1333,7 +1351,8 @@ audit_log_create_objects(void)
    relid = get_relname_relid("dbblue_audit_log", nspoid);
 
    /*
-    * A log table created by an older dbblue lacks the four columns above.
+    * A log table created by an older dbblue lacks the four Odoo columns
+    * above, or rel_schema.
     * Only when it does: ALTER TABLE takes an ACCESS EXCLUSIVE lock even when
     * every ADD COLUMN IF NOT EXISTS turns out to be a no-op, and so waits
     * for, and then blocks, every transaction writing to the log.
@@ -1345,11 +1364,12 @@ audit_log_create_objects(void)
            "  ADD COLUMN IF NOT EXISTS odoo_create_uid INTEGER,"
            "  ADD COLUMN IF NOT EXISTS odoo_write_uid  INTEGER,"
            "  ADD COLUMN IF NOT EXISTS odoo_created_by TEXT,"
-           "  ADD COLUMN IF NOT EXISTS odoo_changed_by TEXT",
+           "  ADD COLUMN IF NOT EXISTS odoo_changed_by TEXT,"
+           "  ADD COLUMN IF NOT EXISTS rel_schema      TEXT",
            false, 0);
 
        if (spi_ret < 0)
-           elog(WARNING, "dbblue_audit: failed to add Odoo user columns: %d", spi_ret);
+           elog(WARNING, "dbblue_audit: failed to add the newer log columns: %d", spi_ret);
    }
 
    /*
@@ -2199,6 +2219,140 @@ audit_exclude_refresh(void)
 }
 
 /*
+ * Keep in *best the name, of those offered one by one, nearest to want by
+ * edit distance, if near enough to be a likely misspelling of it.
+ */
+static void
+audit_nearest_column(const char *want, const char *cand,
+                     int *bestd, const char **best)
+{
+   int         wlen = strlen(want);
+   int         maxd = (wlen <= 4) ? 1 : (wlen <= 8) ? 2 : 3;
+   int         d;
+
+   if (*best != NULL)
+       maxd = Min(maxd, *bestd - 1);
+   if (maxd < 1)
+       return;
+   d = varstr_levenshtein_less_equal(want, wlen, cand, strlen(cand),
+                                     1, 1, 1, maxd, true);
+   if (d <= maxd)
+   {
+       *bestd = d;
+       *best = cand;
+   }
+}
+
+/*
+ * Does an exclude entry name a table of this database that lacks its
+ * column?  The runtime check, audit_exclude_check_table(), only sees a
+ * misspelt column once an audited row of that table is written, and then
+ * only warns in the server log, while the column is written in clear: an
+ * operator who set "users.password_hsah" saw no error.  This lets the
+ * check hook say so when the setting is made.
+ *
+ * True, with the table's schema and name and the nearest existing column
+ * (NULL if none is close) in palloc'd strings, when at least one ordinary
+ * or partitioned table matches the entry and none has the column.  An
+ * entry naming no table here is fine: it may be meant for another
+ * database, or for a table not created yet.  Needs a transaction in a
+ * database; the caller checks.
+ */
+static bool
+audit_exclude_column_missing(int ncomp, const char *comp[3],
+                             const char *compend[3],
+                             char **nspname, char **relname,
+                             char **column, char **nearest)
+{
+   char       *schema = NULL;
+   char       *table;
+   char       *col;
+   List       *relids = NIL;
+   bool        missing = false;
+
+   *nearest = NULL;
+   if (ncomp < 2)
+       return false;           /* a bare column: every table, "*" */
+   if (ncomp == 3)
+       schema = audit_fold_component(comp[0], compend[0]);
+   table = audit_fold_component(comp[ncomp - 2], compend[ncomp - 2]);
+   col = audit_fold_component(comp[ncomp - 1], compend[ncomp - 1]);
+   if (table == NULL || col == NULL || strcmp(table, "*") == 0)
+       goto done;
+
+   if (schema != NULL)
+   {
+       Oid         nsp = get_namespace_oid(schema, true);
+       Oid         relid = OidIsValid(nsp) ? get_relname_relid(table, nsp) : InvalidOid;
+
+       if (OidIsValid(relid))
+           relids = list_make1_oid(relid);
+   }
+   else
+   {
+       /* A bare table name matches that table in every schema. */
+       CatCList   *list = SearchSysCacheList1(RELNAMENSP, CStringGetDatum(table));
+
+       for (int i = 0; i < list->n_members; i++)
+           relids = lappend_oid(relids,
+                                ((Form_pg_class) GETSTRUCT(&list->members[i]->tuple))->oid);
+       ReleaseSysCacheList(list);
+   }
+
+   foreach_oid(relid, relids)
+   {
+       char        relkind = get_rel_relkind(relid);
+       char        persistence = get_rel_persistence(relid);
+
+       /* Only what can be audited: see dbblue_audit_table_is_tracked(). */
+       if ((relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE) ||
+           persistence == RELPERSISTENCE_TEMP)
+           continue;
+       if (get_attnum(relid, col) != InvalidAttrNumber)
+       {
+           missing = false;
+           break;              /* one table has it: the entry works there */
+       }
+       if (!missing)
+       {
+           CatCList   *atts = SearchSysCacheList1(ATTNUM, ObjectIdGetDatum(relid));
+           const char *best = NULL;
+           int         bestd = 0;
+
+           missing = true;
+           *nspname = get_namespace_name(get_rel_namespace(relid));
+           *relname = get_rel_name(relid);
+           *column = pstrdup(col);
+           for (int i = 0; i < atts->n_members; i++)
+           {
+               Form_pg_attribute att = (Form_pg_attribute) GETSTRUCT(&atts->members[i]->tuple);
+
+               if (att->attnum > 0 && !att->attisdropped)
+                   audit_nearest_column(col, NameStr(att->attname), &bestd, &best);
+           }
+           if (best != NULL)
+               *nearest = pstrdup(best);
+           ReleaseSysCacheList(atts);
+       }
+   }
+   if (!missing && *nearest != NULL)
+   {
+       pfree(*nearest);
+       *nearest = NULL;
+   }
+
+done:
+   list_free(relids);
+   if (schema)
+       pfree(schema);
+   if (table)
+       pfree(table);
+   if (col)
+       pfree(col);
+   return missing;
+}
+
+/*
  * GUC check hook for dbblue_audit_exclude_columns: refuse an entry that
  * could never match a column (see audit_exclude_entry_problem()), naming
  * it, instead of accepting it and redacting nothing.
@@ -2232,6 +2386,58 @@ dbblue_check_audit_exclude_columns(char **newval, void **extra,
            GUC_check_errdetail("Entry \"%.*s\" %s.", (int) (b - a), a, problem);
            GUC_check_errhint("Write each entry as column, table.column, schema.table.column or *.column; a bare column name applies to every audited table.");
            return false;
+       }
+
+       /*
+        * A column the named table does not have is redacted nowhere, and
+        * the column meant, usually misspelt, is logged in clear.  Look in
+        * this database when there is one to look in.  A SET applies to
+        * this database alone, so refuse it.  ALTER SYSTEM (PGC_S_FILE here)
+        * and ALTER DATABASE or ROLE ... SET (PGC_S_TEST) also cover other
+        * databases, where the column may exist, so warn and accept, as
+        * default_tablespace does for a missing tablespace.  Not when the
+        * setting is applied at connection start or on a reload: there is
+        * no one to tell but the log, which audit_exclude_check_table()
+        * already does, and refusing would drop every other entry too.
+        */
+       if (source == PGC_S_SESSION || source == PGC_S_FILE || source == PGC_S_TEST)
+       {
+           char       *nspname;
+           char       *relname;
+           char       *column;
+           char       *nearest;
+
+           if (IsTransactionState() && OidIsValid(MyDatabaseId) &&
+               !IsBootstrapProcessingMode() && !IsBinaryUpgrade &&
+               !IsParallelWorker() &&
+               audit_exclude_column_missing(ncomp, comp, compend, &nspname,
+                                            &relname, &column, &nearest))
+           {
+               if (source == PGC_S_SESSION)
+               {
+                   GUC_check_errdetail("Table \"%s.%s\" has no column \"%s\", so nothing would be redacted.",
+                                       nspname, relname, column);
+                   if (nearest)
+                       GUC_check_errhint("Perhaps you meant \"%s\".", nearest);
+                   else
+                       GUC_check_errhint("Column names are matched as SQL identifiers: an unquoted name is folded to lower case.");
+                   return false;
+               }
+               if (nearest)
+                   ereport(WARNING,
+                           (errcode(ERRCODE_UNDEFINED_COLUMN),
+                            errmsg("dbblue_audit_exclude_columns names column \"%s\" of table \"%s.%s\", which has no such column in this database",
+                                   column, nspname, relname),
+                            errdetail("That column is not redacted here."),
+                            errhint("Perhaps you meant \"%s\".", nearest)));
+               else
+                   ereport(WARNING,
+                           (errcode(ERRCODE_UNDEFINED_COLUMN),
+                            errmsg("dbblue_audit_exclude_columns names column \"%s\" of table \"%s.%s\", which has no such column in this database",
+                                   column, nspname, relname),
+                            errdetail("That column is not redacted here."),
+                            errhint("Column names are matched as SQL identifiers: an unquoted name is folded to lower case.")));
+           }
        }
    }
    return true;
@@ -2410,11 +2616,31 @@ audit_exclude_check_table(TupleDesc tupdesc, const char *schema_name,
        e->validated = true;
 
        if (!found)
-           ereport(WARNING,
-                   (errmsg("dbblue_audit_exclude_columns names \"%s\" on table \"%s\", which has no such column",
-                           e->column, table_name),
-                    errdetail("That column is not being redacted."),
-                    errhint("Column names are matched as SQL identifiers: an unquoted name is folded to lower case, so a column created as \"MixedCase\" must be written that way, in double quotes.")));
+       {
+           const char *nearest = NULL;
+           int         bestd = 0;
+
+           for (j = 0; j < tupdesc->natts; j++)
+           {
+               Form_pg_attribute att = TupleDescAttr(tupdesc, j);
+
+               if (!att->attisdropped)
+                   audit_nearest_column(e->column, NameStr(att->attname),
+                                        &bestd, &nearest);
+           }
+           if (nearest)
+               ereport(WARNING,
+                       (errmsg("dbblue_audit_exclude_columns names \"%s\" on table \"%s\", which has no such column",
+                               e->column, table_name),
+                        errdetail("That column is not being redacted."),
+                        errhint("Perhaps you meant \"%s\".", nearest)));
+           else
+               ereport(WARNING,
+                       (errmsg("dbblue_audit_exclude_columns names \"%s\" on table \"%s\", which has no such column",
+                               e->column, table_name),
+                        errdetail("That column is not being redacted."),
+                        errhint("Column names are matched as SQL identifiers: an unquoted name is folded to lower case, so a column created as \"MixedCase\" must be written that way, in double quotes.")));
+       }
    }
 }
 
@@ -2424,32 +2650,25 @@ audit_exclude_check_table(TupleDesc tupdesc, const char *schema_name,
  *
  * True when a column holds the same value in both images of an UPDATE.
  *
- * Compared with the type's own equality operator rather than a raw byte
- * comparison, so a value that is merely stored differently -- detoasted
- * against toasted, or a numeric with a different but equal
- * representation -- is correctly seen as unchanged.  A type with no
- * equality operator is reported as changed, which errs towards recording
- * too much rather than too little.
+ * Compared as stored, byte for byte once detoasted (datum_image_eq(), as
+ * heap_update() does to decide which columns changed), so a value merely
+ * stored differently -- toasted against detoasted, compressed against
+ * plain -- is still seen as unchanged.  Not with the type's equality
+ * operator: that calls 1.0 and 1.00 equal, so an UPDATE changing a numeric's
+ * scale or a citext's case was dropped as no change, although the stored
+ * value, and what a SELECT shows, changed.
  * ---------------------------------------------------------------- */
 static bool
 audit_value_unchanged(Form_pg_attribute att,
                       Datum oldval, bool oldnull,
                       Datum newval, bool newnull)
 {
-   TypeCacheEntry *typentry;
-
    if (oldnull && newnull)
        return true;
    if (oldnull || newnull)
        return false;
 
-   typentry = lookup_type_cache(att->atttypid, TYPECACHE_EQ_OPR_FINFO);
-   if (!OidIsValid(typentry->eq_opr_finfo.fn_oid))
-       return false;
-
-   return DatumGetBool(FunctionCall2Coll(&typentry->eq_opr_finfo,
-                                         att->attcollation,
-                                         oldval, newval));
+   return datum_image_eq(oldval, newval, att->attbyval, att->attlen);
 }
 
 /* ----------------------------------------------------------------
@@ -2984,7 +3203,7 @@ dbblue_audit_write(Relation rel,
    }
    list_free_deep(redact_names);
 
-   audit_write_row(table_name, operation, old_json, new_json,
+   audit_write_row(schema_name, table_name, operation, old_json, new_json,
                    (new_tuple != NULL) ? new_tuple : old_tuple, tupdesc);
 }
 
@@ -2996,7 +3215,8 @@ dbblue_audit_write(Relation rel,
  * Also used for a TRUNCATE, which has no row images of its own.
  */
 static void
-audit_write_row(const char *table_name, const char *operation,
+audit_write_row(const char *schema_name, const char *table_name,
+                const char *operation,
                 const char *old_json, const char *new_json,
                 HeapTuple actor_tuple, TupleDesc tupdesc)
 {
@@ -3123,7 +3343,7 @@ audit_write_row(const char *table_name, const char *operation,
    audit_priv_enter(&priv);
    PG_TRY();
    {
-       audit_do_insert(table_name, operation, old_json, new_json,
+       audit_do_insert(schema_name, table_name, operation, old_json, new_json,
                        username, sess_user, client_addr,
                        have_create_uid, create_uid,
                        have_write_uid, write_uid,
@@ -3500,7 +3720,8 @@ dbblue_audit_capture_truncate(List *rels)
 
                snprintf(json, sizeof(json), "{\"rows_removed\": " INT64_FORMAT "}",
                         tc->rows);
-               audit_write_row(tc->relname, "TRUNCATE", json, NULL,
+               audit_write_row(tc->nspname, tc->relname, "TRUNCATE",
+                               json, NULL,
                                NULL, NULL);
            }
        }

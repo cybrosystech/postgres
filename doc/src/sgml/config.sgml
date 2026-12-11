@@ -9015,7 +9015,9 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         Each change to a table listed in <xref linkend="guc-dbblue-audit-tables"/>, of the
         kinds chosen in <xref linkend="guc-dbblue-audit-operations"/>, is written to the
         table <literal>dbblue.dbblue_audit_log</literal> of the same database, in the same transaction, with the old
-        and new row as <type>jsonb</type>; on Odoo tables the Odoo user
+        and new row as <type>jsonb</type> and the table's schema and name in
+        <structfield>rel_schema</structfield> and
+        <structfield>rel_name</structfield>; on Odoo tables the Odoo user
         behind the change is recorded too.  The log is created on the first
         audited change, owned by the bootstrap superuser, and its rows are
         written with that identity, so no role can add, change or delete
@@ -9137,7 +9139,16 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         <literal>***</literal>, the same before and after a change.  An entry
         that can never match a column, such as one with more than three
         parts, an empty part, or <literal>*</literal> other than in place of
-        the table, is refused when the setting is changed.
+        the table, is refused when the setting is changed.  So is an entry
+        naming a table of the current database that lacks the column, such as
+        a misspelt <literal>res_users.password_hsah</literal>, when set with
+        <command>SET</command>; <command>ALTER SYSTEM</command> and
+        <command>ALTER DATABASE</command> or <command>ALTER ROLE</command>
+        ... <literal>SET</literal> only warn, since the setting also applies
+        to other databases.  A misspelt column is not masked, so its value is
+        logged in plain text: check the warnings, which suggest the nearest
+        column name.  The server log also warns once per session when such
+        an entry meets a table it names.
        </para>
        <para>
         Use it for passwords and personal identifiers, and for very large
@@ -9160,7 +9171,10 @@ log_line_prefix = '%m [%p] %q%u@%d/%a '
         When on, an <command>UPDATE</command> records in
         <structfield>old_data</structfield> and
         <structfield>new_data</structfield> only the columns whose value
-        changed, plus the primary key, instead of the whole row.  This keeps
+        changed, plus the primary key, instead of the whole row.  A value
+        counts as changed when its stored form changed, even if the type's
+        <literal>=</literal> calls the two equal: <literal>1.0</literal> to
+        <literal>1.00</literal> in a <type>numeric</type> column is recorded.  This keeps
         the log much smaller on wide tables, but an audit row alone then no
         longer shows the whole record.  <command>INSERT</command> and
         <command>DELETE</command> still record the whole row, and so does an

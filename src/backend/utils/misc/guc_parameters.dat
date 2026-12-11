@@ -662,7 +662,7 @@
 },
 { name => 'dbblue_audit_exclude_columns', type => 'string', context => 'PGC_SUSET', group => 'LOGGING_WHAT',
   short_desc => 'Columns whose values are redacted from the dedicated audit log.',
-  long_desc => 'A comma-separated list of "column", "table.column", "schema.table.column" or "*.column" entries; a bare "column" applies to every audited table, as "*.column" does, and an entry that cannot match a column is refused. A matching column still appears in old_data and new_data, but its value is replaced with "***", so a password or national id in an audited table is never written in plaintext. Because the mask is constant, an excluded column reads identically before and after a change.',
+  long_desc => 'A comma-separated list of "column", "table.column", "schema.table.column" or "*.column" entries; a bare "column" applies to every audited table, as "*.column" does, and an entry that cannot match a column is refused, as is one naming a table of the current database without that column when set with SET; ALTER SYSTEM and ALTER DATABASE or ROLE ... SET only warn, as the setting also covers other databases. A matching column still appears in old_data and new_data, but its value is replaced with "***", so a password or national id in an audited table is never written in plaintext. Because the mask is constant, an excluded column reads identically before and after a change.',
   flags => 'GUC_LIST_INPUT',
   variable => 'dbblue_audit_exclude_columns',
   boot_val => '""',
