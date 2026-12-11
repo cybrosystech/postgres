@@ -19,6 +19,7 @@ tests += {
       't/008_retention.pl',
       't/009_history_intervals.pl',
       't/010_database_role_setting.pl',
+      't/011_interval_reload.pl',
     ],
   },
 }
